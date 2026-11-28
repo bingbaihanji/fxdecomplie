@@ -11,18 +11,24 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Enumeration;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
- * 按 DEX 单飞转换：一个 DEX 只生成一个 class 缓存 ZIP.
+ * 按 DEX 单飞转换，一个 DEX 只生成一个 class 缓存 ZIP.
  *
  * @author bingbaihanji
  */
@@ -31,6 +37,13 @@ public final class DexConversionService implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(DexConversionService.class);
 
     private static final int MAX_CONCURRENT = 2;
+
+    /** 进程级转换并发上限，避免多个 APK 工作区同时展开大 DEX. */
+    private static final Semaphore PROCESS_CONCURRENCY = new Semaphore(MAX_CONCURRENT, true);
+
+    private static final long ACQUIRE_TIMEOUT_SECONDS = 30;
+
+    private static final long AWAIT_TIMEOUT_MINUTES = 5;
 
     private final ExecutorService executor = Executors.newFixedThreadPool(
             MAX_CONCURRENT,
@@ -45,12 +58,17 @@ public final class DexConversionService implements AutoCloseable {
 
     private final DexExceptionHandler exceptionHandler = new LoggingDexExceptionHandler();
 
+    private volatile boolean closed;
+
     public DexConversionService() {
         DexConversionCache.cleanup();
     }
 
-    /** 同步等待或执行转换；同一 workspace + dex 只转换一次. */
+    /** 同步等待或执行转换，同一 workspace + dex 只转换一次. */
     public Path convert(String workspaceId, DexSource source) throws IOException {
+        if (closed) {
+            throw new IOException("DEX 转换服务已关闭");
+        }
         String key = workspaceId + "|" + source.sha256();
         CompletableFuture<Path> existing = inFlight.get(key);
         if (existing != null) {
@@ -61,20 +79,42 @@ public final class DexConversionService implements AutoCloseable {
         if (raced != null) {
             return await(raced);
         }
+        boolean acquired = false;
         try {
+            boolean permit;
+            try {
+                permit = PROCESS_CONCURRENCY.tryAcquire(
+                        ACQUIRE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("等待 DEX 转换许可被中断", e);
+            }
+            if (!permit) {
+                throw new IOException("DEX 转换并发已满，请稍后重试");
+            }
+            acquired = true;
             Path result = convertNow(workspaceId, source);
             future.complete(result);
             return result;
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException e) {
+            future.completeExceptionally(e);
+            throw e;
+        } catch (RuntimeException | Error e) {
             future.completeExceptionally(e);
             throw e;
         } finally {
+            if (acquired) {
+                PROCESS_CONCURRENCY.release();
+            }
             inFlight.remove(key, future);
         }
     }
 
     /** 后台预转换，不阻塞调用方. */
     public void prefetch(String workspaceId, DexSource source) {
+        if (closed) {
+            return;
+        }
         executor.execute(() -> {
             try {
                 convert(workspaceId, source);
@@ -86,16 +126,18 @@ public final class DexConversionService implements AutoCloseable {
 
     private Path convertNow(String workspaceId, DexSource source) throws IOException {
         Path target = DexConversionCache.path(workspaceId, source.sha256());
-        if (Files.isRegularFile(target) && Files.size(target) > 0) {
+        if (isUsableCache(target)) {
             return target;
         }
+        Files.deleteIfExists(target);
         DexConversionCache.cleanup();
         byte[] bytes = source.input().source().read();
         if (bytes == null || bytes.length == 0) {
             throw new IOException("DEX 内容为空: " + source.input().entryName());
         }
         if (bytes.length > ApkLimits.MAX_DEX_BYTES) {
-            throw new IOException("DEX 超过限额: " + source.input().entryName());
+            throw new IOException("DEX 超过限额: " + source.input().entryName()
+                    + " (" + bytes.length + " bytes)");
         }
         String actual = ByteUtils.sha256Hex(bytes);
         if (!actual.equals(source.sha256())) {
@@ -109,25 +151,71 @@ public final class DexConversionService implements AutoCloseable {
                     .dontSanitizeNames(true)
                     .withExceptionHandler(exceptionHandler)
                     .to(temp);
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IOException("DEX 转换被中断: " + source.input().entryName());
+            }
+            if (!hasClassEntries(temp)) {
+                throw new IOException("DEX 转换结果为空: " + source.input().entryName());
+            }
             try {
                 Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
-            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.deleteIfExists(target);
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
             }
             return target;
-        } catch (IOException | RuntimeException e) {
-            Files.deleteIfExists(temp);
+        } catch (IOException | RuntimeException | Error e) {
+            try {
+                Files.deleteIfExists(temp);
+            } catch (IOException deleteError) {
+                e.addSuppressed(deleteError);
+            }
             throw e;
+        }
+    }
+
+    private static boolean isUsableCache(Path target) {
+        try {
+            return Files.isRegularFile(target) && Files.size(target) > 0
+                    && hasClassEntries(target);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static boolean hasClassEntries(Path zipPath) {
+        try (ZipFile zip = new ZipFile(zipPath.toFile())) {
+            Enumeration<? extends ZipEntry> entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                if (!entry.isDirectory() && entry.getName().endsWith(".class")) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (IOException e) {
+            return false;
         }
     }
 
     private static Path await(CompletableFuture<Path> future) throws IOException {
         try {
-            return future.join();
-        } catch (CompletionException e) {
+            return future.get(AWAIT_TIMEOUT_MINUTES, TimeUnit.MINUTES);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("等待 DEX 转换被中断", e);
+        } catch (TimeoutException e) {
+            throw new IOException("等待 DEX 转换超时", e);
+        } catch (ExecutionException e) {
             Throwable cause = e.getCause() == null ? e : e.getCause();
             if (cause instanceof IOException io) {
                 throw io;
+            }
+            if (cause instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            if (cause instanceof Error error) {
+                throw error;
             }
             throw new IOException(cause.getMessage() == null
                     ? cause.getClass().getSimpleName() : cause.getMessage(), cause);
@@ -136,11 +224,10 @@ public final class DexConversionService implements AutoCloseable {
 
     @Override
     public void close() {
+        closed = true;
         executor.shutdownNow();
-        try {
-            executor.awaitTermination(3, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        for (CompletableFuture<Path> future : inFlight.values()) {
+            future.completeExceptionally(new IOException("DEX 转换服务已关闭"));
         }
         inFlight.clear();
     }
