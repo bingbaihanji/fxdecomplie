@@ -25,6 +25,8 @@ import java.util.concurrent.TimeUnit;
  */
 public final class WorkspaceTools {
 
+    private static final int MAX_ANDROID_LIST_ITEMS = 200;
+
     private WorkspaceTools() {
         throw new AssertionError("utility class");
     }
@@ -63,7 +65,7 @@ public final class WorkspaceTools {
     private static McpToolDefinition listWorkspaces() {
         return new McpToolDefinition(
                 "list_workspaces",
-                "List open workspaces with ids, paths, archive flag and active state.",
+                "List open workspaces with ids, paths, archive flag, kind and active state.",
                 Map.of("type", "object", "properties", Map.of(), "additionalProperties", false),
                 (context, args) -> {
                     List<Map<String, Object>> items = new ArrayList<>();
@@ -436,10 +438,15 @@ public final class WorkspaceTools {
                 "additionalProperties", false);
         return new McpToolDefinition(
                 "get_android_info",
-                "Return package/version/SDK/permissions/components/dex summary for an APK workspace.",
+                "Read-only APK summary: package/version/SDK/permissions/components/dex metadata. "
+                        + "List fields are capped; total/truncated fields report actual sizes.",
                 schema,
                 (context, args) -> {
                     WorkspaceSession session = ClassResolver.session(context, args);
+                    if (session.workspace().isClosed()) {
+                        throw new McpToolException("WORKSPACE_CLOSED",
+                                "Workspace is closed", Map.of("workspaceId", session.id()));
+                    }
                     if (session.workspace().kind() != WorkspaceKind.APK) {
                         throw new McpToolException("NOT_ANDROID_WORKSPACE",
                                 "Workspace is not an APK", Map.of("workspaceId", session.id()));
@@ -458,14 +465,26 @@ public final class WorkspaceTools {
                     data.put("applicationLabel", info.applicationLabel());
                     data.put("applicationClass", info.applicationClass());
                     data.put("mainActivity", info.mainActivity());
-                    data.put("permissions", info.permissions());
-                    data.put("components", componentMaps(info.components()));
-                    data.put("dex", dexMaps(info.dexInfos()));
+                    data.put("permissions", limit(info.permissions()));
+                    data.put("permissionsTotal", info.permissions().size());
+                    data.put("components", componentMaps(limit(info.components())));
+                    data.put("componentsTotal", info.components().size());
+                    data.put("dex", dexMaps(limit(info.dexInfos())));
+                    data.put("dexTotal", info.dexInfos().size());
                     data.put("classCount", info.classCount());
-                    data.put("duplicateClasses", info.duplicateClasses());
-                    data.put("warnings", info.warnings());
+                    data.put("duplicateClasses", limit(info.duplicateClasses()));
+                    data.put("duplicateClassesTotal", info.duplicateClasses().size());
+                    data.put("warnings", limit(info.warnings()));
+                    data.put("warningsTotal", info.warnings().size());
                     return McpToolResult.ok(data);
                 });
+    }
+
+    private static <T> List<T> limit(List<T> values) {
+        if (values == null || values.size() <= MAX_ANDROID_LIST_ITEMS) {
+            return values == null ? List.of() : values;
+        }
+        return List.copyOf(values.subList(0, MAX_ANDROID_LIST_ITEMS));
     }
 
     private static List<Map<String, Object>> componentMaps(List<ApkComponent> components) {
