@@ -16,6 +16,7 @@
         <java.version>25</java.version>
         <javafx.version>25.0.1</javafx.version>
         <asm.version>9.9</asm.version>
+        <dex2jar.version>2.4.28</dex2jar.version>
         <maven.compiler.source>${java.version}</maven.compiler.source>
         <maven.compiler.target>${java.version}</maven.compiler.target>
         <jna.version>5.17.0</jna.version>
@@ -154,6 +155,13 @@
             <groupId>org.ow2.asm</groupId>
             <artifactId>asm-util</artifactId>
             <version>${asm.version}</version>
+        </dependency>
+
+        <!-- dex2jar — DEX 转 JVM class（APK/DEX 支持） -->
+        <dependency>
+            <groupId>de.femtopedia.dex2jar</groupId>
+            <artifactId>dex-translator</artifactId>
+            <version>${dex2jar.version}</version>
         </dependency>
 
         <!--jna 依赖-->
