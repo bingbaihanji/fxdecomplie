@@ -13,7 +13,7 @@ public enum WorkspaceKind {
     APK,
     DEX;
 
-    /** 是否为 Android 输入（APK 或独立 DEX）. */
+    /** 是否为 Android 输入(APK 或独立 DEX). */
     public boolean isAndroid() {
         return this == APK || this == DEX;
     }

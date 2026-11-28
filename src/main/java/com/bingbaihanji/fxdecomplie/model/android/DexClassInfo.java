@@ -24,6 +24,7 @@ public record DexClassInfo(
         Objects.requireNonNull(internalName, "internalName");
         Objects.requireNonNull(fullPath, "fullPath");
         Objects.requireNonNull(simpleName, "simpleName");
+        superName = superName == null || superName.isBlank() ? null : superName;
         interfaces = List.copyOf(interfaces == null ? List.of() : interfaces);
         methods = List.copyOf(methods == null ? List.of() : methods);
         fields = List.copyOf(fields == null ? List.of() : fields);
