@@ -233,6 +233,11 @@ public final class ClassDiscoverer {
         return FileTreeNode.NodeTypeEnum.BINARY;
     }
 
+    /** 供 APK 资源节点分类复用. */
+    public static FileTreeNode.NodeTypeEnum nodeTypeFor(String fileName) {
+        return guessType(fileName);
+    }
+
     /**
      * 发现的文件条目
      *
