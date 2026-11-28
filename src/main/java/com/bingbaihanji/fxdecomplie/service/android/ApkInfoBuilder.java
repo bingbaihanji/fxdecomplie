@@ -105,7 +105,14 @@ public final class ApkInfoBuilder {
                                       ApkComponent.ComponentType type,
                                       List<ApkComponent> target) {
         for (Element element : elements(document, tag)) {
-            String name = resolveComponent(packageName, androidAttr(element, "name"));
+            String rawName = androidAttr(element, "name");
+            if (type == ApkComponent.ComponentType.ACTIVITY_ALIAS) {
+                String targetActivity = androidAttr(element, "targetActivity");
+                if (!targetActivity.isBlank()) {
+                    rawName = targetActivity;
+                }
+            }
+            String name = resolveComponent(packageName, rawName);
             if (name.isBlank()) {
                 continue;
             }
