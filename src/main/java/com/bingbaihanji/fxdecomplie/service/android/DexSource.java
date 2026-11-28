@@ -11,6 +11,6 @@ public record DexSource(DexInput input, String sha256, int dexVersion, int class
 
     public DexSource {
         Objects.requireNonNull(input, "input");
-        sha256 = Objects.requireNonNullElse(sha256, "");
+        sha256 = Objects.requireNonNull(sha256, "sha256");
     }
 }

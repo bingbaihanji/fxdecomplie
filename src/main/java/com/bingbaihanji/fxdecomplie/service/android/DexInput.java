@@ -12,6 +12,7 @@ public record DexInput(String entryName, long size, DexByteSource source) {
 
     public DexInput {
         entryName = Objects.requireNonNullElse(entryName, "");
+        source = Objects.requireNonNull(source, "source");
     }
 
     /** 按需读取 DEX 字节. */
