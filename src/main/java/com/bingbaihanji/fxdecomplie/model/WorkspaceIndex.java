@@ -280,6 +280,22 @@ public final class WorkspaceIndex {
         return new WorkspaceIndex(classes, resources, classEntries);
     }
 
+    /** 构建文本资源索引;不读取 class 节点. */
+    public static List<ResourceIndexEntry> buildResources(FileTreeModel root) {
+        List<ResourceIndexEntry> resources = new ArrayList<>();
+        for (FileTreeNode node : collectNodes(root)) {
+            if (node == null || !node.isTextFile() || !node.hasByteSource()
+                    || node.isImageFile() || !shouldIndexResource(node)) {
+                continue;
+            }
+            byte[] bytes = readNodeBytes(node);
+            if (bytes != null) {
+                resources.add(new ResourceIndexEntry(node.getFullPath(), bytes, true));
+            }
+        }
+        return List.copyOf(resources);
+    }
+
     private static List<Callable<Void>> strideTasks(int size, int maxWorkers, IntConsumer body) {
         if (size <= 0) {
             return List.of();

@@ -2,6 +2,8 @@ package com.bingbaihanji.fxdecomplie.service;
 
 import com.bingbaihanji.fxdecomplie.model.Workspace;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.WorkspaceKind;
+import com.bingbaihanji.fxdecomplie.service.android.ApkWorkspaceIndexBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -52,6 +54,21 @@ public final class WorkspaceIndexService {
                     int previousPriority = Thread.currentThread().getPriority();
                     try {
                         Thread.currentThread().setPriority(Thread.MIN_PRIORITY);
+
+                        if (workspace.kind().isAndroid()) {
+                            reportProgress(workspace, 0, 1, "android");
+                            WorkspaceIndex androidIndex = ApkWorkspaceIndexBuilder.build(workspace);
+                            if (workspace.isClosed()) {
+                                workspace.failIndex(new CancellationException("工作区已关闭"));
+                                return;
+                            }
+                            workspace.setIndex(androidIndex);
+                            reportProgress(workspace, 1, 1, "done");
+                            log.info("APK/DEX 索引构建完成: {} ({} classes, {} resources)",
+                                    workspace.getName(), androidIndex.classes().size(),
+                                    androidIndex.resources().size());
+                            return;
+                        }
 
                         // 尝试从缓存加载
                         String fingerprint = WorkspaceIndexCache.computeFingerprint(
