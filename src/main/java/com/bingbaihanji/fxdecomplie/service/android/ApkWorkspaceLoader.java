@@ -1,0 +1,134 @@
+package com.bingbaihanji.fxdecomplie.service.android;
+
+import com.bingbaihanji.fxdecomplie.decompiler.jadx.ApkManifestAdapter;
+import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
+import com.bingbaihanji.fxdecomplie.model.Workspace;
+import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.WorkspaceKind;
+import com.bingbaihanji.fxdecomplie.model.android.DexClassInfo;
+import com.bingbaihanji.fxdecomplie.service.ClassDiscoverer;
+import com.bingbaihanji.fxdecomplie.service.FileTreeBuilder;
+import com.bingbaihanji.fxdecomplie.util.io.ByteUtils;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
+/**
+ * APK 工作区加载：类来自 DEX，清单解码为文本节点，其余条目保留原始资源.
+ *
+ * @author bingbaihanji
+ */
+public final class ApkWorkspaceLoader {
+
+    private ApkWorkspaceLoader() {
+        throw new AssertionError("utility class");
+    }
+
+    public static Workspace load(File apk, String contentStamp) throws IOException {
+        String workspaceId = ByteUtils.sha256Hex(
+                apk.getAbsolutePath() + "|" + contentStamp).substring(0, 16);
+        ApkArchive archive = new ApkArchive(apk);
+        DexClassProvider provider = null;
+        try {
+            List<ApkArchive.EntryInfo> entries = archive.entries();
+            List<DexInput> dexInputs = new ArrayList<>();
+            for (ApkArchive.EntryInfo entry : entries) {
+                if (AndroidInputDetector.isDexEntryName(entry.name())) {
+                    dexInputs.add(new DexInput(entry.name(), entry.size(),
+                            () -> archive.read(entry.name(), ApkLimits.MAX_DEX_BYTES)));
+                }
+            }
+            dexInputs.sort(Comparator.comparingInt(
+                    (DexInput input) -> dexOrder(input.entryName())));
+            provider = new DexClassProvider(workspaceId, dexInputs);
+            List<ClassDiscoverer.ClassEntry> treeEntries = new ArrayList<>();
+            for (DexClassInfo info : provider.classes()) {
+                treeEntries.add(new ClassDiscoverer.ClassEntry(
+                        info.simpleName() + ".class", info.fullPath(),
+                        FileTreeNode.NodeTypeEnum.CLASS_FILE, null,
+                        provider.loaderFor(info.internalName()), -1L, null, 1));
+            }
+
+            List<String> warnings = new ArrayList<>(provider.warnings());
+            String manifestXml = null;
+            ApkArchive.EntryInfo manifestEntry = archive.entry("AndroidManifest.xml");
+            try {
+                manifestXml = ApkManifestAdapter.decode(apk);
+            } catch (Exception e) {
+                warnings.add("AndroidManifest.xml 解码失败: "
+                        + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            }
+            if (manifestXml != null && !manifestXml.isBlank()) {
+                byte[] decoded = manifestXml.getBytes(StandardCharsets.UTF_8);
+                treeEntries.add(new ClassDiscoverer.ClassEntry(
+                        "AndroidManifest.xml", "AndroidManifest.xml",
+                        FileTreeNode.NodeTypeEnum.RESOURCE, decoded, null, decoded.length, null, 1));
+            } else if (manifestEntry != null) {
+                treeEntries.add(new ClassDiscoverer.ClassEntry(
+                        "AndroidManifest.xml", "AndroidManifest.xml",
+                        FileTreeNode.NodeTypeEnum.BINARY, null,
+                        () -> archive.read("AndroidManifest.xml", ApkLimits.MAX_MANIFEST_BYTES),
+                        manifestEntry.size(), null, 1));
+            }
+
+            for (ApkArchive.EntryInfo entry : entries) {
+                String name = entry.name();
+                if (entry.directory()
+                        || name.equals("AndroidManifest.xml")
+                        || AndroidInputDetector.isDexEntryName(name)) {
+                    continue;
+                }
+                FileTreeNode.NodeTypeEnum type = ClassDiscoverer.nodeTypeFor(name);
+                treeEntries.add(new ClassDiscoverer.ClassEntry(
+                        name.substring(name.lastIndexOf('/') + 1), name, type, null,
+                        () -> archive.read(name, ApkLimits.MAX_RESOURCE_BYTES),
+                        entry.size() < 0 ? -1L : entry.size(), null, 1));
+            }
+            for (ApkArchive.EntryInfo entry : entries) {
+                if (AndroidInputDetector.isDexEntryName(entry.name())) {
+                    treeEntries.add(new ClassDiscoverer.ClassEntry(
+                            entry.name(), entry.name(), FileTreeNode.NodeTypeEnum.BINARY,
+                            null, () -> archive.read(entry.name(), ApkLimits.MAX_DEX_BYTES),
+                            entry.size(), null, 1));
+                }
+            }
+
+            FileTreeModel treeRoot = FileTreeBuilder.build(apk.getName(), treeEntries);
+            var info = ApkInfoBuilder.build(manifestXml, provider.classes().size(),
+                    provider.dexInfos(), provider.duplicateClasses(), warnings);
+            Workspace workspace = new Workspace(apk.getName(), apk, treeRoot, true,
+                    WorkspaceIndex.EMPTY, contentStamp, WorkspaceKind.APK, info,
+                    provider.classes());
+            workspace.registerCloseable(provider);
+            workspace.registerCloseable(archive);
+            provider.prefetchAll();
+            return workspace;
+        } catch (RuntimeException e) {
+            if (provider != null) {
+                provider.close();
+            }
+            try {
+                archive.close();
+            } catch (IOException ignored) {
+            }
+            throw e;
+        }
+    }
+
+    private static int dexOrder(String name) {
+        if (name.equals("classes.dex")) {
+            return 1;
+        }
+        String digits = name.substring("classes".length(), name.length() - 4);
+        try {
+            return Integer.parseInt(digits);
+        } catch (NumberFormatException e) {
+            return Integer.MAX_VALUE;
+        }
+    }
+}
