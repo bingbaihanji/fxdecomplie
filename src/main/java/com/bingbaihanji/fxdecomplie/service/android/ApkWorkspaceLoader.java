@@ -84,6 +84,11 @@ public final class ApkWorkspaceLoader {
                     continue;
                 }
                 FileTreeNode.NodeTypeEnum type = ClassDiscoverer.nodeTypeFor(name);
+                if (type == FileTreeNode.NodeTypeEnum.RESOURCE
+                        && name.startsWith("res/")
+                        && name.toLowerCase().endsWith(".xml")) {
+                    type = FileTreeNode.NodeTypeEnum.BINARY;
+                }
                 treeEntries.add(new ClassDiscoverer.ClassEntry(
                         name.substring(name.lastIndexOf('/') + 1), name, type, null,
                         () -> archive.read(name, ApkLimits.MAX_RESOURCE_BYTES),

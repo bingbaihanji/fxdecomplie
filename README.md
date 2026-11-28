@@ -1,11 +1,12 @@
 # FxDecompiler
 
-基于 JDK 25 / JavaFX 25 的 Java 字节码反编译桌面工具。支持打开 JAR、ZIP、目录和单个 class 文件，提供多引擎反编译、字节码视图、全局搜索、用法查找、继承分析、代码导出等能力。
+基于 JDK 25 / JavaFX 25 的 Java 字节码反编译桌面工具。支持打开 JAR、ZIP、APK、DEX、目录和单个 class 文件，提供多引擎反编译、字节码视图、全局搜索、用法查找、继承分析、代码导出等能力。
 
 ## 功能
 
 - **多引擎反编译** — Vineflower / CFR / Procyon / JD-Core / JADX / bdec，一键切换，支持引擎级自定义选项（默认引擎为 JADX）
-- **工作区管理** — 打开 JAR、ZIP、目录、class 文件，按包树浏览，多工作区标签页
+- **APK/DEX 支持** — 打开 APK 或独立 DEX，自动展开 MultiDex 类、解码 AndroidManifest、浏览 res/assets/lib/META-INF，并提供 APK 信息标签页
+- **工作区管理** — 打开 JAR、ZIP、APK、DEX、目录、class 文件，按包树浏览，多工作区标签页
 - **代码编辑器** — 语法高亮（VS Code 主题）、行号、代码折叠、Ctrl+Click 导航跳转
 - **字节码视图** — javap 风格字节码/汇编展示，与源码视图并列
 - **类信息面板** — 访问标志、常量池统计、方法/字段列表
@@ -69,6 +70,7 @@ java -jar bin/fxdecomplie.jar --open /path/to/app.jar
 | 语言 / 运行时 | Java 25 + JavaFX 25.0.1 |
 | 代码编辑器 | jfx.incubator.richtext CodeArea |
 | 反编译引擎 | Vineflower 1.12.0 / CFR 0.152 / Procyon 0.6.0 / JD-Core 1.1.3 / JADX（自维护内核）/ bdec 1.0.0 |
+| DEX 转换 | dex2jar 2.4.28（`de.femtopedia.dex2jar:dex-translator`） |
 | 字节码分析 | ASM 9.9 |
 | 类扫描（vendored） | ClassGraph 4.8.184（`com.bingbaihanji.classgraph`） |
 | 缓存 | 自定义 L2/L3 缓存 |
@@ -99,6 +101,7 @@ src/main/java/
 │   │   └── reference/ # 继承引用视图模型
 │   ├── rename/        # 项目级持久化重命名服务
 │   ├── service/       # 发现、索引、反编译、搜索、导出、导航
+│   │   ├── android/   # APK/DEX 输入、DEX 转换缓存与清单解析
 │   │   ├── cache/     # CacheManager / CacheKeys / SourceSnapshotCache
 │   │   ├── classscan/ # ClassGraph 扫描适配（ClassScanService）
 │   │   ├── decompile/ # L2/L3 缓存协调（DecompileCacheService）
@@ -140,7 +143,7 @@ src/main/java/
 
 ### MCP 服务
 
-设置页可启用 MCP 服务：默认只绑定 `127.0.0.1`，可切换局域网地址；强制 Bearer Token，支持 Streamable HTTP（`/mcp`）和旧版 HTTP+SSE（`/sse`+`/message`）。`mcp/` 层只依赖 service/model/config/decompiler/util/rename，不直接操作 JavaFX；AI 打开的工作区通过 `WorkspaceSessionRegistry` 同步到 GUI 标签页。工具覆盖工作区、包/资源列表、类信息/方法级源码/字节码/资源、继承、用法、搜索、重命名映射读取，以及 GUI 类标签页（源码可指定引擎，或打开 Hex 视图）、异步的引擎对比、反混淆建议和导出；导出工具需在设置页单独启用。
+设置页可启用 MCP 服务：默认只绑定 `127.0.0.1`，可切换局域网地址；强制 Bearer Token，支持 Streamable HTTP（`/mcp`）和旧版 HTTP+SSE（`/sse`+`/message`）。`mcp/` 层只依赖 service/model/config/decompiler/util/rename，不直接操作 JavaFX；AI 打开的工作区通过 `WorkspaceSessionRegistry` 同步到 GUI 标签页。工具覆盖工作区、包/资源列表、类信息/方法级源码/字节码/资源、APK 信息、继承、用法、搜索、重命名映射读取，以及 GUI 类标签页（源码可指定引擎，或打开 Hex 视图）、异步的引擎对比、反混淆建议和导出；导出工具需在设置页单独启用。
 
 ### Ctrl+Click 导航
 
@@ -155,6 +158,7 @@ src/main/java/
 ├── config/config.json    # 窗口/主题/引擎/导出/搜索/平台/MCP 偏好
 ├── cache/
 │   ├── decompile/v1/     # L3 磁盘反编译缓存
+│   ├── dex/v1/           # DEX 转 class 缓存（按 DEX 哈希）
 │   ├── index/v1/         # 工作区索引缓存（GZIP）
 │   ├── jadx/runtime/     # JADX 运行期临时目录（不参与缓存清理）
 │   ├── tmp/              # 统一临时目录
@@ -175,7 +179,7 @@ src/main/java/
 1. JAR 同级目录 `language/` 文件夹（外部文件，方便用户自定义）
 2. classpath `resources/language/`（内置默认）
 
-当前中英文语言包各 619 个 key，覆盖全部 UI 文本。
+当前中英文语言包各 632 个 key，覆盖全部 UI 文本。
 
 ## 维护约定
 
