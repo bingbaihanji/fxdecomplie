@@ -1,14 +1,21 @@
 package com.bingbaihanji.fxdecomplie.model;
 
+import com.bingbaihanji.fxdecomplie.model.android.ApkInfo;
+import com.bingbaihanji.fxdecomplie.model.android.DexClassInfo;
 import com.bingbaihanji.fxdecomplie.util.jvm.ClassNameUtil;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -30,6 +37,20 @@ public class Workspace implements AutoCloseable {
 
     /** 是否为归档文件(JAR/ZIP) */
     private final boolean isArchive;
+
+    private static final Logger log = LoggerFactory.getLogger(Workspace.class);
+
+    /** 工作区输入类型 */
+    private final WorkspaceKind kind;
+
+    /** APK 摘要信息 */
+    private final Optional<ApkInfo> androidInfo;
+
+    /** DEX 类元数据,用于 APK/DEX 索引;普通工作区为空 */
+    private final List<DexClassInfo> androidClasses;
+
+    /** 工作区级可关闭资源;在节点 cleanup 之后关闭 */
+    private final List<AutoCloseable> closeables = new CopyOnWriteArrayList<>();
 
     /** 工作区加载时的内容指纹,用于反编译缓存键 */
     private final String contentStamp;
@@ -58,20 +79,32 @@ public class Workspace implements AutoCloseable {
      * @param isArchive  是否为归档文件
      */
     public Workspace(String name, File sourceFile, FileTreeModel treeRoot, boolean isArchive) {
-        this(name, sourceFile, treeRoot, isArchive, WorkspaceIndex.EMPTY, "");
+        this(name, sourceFile, treeRoot, isArchive, WorkspaceIndex.EMPTY, "",
+                isArchive ? WorkspaceKind.ARCHIVE : WorkspaceKind.DIRECTORY, null, List.of());
     }
 
     public Workspace(String name, File sourceFile, FileTreeModel treeRoot,
                      boolean isArchive, WorkspaceIndex index) {
-        this(name, sourceFile, treeRoot, isArchive, index, "");
+        this(name, sourceFile, treeRoot, isArchive, index, "",
+                isArchive ? WorkspaceKind.ARCHIVE : WorkspaceKind.DIRECTORY, null, List.of());
     }
 
     public Workspace(String name, File sourceFile, FileTreeModel treeRoot,
                      boolean isArchive, WorkspaceIndex index, String contentStamp) {
+        this(name, sourceFile, treeRoot, isArchive, index, contentStamp,
+                isArchive ? WorkspaceKind.ARCHIVE : WorkspaceKind.DIRECTORY, null, List.of());
+    }
+
+    public Workspace(String name, File sourceFile, FileTreeModel treeRoot,
+                     boolean isArchive, WorkspaceIndex index, String contentStamp,
+                     WorkspaceKind kind, ApkInfo androidInfo, List<DexClassInfo> androidClasses) {
         this.name = Objects.requireNonNull(name, "name");
         this.sourceFile = Objects.requireNonNull(sourceFile, "sourceFile");
         this.treeRoot = Objects.requireNonNull(treeRoot, "treeRoot");
         this.isArchive = isArchive;
+        this.kind = kind == null ? WorkspaceKind.ARCHIVE : kind;
+        this.androidInfo = Optional.ofNullable(androidInfo);
+        this.androidClasses = List.copyOf(androidClasses == null ? List.of() : androidClasses);
         this.contentStamp = contentStamp == null || contentStamp.isBlank()
                 ? sourceFile.lastModified() + "_" + (sourceFile.isFile() ? sourceFile.length() : 0L)
                 : contentStamp;
@@ -135,6 +168,28 @@ public class Workspace implements AutoCloseable {
     /** @return 是否为归档文件 */
     public boolean isArchive() {
         return isArchive;
+    }
+
+    /** @return 工作区输入类型 */
+    public WorkspaceKind kind() {
+        return kind;
+    }
+
+    /** @return APK 摘要信息;非 APK 工作区为空 */
+    public Optional<ApkInfo> androidInfo() {
+        return androidInfo;
+    }
+
+    /** @return DEX 类元数据;普通工作区为空 */
+    public List<DexClassInfo> androidClasses() {
+        return androidClasses;
+    }
+
+    /** 注册工作区级资源,关闭工作区时在节点 cleanup 之后关闭. */
+    public void registerCloseable(AutoCloseable closeable) {
+        if (closeable != null && !closed) {
+            closeables.add(closeable);
+        }
     }
 
     public String getContentStamp() {
@@ -235,19 +290,26 @@ public class Workspace implements AutoCloseable {
     public void close() {
         closed = true;
         indexFuture.cancel(true);
-        if (treeRoot == null) {
-            return;
-        }
-        ArrayDeque<FileTreeModel> queue = new ArrayDeque<>();
-        queue.add(treeRoot);
-        while (!queue.isEmpty()) {
-            FileTreeModel item = queue.removeFirst();
-            FileTreeNode node = item.getValue();
-            if (node != null) {
-                node.close();
+        if (treeRoot != null) {
+            ArrayDeque<FileTreeModel> queue = new ArrayDeque<>();
+            queue.add(treeRoot);
+            while (!queue.isEmpty()) {
+                FileTreeModel item = queue.removeFirst();
+                FileTreeNode node = item.getValue();
+                if (node != null) {
+                    node.close();
+                }
+                queue.addAll(item.getChildren());
             }
-            queue.addAll(item.getChildren());
         }
+        for (AutoCloseable closeable : closeables) {
+            try {
+                closeable.close();
+            } catch (Exception e) {
+                log.warn("关闭工作区资源失败: {}", sourceFile.getAbsolutePath(), e);
+            }
+        }
+        closeables.clear();
     }
 
     /**
