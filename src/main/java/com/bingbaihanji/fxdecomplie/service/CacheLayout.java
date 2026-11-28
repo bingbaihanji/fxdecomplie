@@ -36,6 +36,8 @@ public final class CacheLayout {
 
     private static final String INDEX_DIR = "index";
 
+    private static final String DEX_DIR = "dex";
+
     private static final String VERSION = "v1";
 
     private static final String LEGACY_DECOMPILE_DIR = "v2";
@@ -65,6 +67,18 @@ public final class CacheLayout {
 
     public static Path indexDir() {
         return cacheRoot().resolve(INDEX_DIR).resolve(VERSION);
+    }
+
+    public static Path dexDir() {
+        return cacheRoot().resolve(DEX_DIR).resolve(VERSION);
+    }
+
+    /** 转换后的 class 缓存 ZIP 路径. */
+    public static Path dexPath(String converterVersion, String workspaceId, String dexHash) {
+        return dexDir()
+                .resolve(safeSegment(converterVersion))
+                .resolve(safeSegment(workspaceId))
+                .resolve(safeSegment(dexHash) + ".zip");
     }
 
     public static Path jadxDir() {
