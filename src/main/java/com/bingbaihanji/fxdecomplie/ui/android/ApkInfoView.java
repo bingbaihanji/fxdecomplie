@@ -48,22 +48,29 @@ public final class ApkInfoView extends ScrollPane {
         grid.setVgap(6);
         int row = 0;
         addRow(grid, row++, I18nUtil.getString("apk.info.package"), info.packageName());
-        addRow(grid, row++, I18nUtil.getString("apk.info.version"),
-                info.versionName() + " (" + info.versionCode() + ")");
+        addRow(grid, row++, I18nUtil.getString("apk.info.version"), versionText(info));
         addRow(grid, row++, I18nUtil.getString("apk.info.sdk"), sdkText(info));
         addRow(grid, row++, I18nUtil.getString("apk.info.application"), info.applicationClass());
         addRow(grid, row++, I18nUtil.getString("apk.info.mainActivity"), info.mainActivity());
         addRow(grid, row++, I18nUtil.getString("apk.info.classes"),
                 Integer.toString(info.classCount()));
-        addRow(grid, row++, I18nUtil.getString("apk.info.dex"),
-                info.dexInfos().size() + " / " + info.duplicateClasses().size()
-                        + " duplicate");
+        addRow(grid, row++, I18nUtil.getString("apk.info.dexCount"),
+                Integer.toString(info.dexInfos().size()));
+        addRow(grid, row++, I18nUtil.getString("apk.info.duplicateClasses"),
+                Integer.toString(info.duplicateClasses().size()));
         return grid;
     }
 
+    private static String versionText(ApkInfo info) {
+        if (info.versionName().isBlank() && info.versionCode() == 0L) {
+            return "-";
+        }
+        return info.versionName() + " (" + info.versionCode() + ")";
+    }
+
     private static String sdkText(ApkInfo info) {
-        return "min=" + value(info.minSdk()) + ", target=" + value(info.targetSdk())
-                + ", compile=" + value(info.compileSdk());
+        return I18nUtil.getString("apk.info.sdkValue", value(info.minSdk()),
+                value(info.targetSdk()), value(info.compileSdk()));
     }
 
     private static String value(Integer value) {
@@ -93,9 +100,21 @@ public final class ApkInfoView extends ScrollPane {
     }
 
     private static String componentText(ApkComponent component) {
-        String flags = (component.exported() ? " exported" : "")
-                + (component.enabled() ? "" : " disabled");
-        return component.type().name() + "  " + component.name() + flags;
+        String flags = (component.exported()
+                ? " " + I18nUtil.getString("apk.info.component.exported") : "")
+                + (component.enabled()
+                ? "" : " " + I18nUtil.getString("apk.info.component.disabled"));
+        return componentType(component.type()) + "  " + component.name() + flags;
+    }
+
+    private static String componentType(ApkComponent.ComponentType type) {
+        return I18nUtil.getString(switch (type) {
+            case ACTIVITY -> "apk.info.component.activity";
+            case ACTIVITY_ALIAS -> "apk.info.component.activityAlias";
+            case SERVICE -> "apk.info.component.service";
+            case RECEIVER -> "apk.info.component.receiver";
+            case PROVIDER -> "apk.info.component.provider";
+        });
     }
 
     private static Node listOrEmpty(java.util.List<String> items, String emptyText) {
