@@ -23,6 +23,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -39,6 +40,7 @@ public final class DexClassProvider implements AutoCloseable {
     private static final int READ_FLAGS = DexFileReader.SKIP_CODE
             | DexFileReader.SKIP_DEBUG
             | DexFileReader.SKIP_ANNOTATION
+            | DexFileReader.SKIP_FIELD_CONSTANT
             | DexFileReader.IGNORE_READ_EXCEPTION;
 
     private final String workspaceId;
@@ -58,6 +60,8 @@ public final class DexClassProvider implements AutoCloseable {
     private final Map<String, DexConversion> conversions = new ConcurrentHashMap<>();
 
     private final Map<String, Object> conversionLocks = new ConcurrentHashMap<>();
+
+    private final Set<DexSource> dexSources = new HashSet<>();
 
     private volatile boolean closed;
 
@@ -85,6 +89,7 @@ public final class DexClassProvider implements AutoCloseable {
             reader.accept(fileNode, READ_FLAGS);
             DexSource source = new DexSource(input, sha256,
                     fileNode.dexVersion, fileNode.clzs.size());
+            dexSources.add(source);
             dexInfos.add(new DexInfo(input.entryName(), fileNode.dexVersion,
                     fileNode.clzs.size(), bytes.length, sha256));
             for (DexClassNode classNode : fileNode.clzs) {
@@ -103,7 +108,9 @@ public final class DexClassProvider implements AutoCloseable {
         }
         String fullPath = internalName + ".class";
         if (classes.containsKey(internalName)) {
-            duplicateClasses.add(internalName);
+            if (duplicateClasses.size() < 5000 && !duplicateClasses.contains(internalName)) {
+                duplicateClasses.add(internalName);
+            }
             return;
         }
         List<MemberIndexEntry> methods = new ArrayList<>();
@@ -162,27 +169,39 @@ public final class DexClassProvider implements AutoCloseable {
         if (closed) {
             throw new IOException("DEX provider 已关闭");
         }
-        String name = ClassNameUtil.normalizeInternalName(internalName);
-        DexSource source = classSources.get(name);
+        DexSource source = classSources.get(internalName);
+        String name = internalName;
+        if (source == null) {
+            name = ClassNameUtil.normalizeInternalName(internalName);
+            source = classSources.get(name);
+        }
         if (source == null) {
             throw new IOException("DEX 中不存在类: " + internalName);
         }
         DexConversion conversion = conversionFor(source);
+        if (closed) {
+            closeQuietly(conversion);
+            throw new IOException("DEX provider 已关闭");
+        }
         String entryName = conversion.entryNames.get(name);
         if (entryName == null) {
             throw new IOException("转换后的 class 缺失: " + name);
         }
-        ZipEntry entry = conversion.zip.getEntry(entryName);
-        if (entry == null) {
-            throw new IOException("转换后的 class 条目缺失: " + entryName);
-        }
-        try (InputStream in = conversion.zip.getInputStream(entry)) {
-            return in.readAllBytes();
+        try {
+            ZipEntry entry = conversion.zip.getEntry(entryName);
+            if (entry == null) {
+                throw new IOException("转换后的 class 条目缺失: " + entryName);
+            }
+            try (InputStream in = conversion.zip.getInputStream(entry)) {
+                return in.readAllBytes();
+            }
+        } catch (IllegalStateException e) {
+            throw new IOException("DEX 转换 ZIP 已关闭: " + name, e);
         }
     }
 
     public void prefetchAll() {
-        for (DexSource source : new HashSet<>(classSources.values())) {
+        for (DexSource source : dexSources) {
             conversionService.prefetch(workspaceId, source);
         }
     }
@@ -193,34 +212,35 @@ public final class DexClassProvider implements AutoCloseable {
             return existing;
         }
         Object lock = conversionLocks.computeIfAbsent(source.sha256(), key -> new Object());
-        try {
-            synchronized (lock) {
-                existing = conversions.get(source.sha256());
-                if (existing != null) {
-                    return existing;
-                }
-                DexConversion created = openConversion(source);
-                conversions.put(source.sha256(), created);
-                return created;
+        synchronized (lock) {
+            existing = conversions.get(source.sha256());
+            if (existing != null) {
+                return existing;
             }
-        } finally {
-            conversionLocks.remove(source.sha256(), lock);
+            DexConversion created = openConversion(source);
+            conversions.put(source.sha256(), created);
+            return created;
         }
     }
 
     private DexConversion openConversion(DexSource source) throws IOException {
         var path = conversionService.convert(workspaceId, source);
         ZipFile zip = new ZipFile(path.toFile());
-        Map<String, String> entryNames = new HashMap<>();
-        Enumeration<? extends ZipEntry> entries = zip.entries();
-        while (entries.hasMoreElements()) {
-            ZipEntry entry = entries.nextElement();
-            String name = entry.getName();
-            if (!entry.isDirectory() && name.endsWith(".class")) {
-                entryNames.put(name.substring(0, name.length() - 6), name);
+        try {
+            Map<String, String> entryNames = new HashMap<>();
+            Enumeration<? extends ZipEntry> entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                String name = entry.getName();
+                if (!entry.isDirectory() && name.endsWith(".class")) {
+                    entryNames.put(name.substring(0, name.length() - 6), name);
+                }
             }
+            return new DexConversion(zip, entryNames);
+        } catch (RuntimeException e) {
+            closeQuietly(new DexConversion(zip, Map.of()));
+            throw e;
         }
-        return new DexConversion(zip, entryNames);
     }
 
     private static String internalName(String descriptor) {
@@ -238,14 +258,24 @@ public final class DexClassProvider implements AutoCloseable {
         closed = true;
         conversionService.close();
         for (DexConversion conversion : conversions.values()) {
-            try {
-                conversion.zip.close();
-            } catch (IOException e) {
-                log.debug("关闭 DEX 转换 ZIP 失败", e);
-            }
+            closeQuietly(conversion);
         }
         conversions.clear();
         conversionLocks.clear();
+        classes.clear();
+        classSources.clear();
+        dexSources.clear();
+        dexInfos.clear();
+        duplicateClasses.clear();
+        warnings.clear();
+    }
+
+    private static void closeQuietly(DexConversion conversion) {
+        try {
+            conversion.zip.close();
+        } catch (IOException e) {
+            log.debug("关闭 DEX 转换 ZIP 失败", e);
+        }
     }
 
     private record DexConversion(ZipFile zip, Map<String, String> entryNames) {
