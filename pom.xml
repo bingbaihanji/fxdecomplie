@@ -156,6 +156,16 @@
             <artifactId>asm-util</artifactId>
             <version>${asm.version}</version>
         </dependency>
+        <dependency>
+            <groupId>org.ow2.asm</groupId>
+            <artifactId>asm-tree</artifactId>
+            <version>${asm.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.ow2.asm</groupId>
+            <artifactId>asm-commons</artifactId>
+            <version>${asm.version}</version>
+        </dependency>
 
         <!-- dex2jar — DEX 转 JVM class（APK/DEX 支持） -->
         <dependency>
@@ -277,6 +287,12 @@
                                     <excludes>
                                         <exclude>module-info.class</exclude>
                                         <exclude>META-INF/versions/*/module-info.class</exclude>
+                                    </excludes>
+                                </filter>
+                                <filter>
+                                    <artifact>de.femtopedia.dex2jar:d2j-external</artifact>
+                                    <excludes>
+                                        <exclude>org/objectweb/asm/**</exclude>
                                     </excludes>
                                 </filter>
                             </filters>
