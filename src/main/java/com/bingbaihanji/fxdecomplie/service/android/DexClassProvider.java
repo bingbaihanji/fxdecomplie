@@ -75,6 +75,10 @@ public final class DexClassProvider implements AutoCloseable {
         }
         try {
             byte[] bytes = input.source().read();
+            if (bytes.length > ApkLimits.MAX_DEX_BYTES) {
+                warnings.add("DEX 实际大小超过限额，已跳过: " + input.entryName());
+                return;
+            }
             String sha256 = ByteUtils.sha256Hex(bytes);
             DexFileReader reader = new DexFileReader(bytes);
             DexFileNode fileNode = new DexFileNode();

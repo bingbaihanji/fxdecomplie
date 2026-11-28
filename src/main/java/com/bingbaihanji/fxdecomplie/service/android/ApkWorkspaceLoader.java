@@ -38,16 +38,22 @@ public final class ApkWorkspaceLoader {
             List<ApkArchive.EntryInfo> entries = archive.entries();
             List<DexInput> dexInputs = new ArrayList<>();
             for (ApkArchive.EntryInfo entry : entries) {
-                if (AndroidInputDetector.isDexEntryName(entry.name())) {
-                    dexInputs.add(new DexInput(entry.name(), entry.size(),
-                            () -> archive.read(entry.name(), ApkLimits.MAX_DEX_BYTES)));
+                if (!AndroidInputDetector.isDexEntryName(entry.name())) {
+                    continue;
                 }
+                if (dexInputs.size() >= ApkLimits.MAX_DEX_COUNT) {
+                    break;
+                }
+                dexInputs.add(new DexInput(entry.name(), entry.size(),
+                        () -> archive.read(entry.name(), ApkLimits.MAX_DEX_BYTES)));
             }
             dexInputs.sort(Comparator.comparingInt(
                     (DexInput input) -> dexOrder(input.entryName())));
             provider = new DexClassProvider(workspaceId, dexInputs);
-            List<ClassDiscoverer.ClassEntry> treeEntries = new ArrayList<>();
-            for (DexClassInfo info : provider.classes()) {
+            List<DexClassInfo> classInfos = provider.classes();
+            List<ClassDiscoverer.ClassEntry> treeEntries =
+                    new ArrayList<>(classInfos.size() + entries.size());
+            for (DexClassInfo info : classInfos) {
                 treeEntries.add(new ClassDiscoverer.ClassEntry(
                         info.simpleName() + ".class", info.fullPath(),
                         FileTreeNode.NodeTypeEnum.CLASS_FILE, null,
@@ -57,17 +63,21 @@ public final class ApkWorkspaceLoader {
             List<String> warnings = new ArrayList<>(provider.warnings());
             String manifestXml = null;
             ApkArchive.EntryInfo manifestEntry = archive.entry("AndroidManifest.xml");
-            try {
-                manifestXml = ApkManifestAdapter.decode(apk);
-            } catch (Exception e) {
-                warnings.add("AndroidManifest.xml 解码失败: "
-                        + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            if (manifestEntry != null) {
+                try {
+                    manifestXml = ApkManifestAdapter.decode(apk);
+                } catch (Exception e) {
+                    warnings.add("AndroidManifest.xml 解码失败: "
+                            + (e.getMessage() == null
+                            ? e.getClass().getSimpleName() : e.getMessage()));
+                }
             }
             if (manifestXml != null && !manifestXml.isBlank()) {
                 byte[] decoded = manifestXml.getBytes(StandardCharsets.UTF_8);
                 treeEntries.add(new ClassDiscoverer.ClassEntry(
                         "AndroidManifest.xml", "AndroidManifest.xml",
-                        FileTreeNode.NodeTypeEnum.RESOURCE, decoded, null, decoded.length, null, 1));
+                        FileTreeNode.NodeTypeEnum.RESOURCE, decoded,
+                        () -> decoded, decoded.length, null, 1));
             } else if (manifestEntry != null) {
                 treeEntries.add(new ClassDiscoverer.ClassEntry(
                         "AndroidManifest.xml", "AndroidManifest.xml",
@@ -86,6 +96,7 @@ public final class ApkWorkspaceLoader {
                 FileTreeNode.NodeTypeEnum type = ClassDiscoverer.nodeTypeFor(name);
                 if (type == FileTreeNode.NodeTypeEnum.RESOURCE
                         && name.startsWith("res/")
+                        && !name.startsWith("res/raw/")
                         && name.toLowerCase().endsWith(".xml")) {
                     type = FileTreeNode.NodeTypeEnum.BINARY;
                 }
@@ -104,11 +115,11 @@ public final class ApkWorkspaceLoader {
             }
 
             FileTreeModel treeRoot = FileTreeBuilder.build(apk.getName(), treeEntries);
-            var info = ApkInfoBuilder.build(manifestXml, provider.classes().size(),
+            var info = ApkInfoBuilder.build(manifestXml, classInfos.size(),
                     provider.dexInfos(), provider.duplicateClasses(), warnings);
             Workspace workspace = new Workspace(apk.getName(), apk, treeRoot, true,
                     WorkspaceIndex.EMPTY, contentStamp, WorkspaceKind.APK, info,
-                    provider.classes());
+                    classInfos);
             workspace.registerCloseable(provider);
             workspace.registerCloseable(archive);
             provider.prefetchAll();
