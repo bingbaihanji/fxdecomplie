@@ -20,10 +20,6 @@ public final class ApkArchive implements AutoCloseable {
 
     private static final int READ_BUFFER = 8192;
 
-    private static final int MAX_ZIP_ENTRIES = 200_000;
-
-    private static final long MAX_TOTAL_BYTES = 4L * 1024 * 1024 * 1024;
-
     private final ZipFile zip;
 
     private final List<EntryInfo> entries;
@@ -36,14 +32,14 @@ public final class ApkArchive implements AutoCloseable {
             Enumeration<? extends ZipEntry> enumeration = zip.entries();
             while (enumeration.hasMoreElements()) {
                 ZipEntry entry = enumeration.nextElement();
-                if (discovered.size() >= MAX_ZIP_ENTRIES) {
-                    throw new IOException("APK 条目数超过限额: " + MAX_ZIP_ENTRIES);
+                if (discovered.size() >= ApkLimits.MAX_ZIP_ENTRIES) {
+                    throw new IOException("APK 条目数超过限额: " + ApkLimits.MAX_ZIP_ENTRIES);
                 }
                 long size = entry.getSize();
                 if (size > 0) {
                     total += size;
                 }
-                if (total > MAX_TOTAL_BYTES) {
+                if (total > ApkLimits.MAX_TOTAL_BYTES) {
                     throw new IOException("APK 解压总大小超过限额");
                 }
                 discovered.add(new EntryInfo(entry.getName(), size, entry.isDirectory()));
