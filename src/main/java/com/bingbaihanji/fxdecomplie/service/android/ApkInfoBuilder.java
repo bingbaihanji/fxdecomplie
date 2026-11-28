@@ -118,8 +118,19 @@ public final class ApkInfoBuilder {
     private static String findMainActivity(Document document, String packageName) {
         for (String tag : List.of("activity", "activity-alias")) {
             for (Element element : elements(document, tag)) {
-                if (hasMainLauncher(element)) {
-                    return resolveComponent(packageName, androidAttr(element, "name"));
+                if (!hasMainLauncher(element)) {
+                    continue;
+                }
+                String name = androidAttr(element, "name");
+                if ("activity-alias".equals(tag)) {
+                    String target = androidAttr(element, "targetActivity");
+                    if (!target.isBlank()) {
+                        name = target;
+                    }
+                }
+                String resolved = resolveComponent(packageName, name);
+                if (!resolved.isBlank()) {
+                    return resolved;
                 }
             }
         }
@@ -127,19 +138,24 @@ public final class ApkInfoBuilder {
     }
 
     private static boolean hasMainLauncher(Element element) {
-        boolean main = false;
-        boolean launcher = false;
-        for (Element action : elements(element, "action")) {
-            if ("android.intent.action.MAIN".equals(androidAttr(action, "name"))) {
-                main = true;
+        for (Element filter : directChildren(element, "intent-filter")) {
+            boolean main = false;
+            boolean launcher = false;
+            for (Element action : directChildren(filter, "action")) {
+                if ("android.intent.action.MAIN".equals(androidAttr(action, "name"))) {
+                    main = true;
+                }
+            }
+            for (Element category : directChildren(filter, "category")) {
+                if ("android.intent.category.LAUNCHER".equals(androidAttr(category, "name"))) {
+                    launcher = true;
+                }
+            }
+            if (main && launcher) {
+                return true;
             }
         }
-        for (Element category : elements(element, "category")) {
-            if ("android.intent.category.LAUNCHER".equals(androidAttr(category, "name"))) {
-                launcher = true;
-            }
-        }
-        return main && launcher;
+        return false;
     }
 
     private static List<Element> elements(Document document, String tag) {
@@ -153,11 +169,11 @@ public final class ApkInfoBuilder {
         return result;
     }
 
-    private static List<Element> elements(Element element, String tag) {
+    private static List<Element> directChildren(Element parent, String tag) {
         List<Element> result = new ArrayList<>();
-        NodeList nodes = element.getElementsByTagName(tag);
+        NodeList nodes = parent.getChildNodes();
         for (int i = 0; i < nodes.getLength(); i++) {
-            if (nodes.item(i) instanceof Element child) {
+            if (nodes.item(i) instanceof Element child && tag.equals(child.getTagName())) {
                 result.add(child);
             }
         }
