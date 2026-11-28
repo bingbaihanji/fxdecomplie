@@ -5,11 +5,13 @@ import com.bingbaihanji.fxdecomplie.model.CommentScope;
 import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.Workspace;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.WorkspaceKind;
 import com.bingbaihanji.fxdecomplie.rename.RenameService;
 import com.bingbaihanji.fxdecomplie.service.NavigationService;
 import com.bingbaihanji.fxdecomplie.service.WorkspaceIndexService;
 import com.bingbaihanji.fxdecomplie.service.cache.CacheManager;
 import com.bingbaihanji.fxdecomplie.service.reference.InheritanceReferenceIndexService;
+import com.bingbaihanji.fxdecomplie.ui.android.ApkInfoView;
 import com.bingbaihanji.fxdecomplie.ui.code.CodeEditorTab;
 import com.bingbaihanji.fxdecomplie.ui.code.SplitEditorPane;
 import com.bingbaihanji.fxdecomplie.ui.code.StatusBar;
@@ -800,6 +802,20 @@ public final class WorkspaceTabManager {
         });
 
         Tab tab = new Tab(workspace.getName(), splitPane);
+        if (workspace.kind() == WorkspaceKind.APK && workspace.androidInfo().isPresent()) {
+            ApkInfoView infoView = new ApkInfoView(workspace.androidInfo().orElseThrow(),
+                    className -> {
+                        String fullPath = className.replace('.', '/') + ".class";
+                        FileTreeNode target = workspace.findNodeByPath(fullPath);
+                        if (target != null) {
+                            onClassClick.accept(target, codeTabPane);
+                        }
+                    });
+            Tab infoTab = new Tab(I18nUtil.getString("tab.apkInfo"), infoView);
+            infoTab.setClosable(true);
+            codeTabPane.getTabs().add(infoTab);
+            codeTabPane.getSelectionModel().select(infoTab);
+        }
         setupWorkspaceTabContextMenu(tab, workspace);
         WorkspaceTools tools = new WorkspaceTools(
                 editorSplitPane, bottomToolContainer, sideTabPane, outlineTab, inheritTab, commentsTab);
