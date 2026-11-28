@@ -49,13 +49,13 @@ public final class ClassDiscoverer {
     public static List<ClassEntry> discover(File file) throws IOException {
         String name = file.getName().toLowerCase();
         log.debug("发现文件条目: {} ({} bytes)", file.getAbsolutePath(), file.length());
-        if (name.endsWith(".jar") || name.endsWith(".zip") || name.endsWith(".apk")) {
-            List<ClassEntry> entries = discoverJar(file);
-            log.info("JAR/ZIP 发现 {} 个条目: {}", entries.size(), file.getName());
-            return entries;
-        } else if (file.isDirectory()) {
+        if (file.isDirectory()) {
             List<ClassEntry> entries = discoverDirectory(file);
             log.info("目录发现 {} 个条目: {}", entries.size(), file.getName());
+            return entries;
+        } else if (name.endsWith(".jar") || name.endsWith(".zip") || name.endsWith(".apk")) {
+            List<ClassEntry> entries = discoverJar(file);
+            log.info("归档发现 {} 个条目: {}", entries.size(), file.getName());
             return entries;
         } else if (name.endsWith(".class")) {
             List<ClassEntry> entries = discoverClassFile(file);

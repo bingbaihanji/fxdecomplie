@@ -43,6 +43,10 @@ public final class DexWorkspaceLoader {
                 log.warn("加载 DEX 时出现警告: {} ({})", dexFile.getName(),
                         provider.warnings());
             }
+            if (classes.isEmpty() && !provider.warnings().isEmpty()) {
+                throw new IOException("DEX 解析失败: "
+                        + String.join("; ", provider.warnings()));
+            }
             List<ClassDiscoverer.ClassEntry> entries = new ArrayList<>(classes.size() + 1);
             for (DexClassInfo info : classes) {
                 entries.add(new ClassDiscoverer.ClassEntry(
@@ -59,6 +63,9 @@ public final class DexWorkspaceLoader {
             workspace.registerCloseable(provider);
             provider.prefetchAll();
             return workspace;
+        } catch (IOException e) {
+            provider.close();
+            throw e;
         } catch (RuntimeException | Error e) {
             provider.close();
             throw e;
