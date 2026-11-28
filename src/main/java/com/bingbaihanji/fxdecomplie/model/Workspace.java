@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -102,7 +103,9 @@ public class Workspace implements AutoCloseable {
         this.sourceFile = Objects.requireNonNull(sourceFile, "sourceFile");
         this.treeRoot = Objects.requireNonNull(treeRoot, "treeRoot");
         this.isArchive = isArchive;
-        this.kind = kind == null ? WorkspaceKind.ARCHIVE : kind;
+        this.kind = kind == null
+                ? (isArchive ? WorkspaceKind.ARCHIVE : WorkspaceKind.DIRECTORY)
+                : kind;
         this.androidInfo = Optional.ofNullable(androidInfo);
         this.androidClasses = List.copyOf(androidClasses == null ? List.of() : androidClasses);
         this.contentStamp = contentStamp == null || contentStamp.isBlank()
@@ -187,8 +190,19 @@ public class Workspace implements AutoCloseable {
 
     /** 注册工作区级资源,关闭工作区时在节点 cleanup 之后关闭. */
     public void registerCloseable(AutoCloseable closeable) {
-        if (closeable != null && !closed) {
-            closeables.add(closeable);
+        if (closeable == null) {
+            return;
+        }
+        synchronized (this) {
+            if (!closed) {
+                closeables.add(closeable);
+                return;
+            }
+        }
+        try {
+            closeable.close();
+        } catch (Exception e) {
+            log.warn("关闭已关闭工作区的资源失败: {}", closeable.getClass().getName(), e);
         }
     }
 
@@ -288,8 +302,16 @@ public class Workspace implements AutoCloseable {
 
     @Override
     public void close() {
-        closed = true;
-        indexFuture.cancel(true);
+        List<AutoCloseable> toClose;
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            indexFuture.cancel(true);
+            toClose = new ArrayList<>(closeables);
+            closeables.clear();
+        }
         if (treeRoot != null) {
             ArrayDeque<FileTreeModel> queue = new ArrayDeque<>();
             queue.add(treeRoot);
@@ -297,19 +319,23 @@ public class Workspace implements AutoCloseable {
                 FileTreeModel item = queue.removeFirst();
                 FileTreeNode node = item.getValue();
                 if (node != null) {
-                    node.close();
+                    try {
+                        node.close();
+                    } catch (RuntimeException e) {
+                        log.warn("关闭工作区节点失败: {}", node.getFullPath(), e);
+                    }
                 }
                 queue.addAll(item.getChildren());
             }
         }
-        for (AutoCloseable closeable : closeables) {
+        for (AutoCloseable closeable : toClose) {
             try {
                 closeable.close();
             } catch (Exception e) {
-                log.warn("关闭工作区资源失败: {}", sourceFile.getAbsolutePath(), e);
+                log.warn("关闭工作区资源失败: {} ({})", sourceFile.getAbsolutePath(),
+                        closeable.getClass().getName(), e);
             }
         }
-        closeables.clear();
     }
 
     /**
