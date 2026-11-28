@@ -2,6 +2,10 @@ package com.bingbaihanji.fxdecomplie.mcp.tool;
 
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.fxdecomplie.model.CommentScope;
+import com.bingbaihanji.fxdecomplie.model.WorkspaceKind;
+import com.bingbaihanji.fxdecomplie.model.android.ApkComponent;
+import com.bingbaihanji.fxdecomplie.model.android.ApkInfo;
+import com.bingbaihanji.fxdecomplie.model.android.DexInfo;
 import com.bingbaihanji.fxdecomplie.rename.RenameEntry;
 import com.bingbaihanji.fxdecomplie.rename.RenameService;
 import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceSession;
@@ -28,7 +32,7 @@ public final class WorkspaceTools {
     public static List<McpToolDefinition> definitions() {
         return List.of(serverInfo(), listWorkspaces(), openWorkspace(),
                 selectWorkspace(), workspaceSummary(), setEngine(), listPackages(),
-                listResources(), renameMapping());
+                listResources(), renameMapping(), androidInfo());
     }
 
     private static McpToolDefinition serverInfo() {
@@ -71,6 +75,7 @@ public final class WorkspaceTools {
                         item.put("name", session.workspace().getName());
                         item.put("path", session.workspace().getSourceFile().getAbsolutePath());
                         item.put("archive", session.workspace().isArchive());
+                        item.put("kind", session.workspace().kind().name());
                         item.put("active", session.id().equals(activeId));
                         item.put("indexReady", session.workspace().isIndexReady());
                         items.add(item);
@@ -84,12 +89,12 @@ public final class WorkspaceTools {
                 "type", "object",
                 "properties", Map.of(
                         "path", Map.of("type", "string",
-                                "description", "Absolute path to a JAR, ZIP, class file or directory")),
+                                "description", "Absolute path to a JAR, ZIP, APK, DEX, class file or directory")),
                 "required", List.of("path"),
                 "additionalProperties", false);
         return new McpToolDefinition(
                 "open_workspace",
-                "Open a local JAR/ZIP/class/directory, register it and show a workspace tab in the GUI.",
+                "Open a local JAR/ZIP/APK/DEX/class/directory, register it and show a workspace tab in the GUI.",
                 schema,
                 (context, args) -> {
                     Object rawPath = args.get("path");
@@ -420,6 +425,74 @@ public final class WorkspaceTools {
                     data.put("nextOffset", end < total ? end : null);
                     return McpToolResult.ok(data);
                 });
+    }
+
+    private static McpToolDefinition androidInfo() {
+        Map<String, Object> schema = Map.of(
+                "type", "object",
+                "properties", Map.of(
+                        "workspaceId", Map.of("type", "string",
+                                "description", "Optional APK workspace id; active workspace is used when omitted")),
+                "additionalProperties", false);
+        return new McpToolDefinition(
+                "get_android_info",
+                "Return package/version/SDK/permissions/components/dex summary for an APK workspace.",
+                schema,
+                (context, args) -> {
+                    WorkspaceSession session = ClassResolver.session(context, args);
+                    if (session.workspace().kind() != WorkspaceKind.APK) {
+                        throw new McpToolException("NOT_ANDROID_WORKSPACE",
+                                "Workspace is not an APK", Map.of("workspaceId", session.id()));
+                    }
+                    ApkInfo info = session.workspace().androidInfo().orElseThrow(
+                            () -> new McpToolException("NO_ANDROID_INFO",
+                                    "APK info is unavailable", Map.of("workspaceId", session.id())));
+                    Map<String, Object> data = new LinkedHashMap<>();
+                    data.put("workspaceId", session.id());
+                    data.put("packageName", info.packageName());
+                    data.put("versionName", info.versionName());
+                    data.put("versionCode", info.versionCode());
+                    data.put("minSdk", info.minSdk());
+                    data.put("targetSdk", info.targetSdk());
+                    data.put("compileSdk", info.compileSdk());
+                    data.put("applicationLabel", info.applicationLabel());
+                    data.put("applicationClass", info.applicationClass());
+                    data.put("mainActivity", info.mainActivity());
+                    data.put("permissions", info.permissions());
+                    data.put("components", componentMaps(info.components()));
+                    data.put("dex", dexMaps(info.dexInfos()));
+                    data.put("classCount", info.classCount());
+                    data.put("duplicateClasses", info.duplicateClasses());
+                    data.put("warnings", info.warnings());
+                    return McpToolResult.ok(data);
+                });
+    }
+
+    private static List<Map<String, Object>> componentMaps(List<ApkComponent> components) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (ApkComponent component : components) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("type", component.type().name());
+            item.put("name", component.name());
+            item.put("exported", component.exported());
+            item.put("enabled", component.enabled());
+            items.add(item);
+        }
+        return items;
+    }
+
+    private static List<Map<String, Object>> dexMaps(List<DexInfo> dexInfos) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (DexInfo dex : dexInfos) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("entryName", dex.entryName());
+            item.put("dexVersion", dex.dexVersion());
+            item.put("classCount", dex.classCount());
+            item.put("size", dex.size());
+            item.put("sha256", dex.sha256());
+            items.add(item);
+        }
+        return items;
     }
 
     // 提取路径扩展名
