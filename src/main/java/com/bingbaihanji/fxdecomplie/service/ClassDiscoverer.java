@@ -49,7 +49,7 @@ public final class ClassDiscoverer {
     public static List<ClassEntry> discover(File file) throws IOException {
         String name = file.getName().toLowerCase();
         log.debug("发现文件条目: {} ({} bytes)", file.getAbsolutePath(), file.length());
-        if (name.endsWith(".jar") || name.endsWith(".zip")) {
+        if (name.endsWith(".jar") || name.endsWith(".zip") || name.endsWith(".apk")) {
             List<ClassEntry> entries = discoverJar(file);
             log.info("JAR/ZIP 发现 {} 个条目: {}", entries.size(), file.getName());
             return entries;
@@ -158,7 +158,8 @@ public final class ClassDiscoverer {
 
     private static boolean isArchivePath(String path) {
         String lower = path.toLowerCase();
-        return lower.endsWith(".jar") || lower.endsWith(".zip");
+        return lower.endsWith(".jar") || lower.endsWith(".zip")
+                || lower.endsWith(".apk");
     }
 
     private static String sourcePath(List<String> chain) {

@@ -4,6 +4,10 @@ import com.bingbaihanji.fxdecomplie.config.AppConfig;
 import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
 import com.bingbaihanji.fxdecomplie.model.Workspace;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.WorkspaceKind;
+import com.bingbaihanji.fxdecomplie.service.android.AndroidInputDetector;
+import com.bingbaihanji.fxdecomplie.service.android.ApkWorkspaceLoader;
+import com.bingbaihanji.fxdecomplie.service.android.DexWorkspaceLoader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -12,6 +16,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
@@ -50,12 +55,26 @@ public final class WorkspaceLoader {
         }
         String name = file.getName();
         long loadStart = System.currentTimeMillis();
+        String contentStamp = computeContentStamp(file);
+        if (AndroidInputDetector.isDex(file)) {
+            Workspace workspace = DexWorkspaceLoader.load(file, contentStamp);
+            log.info("DEX 工作区创建完成: {} ({}ms)",
+                    name, System.currentTimeMillis() - loadStart);
+            return workspace;
+        }
+        if (AndroidInputDetector.isApk(file)) {
+            Workspace workspace = ApkWorkspaceLoader.load(file, contentStamp);
+            log.info("APK 工作区创建完成: {} ({}ms)",
+                    name, System.currentTimeMillis() - loadStart);
+            return workspace;
+        }
         var entries = ClassDiscoverer.discover(file);
         FileTreeModel treeRoot = FileTreeBuilder.build(name, entries);
         boolean isArchive = isArchiveFile(file);
-        String contentStamp = computeContentStamp(file);
+        WorkspaceKind kind = isArchive ? WorkspaceKind.ARCHIVE
+                : (file.isDirectory() ? WorkspaceKind.DIRECTORY : WorkspaceKind.CLASS_FILE);
         Workspace workspace = new Workspace(name, file, treeRoot, isArchive,
-                WorkspaceIndex.EMPTY, contentStamp);
+                WorkspaceIndex.EMPTY, contentStamp, kind, null, List.of());
         log.info("工作区创建完成: {} (archive={}, entries={}, {}ms)", name, isArchive,
                 entries.size(), System.currentTimeMillis() - loadStart);
         return workspace;
@@ -140,7 +159,8 @@ public final class WorkspaceLoader {
     /** 判断文件是否为归档文件(JAR/ZIP),验证扩展名 + 文件头 ZIP 魔数 */
     private static boolean isArchiveFile(File file) {
         String name = file.getName().toLowerCase();
-        if (!name.endsWith(".jar") && !name.endsWith(".zip")) {
+        if (!name.endsWith(".jar") && !name.endsWith(".zip")
+                && !name.endsWith(".apk")) {
             return false;
         }
         // 验证文件头是否为 ZIP 格式(PK\x03\x04),避免把伪装成 .jar 的普通文件当作归档
