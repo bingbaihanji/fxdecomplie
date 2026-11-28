@@ -37,10 +37,11 @@ public final class ApkArchive implements AutoCloseable {
                 }
                 long size = entry.getSize();
                 if (size > 0) {
+                    if (size > ApkLimits.MAX_TOTAL_BYTES - total) {
+                        throw new IOException("APK 声明解压总大小超过限额: " + total
+                                + " + " + size + " > " + ApkLimits.MAX_TOTAL_BYTES);
+                    }
                     total += size;
-                }
-                if (total > ApkLimits.MAX_TOTAL_BYTES) {
-                    throw new IOException("APK 解压总大小超过限额");
                 }
                 discovered.add(new EntryInfo(entry.getName(), size, entry.isDirectory()));
             }
@@ -67,6 +68,9 @@ public final class ApkArchive implements AutoCloseable {
     /** 读取条目并强制单条目限额;超过限额抛 IOException. */
     public byte[] read(String name, long maxBytes) throws IOException {
         Objects.requireNonNull(name, "name");
+        if (maxBytes < 0 || maxBytes > Integer.MAX_VALUE - 8) {
+            throw new IllegalArgumentException("maxBytes 超出 byte[] 上限: " + maxBytes);
+        }
         ZipEntry entry = zip.getEntry(name);
         if (entry == null) {
             throw new IOException("APK 条目不存在: " + name);
