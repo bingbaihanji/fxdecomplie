@@ -158,14 +158,15 @@ public class MainWindow implements MainMenuBar.Actions, CodeActionHandler {
         this.lineNumbersEnabled = config.decompiler().lineNumbersEnabled();
     }
 
-    /** 判断文件是否为可加载类型(JAR/ZIP/WAR/Class 及目录) */
+    /** 判断文件是否为可加载类型(JAR/ZIP/WAR/APK/DEX/Class 及目录) */
     private static boolean isSupportedLoadFile(File file) {
         if (file.isDirectory()) {
             return true;
         }
         String name = file.getName().toLowerCase(java.util.Locale.ROOT);
         return name.endsWith(".jar") || name.endsWith(".zip")
-                || name.endsWith(".war") || name.endsWith(".class");
+                || name.endsWith(".war") || name.endsWith(".class")
+                || name.endsWith(".apk") || name.endsWith(".dex");
     }
 
     // --- 供控制器访问共享状态的包级私有访问器 (Mediator 模式)---

@@ -55,12 +55,14 @@ public final class WorkspaceController {
         }
     }
 
-    /** 打开 JAR/ZIP/Class 文件 */
+    /** 打开 JAR/ZIP/APK/DEX/Class 文件 */
     public void openFile() {
         FileChooser chooser = new FileChooser();
         chooser.setTitle(I18nUtil.getString("dialog.openFile.title"));
         chooser.getExtensionFilters().addAll(
-                new FileChooser.ExtensionFilter("Java Archives & Class Files", "*.jar", "*.zip", "*.class"),
+                new FileChooser.ExtensionFilter(
+                        I18nUtil.getString("dialog.openFile.filter"),
+                        "*.jar", "*.zip", "*.apk", "*.dex", "*.class"),
                 new FileChooser.ExtensionFilter("All Files", "*.*")
         );
         File file = chooser.showOpenDialog(owner.stage());
