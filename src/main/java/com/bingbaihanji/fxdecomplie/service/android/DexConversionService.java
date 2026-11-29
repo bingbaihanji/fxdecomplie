@@ -45,10 +45,11 @@ public final class DexConversionService implements AutoCloseable {
 
     private static final long AWAIT_TIMEOUT_MINUTES = 5;
 
-    private final ExecutorService executor = Executors.newFixedThreadPool(
+    /** 进程级共享预转换线程池，避免每个 APK 工作区各自创建 2 个线程. */
+    private static final ExecutorService PREFETCH_EXECUTOR = Executors.newFixedThreadPool(
             MAX_CONCURRENT,
             runnable -> {
-                Thread thread = new Thread(runnable, "dex2jar-converter");
+                Thread thread = new Thread(runnable, "dex2jar-prefetch");
                 thread.setDaemon(true);
                 return thread;
             });
@@ -115,13 +116,22 @@ public final class DexConversionService implements AutoCloseable {
         if (closed) {
             return;
         }
-        executor.execute(() -> {
-            try {
-                convert(workspaceId, source);
-            } catch (IOException | RuntimeException e) {
-                log.debug("DEX 预转换失败: {}", source.input().entryName(), e);
-            }
-        });
+        try {
+            PREFETCH_EXECUTOR.execute(() -> {
+                try {
+                    convert(workspaceId, source);
+                } catch (IOException | RuntimeException e) {
+                    log.debug("DEX 预转换失败: {}", source.input().entryName(), e);
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            log.debug("DEX 预转换任务被拒绝: {}", source.input().entryName(), e);
+        }
+    }
+
+    /** 应用退出时关闭共享预转换线程池. */
+    public static void shutdownExecutor() {
+        PREFETCH_EXECUTOR.shutdownNow();
     }
 
     private Path convertNow(String workspaceId, DexSource source) throws IOException {
@@ -225,7 +235,6 @@ public final class DexConversionService implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
-        executor.shutdownNow();
         for (CompletableFuture<Path> future : inFlight.values()) {
             future.completeExceptionally(new IOException("DEX 转换服务已关闭"));
         }

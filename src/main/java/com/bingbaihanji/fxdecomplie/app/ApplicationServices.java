@@ -8,6 +8,7 @@ import com.bingbaihanji.fxdecomplie.service.DecompileCache;
 import com.bingbaihanji.fxdecomplie.service.DiskCodeCache;
 import com.bingbaihanji.fxdecomplie.service.cache.CacheManager;
 import com.bingbaihanji.fxdecomplie.service.cache.SourceSnapshotCache;
+import com.bingbaihanji.fxdecomplie.service.android.DexConversionService;
 import com.bingbaihanji.fxdecomplie.service.decompile.DecompileCacheService;
 import com.bingbaihanji.fxdecomplie.service.task.TaskExecutorService;
 import org.slf4j.Logger;
@@ -117,6 +118,7 @@ public final class ApplicationServices implements AutoCloseable {
     public void close() {
         log.info("关闭应用服务");
         shutdownQuietly("cache manager", cacheManager::close);
+        shutdownQuietly("dex conversion executor", DexConversionService::shutdownExecutor);
         shutdownQuietly("background tasks", BackgroundTasks::shutdown);
         instance = null;
     }
