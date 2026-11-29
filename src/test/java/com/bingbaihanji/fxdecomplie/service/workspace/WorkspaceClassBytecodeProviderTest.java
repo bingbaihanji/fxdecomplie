@@ -6,6 +6,7 @@ import com.bingbaihanji.fxdecomplie.model.Workspace;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.service.ClassDiscoverer;
 import com.bingbaihanji.fxdecomplie.service.FileTreeBuilder;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -97,7 +98,7 @@ class WorkspaceClassBytecodeProviderTest {
         FileTreeModel root = new FileTreeModel(
                 new FileTreeNode("root", "", FileTreeNode.NodeTypeEnum.PACKAGE));
         root.getChildren().add(new FileTreeModel(node));
-        WorkspaceIndex index = WorkspaceIndex.build(root);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
         Workspace workspace = new Workspace("lib.jar",
                 tempDir.resolve("lib.jar").toFile(), root, true, index);
         WorkspaceClassBytecodeProvider provider = new WorkspaceClassBytecodeProvider(workspace);

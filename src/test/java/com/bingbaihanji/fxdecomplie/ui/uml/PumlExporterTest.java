@@ -1,6 +1,7 @@
 package com.bingbaihanji.fxdecomplie.ui.uml;
 
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
@@ -23,7 +24,7 @@ class PumlExporterTest {
         sources.put("com.example.ServiceImpl",
                 "package com.example;\npublic class ServiceImpl extends AbstractService {}\n");
         Map<String, byte[]> bytes = TestCompile.compile(sources);
-        WorkspaceIndex index = WorkspaceIndex.build(TestCompile.treeFromClasses(bytes));
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(TestCompile.treeFromClasses(bytes));
 
         UmlDiagram diagram = UmlDiagramBuilder.build(
                 "com/example/ServiceImpl", bytes.get("com/example/ServiceImpl.class"), index);
@@ -45,7 +46,7 @@ class PumlExporterTest {
         Map<String, byte[]> bytes = TestCompile.compile(sources);
         UmlDiagram diagram = UmlDiagramBuilder.build(
                 "com/example/A", bytes.get("com/example/A.class"),
-                WorkspaceIndex.build(TestCompile.treeFromClasses(bytes)));
+                WorkspaceIndexBuilder.build(TestCompile.treeFromClasses(bytes)));
 
         String light = PumlExporter.buildSource(diagram, UmlTheme.LIGHT);
         String dark = PumlExporter.buildSource(diagram, UmlTheme.DARK);
@@ -61,7 +62,7 @@ class PumlExporterTest {
         Map<String, byte[]> all = TestCompile.compile(sources);
         Map<String, byte[]> treeBytes = new HashMap<>(all);
         treeBytes.remove("com/example/MissingBase.class");
-        WorkspaceIndex index = WorkspaceIndex.build(TestCompile.treeFromClasses(treeBytes));
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(TestCompile.treeFromClasses(treeBytes));
         UmlDiagram diagram = UmlDiagramBuilder.build(
                 "com/example/Child", all.get("com/example/Child.class"), index);
 

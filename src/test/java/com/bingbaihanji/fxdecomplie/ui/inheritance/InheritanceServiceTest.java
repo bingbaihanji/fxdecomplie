@@ -3,6 +3,7 @@ package com.bingbaihanji.fxdecomplie.ui.inheritance;
 import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
 import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import javafx.scene.control.TreeItem;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -61,7 +62,7 @@ class InheritanceServiceTest {
         root.getChildren().add(classNode("com/example/Child.class",
                 tempDir.resolve("classes/com/example/Child.class")));
 
-        WorkspaceIndex index = WorkspaceIndex.build(root);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
         TreeItem<InheritanceNode> tree = InheritanceService.buildTree("com/example/Child.class", index);
 
         assertNotNull(tree);
@@ -136,7 +137,7 @@ class InheritanceServiceTest {
         root.getChildren().add(classNode("com/example/GrandChild.class",
                 classesDir.resolve("com/example/GrandChild.class")));
 
-        WorkspaceIndex index = WorkspaceIndex.build(root);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
         TreeItem<InheritanceNode> tree = InheritanceService.buildTree("com/example/Parent.class", index);
 
         assertNotNull(tree);

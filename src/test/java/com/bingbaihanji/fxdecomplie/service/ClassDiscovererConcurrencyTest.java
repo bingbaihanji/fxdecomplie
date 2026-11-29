@@ -3,6 +3,7 @@ package com.bingbaihanji.fxdecomplie.service;
 import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
 import com.bingbaihanji.fxdecomplie.model.Workspace;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -44,7 +45,7 @@ class ClassDiscovererConcurrencyTest {
         FileTreeModel root = FileTreeBuilder.build("many-classes.jar", entries);
         Workspace workspace = new Workspace("many-classes.jar", jar.toFile(), root, true);
         try {
-            WorkspaceIndex index = WorkspaceIndex.build(root);
+            WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
             assertEquals(classCount, index.classes().size());
             assertEquals(1, index.resources().size());
         } finally {

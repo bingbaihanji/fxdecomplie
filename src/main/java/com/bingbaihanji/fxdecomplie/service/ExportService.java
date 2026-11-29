@@ -8,6 +8,7 @@ import com.bingbaihanji.fxdecomplie.model.ExportResult;
 import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
 import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -175,7 +176,7 @@ public final class ExportService {
         ExportConfig config = new ExportConfig(outputDir, engine, ExportConfig.Format.DIR,
                 ExportConfig.ConflictPolicy.OVERWRITE, false);
         List<FileTreeNode> nodes = collectExportableNodes(root, config.exportResources());
-        exportAll(nodes, config, WorkspaceIndex.build(root), null, null, null);
+        exportAll(nodes, config, WorkspaceIndexBuilder.build(root), null, null, null);
     }
 
     /**
@@ -190,7 +191,7 @@ public final class ExportService {
         Objects.requireNonNull(outputDir, "outputDir");
         ExportConfig config = new ExportConfig(outputDir, engine, ExportConfig.Format.DIR,
                 ExportConfig.ConflictPolicy.OVERWRITE, false);
-        exportAll(root, config, WorkspaceIndex.build(root), (path, pct) -> {
+        exportAll(root, config, WorkspaceIndexBuilder.build(root), (path, pct) -> {
             if (onProgress != null) {
                 onProgress.accept(pct);
             }
@@ -213,7 +214,7 @@ public final class ExportService {
         ExportConfig config = new ExportConfig(zipPath, engine, ExportConfig.Format.ZIP,
                 ExportConfig.ConflictPolicy.OVERWRITE, false);
         List<FileTreeNode> nodes = collectExportableNodes(root, config.exportResources());
-        exportAll(nodes, config, WorkspaceIndex.build(root), null, null, null);
+        exportAll(nodes, config, WorkspaceIndexBuilder.build(root), null, null, null);
     }
 
     /**

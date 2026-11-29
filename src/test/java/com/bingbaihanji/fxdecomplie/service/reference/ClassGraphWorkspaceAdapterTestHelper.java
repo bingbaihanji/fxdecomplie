@@ -3,7 +3,7 @@ package com.bingbaihanji.fxdecomplie.service.reference;
 import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
 import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -35,7 +35,7 @@ public final class ClassGraphWorkspaceAdapterTestHelper {
         }
 
         Workspace workspace = new Workspace("test", dir, root, false);
-        workspace.setIndex(WorkspaceIndex.build(root));
+        workspace.setIndex(WorkspaceIndexBuilder.build(root));
         return workspace;
     }
 }

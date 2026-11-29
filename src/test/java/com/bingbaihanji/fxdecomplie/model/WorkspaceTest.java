@@ -1,5 +1,6 @@
 package com.bingbaihanji.fxdecomplie.model;
 
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -92,7 +93,7 @@ class WorkspaceTest {
         assertTrue(workspace.markIndexBuildStarted());
         assertNotSame(failedFuture, workspace.getIndexFuture());
 
-        workspace.setIndex(WorkspaceIndex.build(root));
+        workspace.setIndex(WorkspaceIndexBuilder.build(root));
         assertTrue(workspace.isIndexReady());
         assertFalse(workspace.isIndexBuildStarted());
     }

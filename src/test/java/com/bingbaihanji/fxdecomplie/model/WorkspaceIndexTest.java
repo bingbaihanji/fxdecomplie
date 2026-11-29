@@ -1,5 +1,6 @@
 package com.bingbaihanji.fxdecomplie.model;
 
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -30,7 +31,7 @@ class WorkspaceIndexTest {
     void emptyTreeProducesEmptyIndex() {
         FileTreeModel root = new FileTreeModel(
                 new FileTreeNode("root", "", FileTreeNode.NodeTypeEnum.PACKAGE));
-        WorkspaceIndex index = WorkspaceIndex.build(root);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
         assertNotNull(index);
         assertTrue(index.classes().isEmpty());
         assertTrue(index.resources().isEmpty());
@@ -54,7 +55,7 @@ class WorkspaceIndexTest {
         FileTreeModel clsItem = new FileTreeModel(clsNode);
         root.getChildren().add(clsItem);
 
-        WorkspaceIndex index = WorkspaceIndex.build(root);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
         assertEquals(1, index.classes().size());
         assertEquals("com/example/Test", index.classes().getFirst().internalName());
         assertTrue(index.classes().getFirst().fields().stream()
@@ -84,7 +85,7 @@ class WorkspaceIndexTest {
         root.getChildren().add(new FileTreeModel(parent));
         root.getChildren().add(new FileTreeModel(child));
 
-        WorkspaceIndex index = WorkspaceIndex.build(root);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
 
         assertSame(index.subclassesByParent(), index.subclassesByParent());
         assertEquals(List.of("com/example/Child"),
@@ -106,7 +107,7 @@ class WorkspaceIndexTest {
                                                                                     """), 69));
         root.getChildren().add(new FileTreeModel(clsNode));
 
-        WorkspaceIndex index = WorkspaceIndex.build(root);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
         assertEquals(1, index.classes().size());
         assertEquals("com/example/Test", index.classes().getFirst().internalName());
         assertTrue(index.classes().getFirst().methods().stream()
@@ -125,7 +126,7 @@ class WorkspaceIndexTest {
         FileTreeModel resItem = new FileTreeModel(resNode);
         root.getChildren().add(resItem);
 
-        WorkspaceIndex index = WorkspaceIndex.build(root);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
         assertEquals(1, index.resources().size());
     }
 
@@ -143,7 +144,7 @@ class WorkspaceIndexTest {
         });
         root.getChildren().add(new FileTreeModel(resNode));
 
-        WorkspaceIndex index = WorkspaceIndex.build(root);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
 
         assertTrue(index.resources().isEmpty());
         assertEquals(0, reads.get());
@@ -153,7 +154,7 @@ class WorkspaceIndexTest {
     void getClassBytesReturnsNullForMissing() {
         FileTreeModel root = new FileTreeModel(
                 new FileTreeNode("root", "", FileTreeNode.NodeTypeEnum.PACKAGE));
-        WorkspaceIndex index = WorkspaceIndex.build(root);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
         assertNull(index.getClassBytes("nonexistent"));
     }
 
@@ -184,7 +185,7 @@ class WorkspaceIndexTest {
                 new FileTreeNode("root", "", FileTreeNode.NodeTypeEnum.PACKAGE));
         root.getChildren().add(new FileTreeModel(clsNode));
 
-        WorkspaceIndex index = WorkspaceIndex.build(root);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
 
         assertEquals(1, reads.get());
         assertNull(clsNode.getCachedBytes());
@@ -215,7 +216,7 @@ class WorkspaceIndexTest {
             expected.add(path);
         }
 
-        WorkspaceIndex index = WorkspaceIndex.build(root);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
 
         assertEquals(count, index.classes().size());
         assertEquals(expected, index.classes().stream()
@@ -240,7 +241,7 @@ class WorkspaceIndexTest {
             root.getChildren().add(new FileTreeModel(node));
         }
 
-        assertThrows(AssertionError.class, () -> WorkspaceIndex.build(root, progress -> {
+        assertThrows(AssertionError.class, () -> WorkspaceIndexBuilder.build(root, progress -> {
             if (!"done".equals(progress.phase())) {
                 throw new AssertionError("listener failure on worker thread");
             }
@@ -276,7 +277,7 @@ class WorkspaceIndexTest {
                 new java.util.concurrent.atomic.AtomicBoolean();
         Thread buildThread = new Thread(() -> {
             try {
-                WorkspaceIndex.build(root, p -> progress.countDown());
+                WorkspaceIndexBuilder.build(root, p -> progress.countDown());
             } catch (CancellationException expected) {
                 cancelled.set(true);
             } catch (Throwable t) {
@@ -310,7 +311,7 @@ class WorkspaceIndexTest {
         root.getChildren().add(new FileTreeModel(image));
         root.getChildren().add(new FileTreeModel(text));
 
-        WorkspaceIndex index = WorkspaceIndex.build(root);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
 
         assertEquals(List.of("app.properties"), index.resources().stream()
                 .map(ResourceIndexEntry::fullPath).toList());

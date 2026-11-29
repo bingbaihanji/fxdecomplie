@@ -5,6 +5,7 @@ import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.UsageResult;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.service.UsageSearchService;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -73,7 +74,7 @@ class UsageSearchServiceTest {
                 tempDir.resolve("classes/com/example/Caller.class")));
         root.getChildren().add(classNode("com/example/Holder.class",
                 tempDir.resolve("classes/com/example/Holder.class")));
-        WorkspaceIndex index = WorkspaceIndex.build(root);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(root);
 
         List<UsageResult> classResults = UsageSearchService.findUsages(index, "com.example.Target");
         assertTrue(classResults.stream().anyMatch(r ->

@@ -6,6 +6,7 @@ import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.MemberIndexEntry;
 import com.bingbaihanji.fxdecomplie.model.Workspace;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import com.bingbaihanji.fxdecomplie.util.collection.ArrayMap;
 import com.bingbaihanji.fxdecomplie.util.collection.ArraySet;
 import com.bingbaihanji.fxdecomplie.util.jvm.ClassNameUtil;
@@ -216,7 +217,7 @@ public final class AutoDeobfuscator {
         log.debug("scanFromTree: collected {} total nodes from tree", nodes.size());
         long classNodeCount = nodes.stream().filter(FileTreeNode::isClassFile).count();
         log.debug("scanFromTree: {} class-file nodes among them", classNodeCount);
-        WorkspaceIndex index = WorkspaceIndex.build(nodes);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(nodes);
         log.debug("scanFromTree: index built with {} classes, {} resources",
                 index.classes().size(), index.resources().size());
         List<RenameEntry> suggestions = new ArrayList<>(scan(index));

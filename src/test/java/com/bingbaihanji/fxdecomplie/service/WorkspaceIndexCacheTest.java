@@ -7,6 +7,7 @@ import com.bingbaihanji.fxdecomplie.model.MemberIndexEntry;
 import com.bingbaihanji.fxdecomplie.model.ResourceIndexEntry;
 import com.bingbaihanji.fxdecomplie.model.Workspace;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -182,8 +183,8 @@ class WorkspaceIndexCacheTest {
         root.getChildren().add(new FileTreeModel(node1));
         root.getChildren().add(new FileTreeModel(node2));
 
-        WorkspaceIndex phase1 = WorkspaceIndex.buildPhase(root, 1, null);
-        WorkspaceIndex phase2 = WorkspaceIndex.buildPhase(root, 2, null);
+        WorkspaceIndex phase1 = WorkspaceIndexBuilder.buildPhase(root, 1, null);
+        WorkspaceIndex phase2 = WorkspaceIndexBuilder.buildPhase(root, 2, null);
 
         assertEquals(1, phase1.classes().size());
         assertEquals("com/app/Main.class", phase1.classes().getFirst().fullPath());

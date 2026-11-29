@@ -3,6 +3,7 @@ package com.bingbaihanji.fxdecomplie.rename;
 import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
 import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -186,7 +187,7 @@ class RenameServiceTest {
         FileTreeModel root = new FileTreeModel(
                 new FileTreeNode("root", "", FileTreeNode.NodeTypeEnum.PACKAGE));
         root.getChildren().add(new FileTreeModel(node));
-        return WorkspaceIndex.build(root);
+        return WorkspaceIndexBuilder.build(root);
     }
 
     private byte[] compileClass(String packageName, String className, String source) throws Exception {

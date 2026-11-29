@@ -3,6 +3,7 @@ package com.bingbaihanji.fxdecomplie.service;
 import com.bingbaihanji.fxdecomplie.model.Workspace;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.service.android.ApkWorkspaceIndexBuilder;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -89,7 +90,7 @@ public final class WorkspaceIndexService {
                         }
 
                         // 统一并行构建全部节点（class 与文本资源混合调度）
-                        WorkspaceIndex fullIndex = WorkspaceIndex.build(
+                        WorkspaceIndex fullIndex = WorkspaceIndexBuilder.build(
                                 workspace.getTreeRoot(), progress ->
                                         reportProgress(workspace, progress.processed(),
                                                 progress.total(), progress.phase()));

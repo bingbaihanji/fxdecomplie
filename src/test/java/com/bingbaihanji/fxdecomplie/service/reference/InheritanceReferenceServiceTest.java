@@ -3,6 +3,7 @@ package com.bingbaihanji.fxdecomplie.service.reference;
 import com.bingbaihanji.fxdecomplie.model.Workspace;
 import com.bingbaihanji.fxdecomplie.model.reference.InheritanceReferenceTree;
 import com.bingbaihanji.fxdecomplie.model.reference.Kind;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -34,7 +35,7 @@ class InheritanceReferenceServiceTest {
     @Test
     void fullResultWithIndex() throws Exception {
         Workspace workspace = sampleWorkspace();
-        workspace.setIndex(com.bingbaihanji.fxdecomplie.model.WorkspaceIndex.build(workspace.getTreeRoot()));
+        workspace.setIndex(WorkspaceIndexBuilder.build(workspace.getTreeRoot()));
         InheritanceReferenceIndexService.getOrStart(workspace);
         var future = InheritanceReferenceIndexService.getFuture(workspace);
         if (future != null) {

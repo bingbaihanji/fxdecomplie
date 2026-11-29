@@ -8,6 +8,7 @@ import com.bingbaihanji.fxdecomplie.model.Workspace;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.service.BackgroundTasks;
 import com.bingbaihanji.fxdecomplie.service.ExportService;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceClassBytecodeProvider;
 import com.bingbaihanji.fxdecomplie.ui.DialogHelper;
 import com.bingbaihanji.fxdecomplie.ui.WorkspaceView;
@@ -78,7 +79,7 @@ public final class ExportController {
                 collectTreeNodes(rootItem, nodesSnapshot);
                 ClassBytecodeProvider provider;
                 if (exportWorkspace == null) {
-                    WorkspaceIndex snapshotIndex = WorkspaceIndex.build(nodesSnapshot);
+                    WorkspaceIndex snapshotIndex = WorkspaceIndexBuilder.build(nodesSnapshot);
                     provider = snapshotIndex::getClassBytes;
                 } else {
                     provider = new WorkspaceClassBytecodeProvider(exportWorkspace);

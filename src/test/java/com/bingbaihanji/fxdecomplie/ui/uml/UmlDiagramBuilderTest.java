@@ -1,6 +1,7 @@
 package com.bingbaihanji.fxdecomplie.ui.uml;
 
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
@@ -29,7 +30,7 @@ class UmlDiagramBuilderTest {
                         + "    public void save(Order o) { }\n"
                         + "}\n");
         Map<String, byte[]> bytes = TestCompile.compile(sources);
-        WorkspaceIndex index = WorkspaceIndex.build(TestCompile.treeFromClasses(bytes));
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(TestCompile.treeFromClasses(bytes));
 
         UmlDiagram diagram = UmlDiagramBuilder.build(
                 "com/example/OrderServiceImpl", bytes.get("com/example/OrderServiceImpl.class"), index);
@@ -73,7 +74,7 @@ class UmlDiagramBuilderTest {
         sources.put("com.example.IFace", "package com.example;\npublic interface IFace {}\n");
         sources.put("com.example.Impl", "package com.example;\npublic class Impl implements IFace {}\n");
         Map<String, byte[]> bytes = TestCompile.compile(sources);
-        WorkspaceIndex index = WorkspaceIndex.build(TestCompile.treeFromClasses(bytes));
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(TestCompile.treeFromClasses(bytes));
 
         UmlDiagram diagram = UmlDiagramBuilder.build(
                 "com/example/Base", bytes.get("com/example/Base.class"), index);
@@ -97,7 +98,7 @@ class UmlDiagramBuilderTest {
         Map<String, byte[]> all = TestCompile.compile(sources);
         Map<String, byte[]> treeBytes = new HashMap<>(all);
         treeBytes.remove("com/example/MissingBase.class");
-        WorkspaceIndex index = WorkspaceIndex.build(TestCompile.treeFromClasses(treeBytes));
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(TestCompile.treeFromClasses(treeBytes));
 
         UmlDiagram diagram = UmlDiagramBuilder.build(
                 "com/example/Child", all.get("com/example/Child.class"), index);
@@ -132,7 +133,7 @@ class UmlDiagramBuilderTest {
         }
         sources.put("com.example.Base", "package com.example;\npublic class Base {}\n");
         Map<String, byte[]> bytes = TestCompile.compile(sources);
-        WorkspaceIndex index = WorkspaceIndex.build(TestCompile.treeFromClasses(bytes));
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(TestCompile.treeFromClasses(bytes));
 
         UmlDiagram diagram = UmlDiagramBuilder.build(
                 "com/example/Base", bytes.get("com/example/Base.class"), index);
@@ -154,7 +155,7 @@ class UmlDiagramBuilderTest {
                     "package com.example;\npublic class " + name + " extends" + parent + "{}\n");
         }
         Map<String, byte[]> bytes = TestCompile.compile(sources);
-        WorkspaceIndex index = WorkspaceIndex.build(TestCompile.treeFromClasses(bytes));
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(TestCompile.treeFromClasses(bytes));
 
         UmlDiagram diagram = UmlDiagramBuilder.build(
                 "com/example/A0", bytes.get("com/example/A0.class"), index);
@@ -177,7 +178,7 @@ class UmlDiagramBuilderTest {
                         + "    public E convert(T input) { return null; }\n"
                         + "}\n");
         Map<String, byte[]> bytes = TestCompile.compile(sources);
-        WorkspaceIndex index = WorkspaceIndex.build(TestCompile.treeFromClasses(bytes));
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(TestCompile.treeFromClasses(bytes));
 
         UmlDiagram diagram = UmlDiagramBuilder.build(
                 "com/example/Box", bytes.get("com/example/Box.class"), index);

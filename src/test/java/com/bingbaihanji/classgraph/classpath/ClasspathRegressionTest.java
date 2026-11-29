@@ -3,12 +3,12 @@ package com.bingbaihanji.classgraph.classpath;
 import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
 import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassGraphClassScanService;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassScanRequest;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassScanResult;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassScanService;
 import com.bingbaihanji.fxdecomplie.service.classscan.ScanStatistics;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import com.bingbaihanji.fxdecomplie.service.reference.TestClassCompiler;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -82,7 +82,7 @@ class ClasspathRegressionTest {
         }
 
         Workspace workspace = new Workspace("test", dir.toFile(), root, false);
-        workspace.setIndex(WorkspaceIndex.build(root));
+        workspace.setIndex(WorkspaceIndexBuilder.build(root));
         return workspace;
     }
 

@@ -3,13 +3,13 @@ package com.bingbaihanji.classgraph.scan;
 import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
 import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassGraphClassScanService;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassMetadata;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassScanOptions;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassScanRequest;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassScanResult;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassScanService;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import com.bingbaihanji.fxdecomplie.service.reference.TestClassCompiler;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -53,7 +53,7 @@ class ScanPipelineIntegrationTest {
         }
 
         Workspace ws = new Workspace("test", dir.toFile(), root, false);
-        ws.setIndex(WorkspaceIndex.build(root));
+        ws.setIndex(WorkspaceIndexBuilder.build(root));
         return ws;
     }
 

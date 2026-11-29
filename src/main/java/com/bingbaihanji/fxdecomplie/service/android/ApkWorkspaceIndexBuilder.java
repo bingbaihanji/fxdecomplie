@@ -5,6 +5,7 @@ import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.Workspace;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.model.android.DexClassInfo;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -32,6 +33,6 @@ public final class ApkWorkspaceIndexBuilder {
                     info.superName(), info.interfaces(), node));
         }
         return WorkspaceIndex.buildFromCache(classes,
-                WorkspaceIndex.buildResources(workspace.getTreeRoot()));
+                WorkspaceIndexBuilder.buildResources(workspace.getTreeRoot()));
     }
 }

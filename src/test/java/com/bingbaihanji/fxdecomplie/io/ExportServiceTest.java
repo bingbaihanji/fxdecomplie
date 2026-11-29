@@ -9,6 +9,7 @@ import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.service.ExportService;
 import com.bingbaihanji.fxdecomplie.service.ExportSourceCache;
+import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -95,7 +96,7 @@ class ExportServiceTest {
         Path outputDir = tempDir.resolve("out");
 
         ExportResult result = ExportService.exportAll(root, config(outputDir,
-                ExportConfig.Format.DIR, ExportConfig.ConflictPolicy.OVERWRITE, true), WorkspaceIndex.build(root), null);
+                ExportConfig.Format.DIR, ExportConfig.ConflictPolicy.OVERWRITE, true), WorkspaceIndexBuilder.build(root), null);
 
         assertEquals(1, result.totalFiles());
         assertEquals(1, result.successCount());
@@ -108,7 +109,7 @@ class ExportServiceTest {
         FileTreeModel root = root(resource("config/app.properties", "enabled=true"));
 
         ExportResult result = ExportService.exportAll(root, config(tempDir.resolve("out"),
-                ExportConfig.Format.DIR, ExportConfig.ConflictPolicy.OVERWRITE, false), WorkspaceIndex.build(root), null);
+                ExportConfig.Format.DIR, ExportConfig.ConflictPolicy.OVERWRITE, false), WorkspaceIndexBuilder.build(root), null);
 
         assertEquals(0, result.totalFiles());
         assertEquals(0, result.successCount());
@@ -123,7 +124,7 @@ class ExportServiceTest {
         Path outputDir = tempDir.resolve("out");
 
         ExportResult result = ExportService.exportAll(root, config(outputDir,
-                ExportConfig.Format.DIR, ExportConfig.ConflictPolicy.RENAME, true), WorkspaceIndex.build(root), null);
+                ExportConfig.Format.DIR, ExportConfig.ConflictPolicy.RENAME, true), WorkspaceIndexBuilder.build(root), null);
 
         assertEquals(2, result.totalFiles());
         assertEquals(2, result.successCount());
@@ -137,7 +138,7 @@ class ExportServiceTest {
         Path zipPath = tempDir.resolve("out.zip");
 
         ExportResult result = ExportService.exportAll(root, config(zipPath,
-                ExportConfig.Format.ZIP, ExportConfig.ConflictPolicy.OVERWRITE, true), WorkspaceIndex.build(root), null);
+                ExportConfig.Format.ZIP, ExportConfig.ConflictPolicy.OVERWRITE, true), WorkspaceIndexBuilder.build(root), null);
 
         assertEquals(1, result.totalFiles());
         assertEquals(1, result.successCount());
@@ -152,7 +153,7 @@ class ExportServiceTest {
         Path outputDir = tempDir.resolve("out");
 
         ExportResult result = ExportService.exportAll(root, config(outputDir,
-                ExportConfig.Format.DIR, ExportConfig.ConflictPolicy.OVERWRITE, true), WorkspaceIndex.build(root), null);
+                ExportConfig.Format.DIR, ExportConfig.ConflictPolicy.OVERWRITE, true), WorkspaceIndexBuilder.build(root), null);
 
         assertEquals(1, result.totalFiles());
         assertEquals(0, result.successCount());
@@ -170,7 +171,7 @@ class ExportServiceTest {
 //
 //        ExportResult result = ExportService.exportAll(root, config(tempDir.resolve("out"),
 //                ExportConfig.Format.DIR, ExportConfig.ConflictPolicy.OVERWRITE, false),
-//                WorkspaceIndex.build(root), null);
+//                WorkspaceIndexBuilder.build(root), null);
 //
 //        assertEquals(1, result.totalFiles());
 //        assertEquals(0, result.successCount());
@@ -189,7 +190,7 @@ class ExportServiceTest {
 
         ExportResult result = ExportService.exportAll(root, config(outputDir,
                         ExportConfig.Format.DIR, ExportConfig.ConflictPolicy.SKIP, true),
-                WorkspaceIndex.build(root), null);
+                WorkspaceIndexBuilder.build(root), null);
 
         assertEquals(1, result.totalFiles());
         assertEquals(0, result.successCount());
@@ -206,7 +207,7 @@ class ExportServiceTest {
                 "com/example/Exported.class", FileTreeNode.NodeTypeEnum.CLASS_FILE);
         indexNode.setCachedBytes(classBytes);
         FileTreeModel indexRoot = root(new FileTreeModel(indexNode));
-        WorkspaceIndex index = WorkspaceIndex.build(indexRoot);
+        WorkspaceIndex index = WorkspaceIndexBuilder.build(indexRoot);
 
         // provider 路径：节点没有任何字节来源，必须由 provider 提供
         FileTreeNode providerNode = new FileTreeNode("Exported.class",
