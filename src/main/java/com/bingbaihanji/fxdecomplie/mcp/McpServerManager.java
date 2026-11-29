@@ -3,6 +3,7 @@ package com.bingbaihanji.fxdecomplie.mcp;
 import com.bingbaihanji.fxdecomplie.config.AppConfig;
 import com.bingbaihanji.fxdecomplie.mcp.auth.McpAuthFilter;
 import com.bingbaihanji.fxdecomplie.mcp.tool.AnalysisTools;
+import com.bingbaihanji.fxdecomplie.mcp.tool.AndroidTools;
 import com.bingbaihanji.fxdecomplie.mcp.tool.ClassTools;
 import com.bingbaihanji.fxdecomplie.mcp.tool.ComparisonTools;
 import com.bingbaihanji.fxdecomplie.mcp.tool.DeobfuscationTools;
@@ -266,8 +267,9 @@ public final class McpServerManager {
 
     private List<McpServerFeatures.SyncToolSpecification> toolSpecifications() {
         McpToolRegistry registry = new McpToolRegistry(
-                concatenate(WorkspaceTools.definitions(), ClassTools.definitions(),
-                        AnalysisTools.definitions(), ComparisonTools.definitions(),
+                concatenate(WorkspaceTools.definitions(), AndroidTools.definitions(),
+                        ClassTools.definitions(), AnalysisTools.definitions(),
+                        ComparisonTools.definitions(),
                         DeobfuscationTools.definitions(), ExportTools.definitions(),
                         FullTextSearchTools.definitions(), JobTools.definitions()));
         McpToolContext context = new McpToolContext(sessions, config, classSource,
