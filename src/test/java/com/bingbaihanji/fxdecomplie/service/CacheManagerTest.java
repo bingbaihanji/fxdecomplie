@@ -52,7 +52,7 @@ class CacheManagerTest {
         assertEquals(1, manager.l2Stats().entries());
         assertTrue(manager.l2Stats().bytes() > 0);
         assertTrue(manager.l3Stats().bytes() > 0);
-        assertEquals(4, manager.stats().size());
+        assertEquals(5, manager.stats().size());
     }
 
     @Test
