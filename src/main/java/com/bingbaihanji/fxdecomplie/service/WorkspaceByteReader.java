@@ -2,20 +2,18 @@ package com.bingbaihanji.fxdecomplie.service;
 
 import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.Workspace;
+import com.bingbaihanji.fxdecomplie.service.archive.SharedArchiveAccess;
+import com.bingbaihanji.fxdecomplie.service.archive.WorkspaceArchiveRegistry;
 
-import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
-import java.util.jar.JarEntry;
-import java.util.jar.JarInputStream;
-import java.util.zip.ZipFile;
 
 /**
  * 单文件字节读取工具
  *
- * <p>用户打开当前 class 时不应排队等待完整索引读取共享 JarFile归档输入使用独立
- * ZipFile 读取目标 entry,保证交互路径优先</p>
+ * <p>用户打开当前 class 时不应排队等待完整索引读取归档输入通过工作区级共享归档句柄
+ * 读取目标 entry,避免每次读取都重新打开 ZipFile</p>
  *
  * @author bingbaihanji
  * @date 2026-07-07
@@ -44,7 +42,7 @@ public final class WorkspaceByteReader {
         if (workspace != null && workspace.isArchive()) {
             byte[] bytes = node.hasByteSource()
                     ? node.resolveBytes()
-                    : readArchiveEntry(workspace.getSourceFile(), node.getFullPath());
+                    : readArchiveEntry(workspace, node.getFullPath());
             if (cacheNode && bytes != null) {
                 node.setCachedBytes(bytes);
             }
@@ -75,7 +73,7 @@ public final class WorkspaceByteReader {
         }
 
         if (workspace.isArchive()) {
-            return readArchiveEntry(workspace.getSourceFile(), path);
+            return readArchiveEntry(workspace, path);
         }
 
         File source = workspace.getSourceFile();
@@ -89,45 +87,13 @@ public final class WorkspaceByteReader {
         return null;
     }
 
-    /** 从 JAR/ZIP 归档中读取指定 entry 的字节,使用独立 ZipFile 以避免线程竞争 */
-    private static byte[] readArchiveEntry(File archive, String entryPath) throws IOException {
-        if (archive == null || entryPath == null || entryPath.isBlank()) {
+    /** 从工作区共享归档中读取指定 entry 的字节 */
+    private static byte[] readArchiveEntry(Workspace workspace, String entryPath) throws IOException {
+        if (workspace == null || entryPath == null || entryPath.isBlank()) {
             return null;
         }
-        String normalized = entryPath.replace('\\', '/');
-        String[] chain = normalized.split(":");
-        try (ZipFile zip = new ZipFile(archive)) {
-            var entry = zip.getEntry(chain[0]);
-            if (entry == null || entry.isDirectory()) {
-                return null;
-            }
-            byte[] bytes;
-            try (var in = zip.getInputStream(entry)) {
-                bytes = in.readAllBytes();
-            }
-            for (int i = 1; i < chain.length; i++) {
-                bytes = readNestedEntry(bytes, chain[i]);
-                if (bytes == null) {
-                    return null;
-                }
-            }
-            return bytes;
-        }
-    }
-
-    private static byte[] readNestedEntry(byte[] archiveBytes, String entryPath) throws IOException {
-        if (archiveBytes == null || entryPath == null || entryPath.isBlank()) {
-            return null;
-        }
-        try (JarInputStream in = new JarInputStream(new ByteArrayInputStream(archiveBytes))) {
-            JarEntry entry;
-            while ((entry = in.getNextJarEntry()) != null) {
-                if (!entry.isDirectory() && entry.getName().equals(entryPath)) {
-                    return in.readAllBytes();
-                }
-            }
-        }
-        return null;
+        SharedArchiveAccess archive = WorkspaceArchiveRegistry.get(workspace);
+        return archive == null ? null : archive.read(entryPath);
     }
 
     /** 将内部名统一为以 .class 结尾的标准路径格式 */

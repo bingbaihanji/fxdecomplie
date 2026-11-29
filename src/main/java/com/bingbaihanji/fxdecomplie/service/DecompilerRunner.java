@@ -6,12 +6,13 @@ import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.fxdecomplie.model.CommentScope;
 import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.Workspace;
+import com.bingbaihanji.fxdecomplie.service.archive.SharedArchiveAccess;
+import com.bingbaihanji.fxdecomplie.service.archive.WorkspaceArchiveRegistry;
 import com.bingbaihanji.fxdecomplie.util.cache.LruCache;
 import com.bingbaihanji.fxdecomplie.util.i18n.I18nUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.HashSet;
@@ -26,9 +27,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
-import java.util.jar.JarEntry;
-import java.util.jar.JarInputStream;
-import java.util.zip.ZipFile;
 
 /**
  * 共享的带保护的反编译运行器,用于标签页 全文搜索和导出
@@ -514,8 +512,8 @@ public final class DecompilerRunner {
     }
 
     /**
-     * 单次反编译使用的工作区 classpath归档输入复用同一个 ZipFile,避免大 JAR
-     * 依赖解析时为每个引用类重复打开归档导致交互打开变慢
+     * 单次反编译使用的工作区 classpath归档输入复用工作区级共享归档句柄,
+     * 避免大 JAR 依赖解析时为每个引用类重复打开归档导致交互打开变慢
      */
     private static final class WorkspaceClassPath implements AutoCloseable {
 
@@ -527,22 +525,8 @@ public final class DecompilerRunner {
 
         private final Set<String> missCache = Collections.synchronizedSet(new HashSet<>());
 
-        private ZipFile zipFile;
-
         private WorkspaceClassPath(Workspace workspace) {
             this.workspace = workspace;
-        }
-
-        private static byte[] readNestedEntry(byte[] archiveBytes, String entryPath) throws IOException {
-            try (JarInputStream in = new JarInputStream(new ByteArrayInputStream(archiveBytes))) {
-                JarEntry entry;
-                while ((entry = in.getNextJarEntry()) != null) {
-                    if (!entry.isDirectory() && entry.getName().equals(entryPath)) {
-                        return in.readAllBytes();
-                    }
-                }
-            }
-            return null;
         }
 
         private byte[] getClassBytes(String internalName) {
@@ -582,7 +566,8 @@ public final class DecompilerRunner {
             try {
                 if (workspace.isArchive()) {
                     String archivePath = node == null ? path : node.getFullPath();
-                    return readArchiveEntry(archivePath);
+                    SharedArchiveAccess archive = WorkspaceArchiveRegistry.get(workspace);
+                    return archive == null ? null : archive.read(archivePath);
                 }
                 if (node != null) {
                     return WorkspaceByteReader.readNodeBytes(workspace, node, false);
@@ -594,34 +579,8 @@ public final class DecompilerRunner {
             }
         }
 
-        private synchronized byte[] readArchiveEntry(String path) throws IOException {
-            if (zipFile == null) {
-                zipFile = new ZipFile(workspace.getSourceFile());
-            }
-            String[] chain = path.replace('\\', '/').split(":");
-            var entry = zipFile.getEntry(chain[0]);
-            if (entry == null || entry.isDirectory()) {
-                return null;
-            }
-            byte[] bytes;
-            try (var in = zipFile.getInputStream(entry)) {
-                bytes = in.readAllBytes();
-            }
-            for (int i = 1; i < chain.length; i++) {
-                bytes = readNestedEntry(bytes, chain[i]);
-                if (bytes == null) {
-                    return null;
-                }
-            }
-            return bytes;
-        }
-
         @Override
         public synchronized void close() throws IOException {
-            if (zipFile != null) {
-                zipFile.close();
-                zipFile = null;
-            }
             hitCache.evictAll();
             missCache.clear();
         }
