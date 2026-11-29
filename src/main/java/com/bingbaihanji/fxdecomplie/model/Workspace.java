@@ -8,7 +8,6 @@ import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -16,11 +15,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 工作区数据模型表示一个已打开的JAR/ZIP/目录,包含名称 源文件 树根节点和是否为归档文件
+ * 工作区数据模型表示一个已打开的JAR/ZIP/目录,包含工作区身份 元数据和文件树,
+ * 并委托 {@link WorkspaceIndexState} 管理索引状态、{@link WorkspaceResources} 管理资源生命周期
  *
  * @author bingbaihanji
  * @date 2026-06-17
@@ -50,23 +48,17 @@ public class Workspace implements AutoCloseable {
     /** DEX 类元数据,用于 APK/DEX 索引;普通工作区为空 */
     private final List<DexClassInfo> androidClasses;
 
-    /** 工作区级可关闭资源;在节点 cleanup 之后关闭 */
-    private final List<AutoCloseable> closeables = new CopyOnWriteArrayList<>();
-
     /** 工作区加载时的内容指纹,用于反编译缓存键 */
     private final String contentStamp;
 
-    /** 完整索引是否已经被显式请求构建 */
-    private final AtomicBoolean indexBuildStarted = new AtomicBoolean();
+    /** 工作区索引状态(索引本体 异步构建结果 构建启动标记) */
+    private final WorkspaceIndexState indexState;
+
+    /** 工作区级资源生命周期(注册与关闭) */
+    private final WorkspaceResources resources;
 
     /** 工作区是否已关闭 */
     private volatile boolean closed;
-
-    /** 工作区索引,用于全局搜索 字节码搜索和后续分析 */
-    private volatile WorkspaceIndex index;
-
-    /** 异步索引构建结果,供 UI 等待,避免在 JavaFX 线程兜底同步构建 */
-    private volatile CompletableFuture<WorkspaceIndex> indexFuture = new CompletableFuture<>();
 
     /** 轻量路径索引,只保存文件树节点引用,不读取 class 字节 */
     private volatile Map<String, FileTreeNode> nodesByFullPath;
@@ -111,10 +103,8 @@ public class Workspace implements AutoCloseable {
         this.contentStamp = contentStamp == null || contentStamp.isBlank()
                 ? sourceFile.lastModified() + "_" + (sourceFile.isFile() ? sourceFile.length() : 0L)
                 : contentStamp;
-        this.index = index == null ? WorkspaceIndex.EMPTY : index;
-        if (this.index != WorkspaceIndex.EMPTY) {
-            indexFuture.complete(this.index);
-        }
+        this.indexState = new WorkspaceIndexState(index);
+        this.resources = new WorkspaceResources();
     }
 
     private static Map<String, FileTreeNode> buildPathIndex(FileTreeModel root) {
@@ -190,20 +180,7 @@ public class Workspace implements AutoCloseable {
 
     /** 注册工作区级资源,关闭工作区时在节点 cleanup 之后关闭. */
     public void registerCloseable(AutoCloseable closeable) {
-        if (closeable == null) {
-            return;
-        }
-        synchronized (this) {
-            if (!closed) {
-                closeables.add(closeable);
-                return;
-            }
-        }
-        try {
-            closeable.close();
-        } catch (Exception e) {
-            log.warn("关闭已关闭工作区的资源失败: {}", closeable.getClass().getName(), e);
-        }
+        resources.register(closeable);
     }
 
     public String getContentStamp() {
@@ -212,21 +189,12 @@ public class Workspace implements AutoCloseable {
 
     /** @return 工作区索引 */
     public WorkspaceIndex getIndex() {
-        return index;
+        return indexState.index();
     }
 
     /** 更新工作区索引(用于异步构建完成后替换) */
-    public synchronized void setIndex(WorkspaceIndex index) {
-        WorkspaceIndex next = index == null ? WorkspaceIndex.EMPTY : index;
-        this.index = next;
-        if (next != WorkspaceIndex.EMPTY) {
-            if (indexFuture.isDone()) {
-                indexFuture = CompletableFuture.completedFuture(next);
-            } else {
-                indexFuture.complete(next);
-            }
-            indexBuildStarted.set(false);
-        }
+    public void setIndex(WorkspaceIndex index) {
+        indexState.setIndex(index);
     }
 
     /** @return 工作区是否已关闭 */
@@ -235,25 +203,19 @@ public class Workspace implements AutoCloseable {
     }
 
     public CompletableFuture<WorkspaceIndex> getIndexFuture() {
-        return indexFuture;
+        return indexState.future();
     }
 
     public boolean isIndexReady() {
-        return index != WorkspaceIndex.EMPTY;
+        return indexState.isReady();
     }
 
     public boolean isIndexBuildStarted() {
-        return indexBuildStarted.get();
+        return indexState.isBuildStarted();
     }
 
-    public synchronized boolean markIndexBuildStarted() {
-        if (index != WorkspaceIndex.EMPTY || indexBuildStarted.get()) {
-            return false;
-        }
-        if (indexFuture.isDone()) {
-            indexFuture = new CompletableFuture<>();
-        }
-        return indexBuildStarted.compareAndSet(false, true);
+    public boolean markIndexBuildStarted() {
+        return indexState.markBuildStarted();
     }
 
     /**
@@ -293,25 +255,19 @@ public class Workspace implements AutoCloseable {
     }
 
     /** 标记异步索引构建失败 */
-    public synchronized void failIndex(Throwable error) {
-        if (!indexFuture.isDone()) {
-            indexFuture.completeExceptionally(error);
-        }
-        indexBuildStarted.set(false);
+    public void failIndex(Throwable error) {
+        indexState.fail(error);
     }
 
     @Override
     public void close() {
-        List<AutoCloseable> toClose;
         synchronized (this) {
             if (closed) {
                 return;
             }
             closed = true;
-            indexFuture.cancel(true);
-            toClose = new ArrayList<>(closeables);
-            closeables.clear();
         }
+        indexState.cancel();
         if (treeRoot != null) {
             ArrayDeque<FileTreeModel> queue = new ArrayDeque<>();
             queue.add(treeRoot);
@@ -328,14 +284,7 @@ public class Workspace implements AutoCloseable {
                 queue.addAll(item.getChildren());
             }
         }
-        for (AutoCloseable closeable : toClose) {
-            try {
-                closeable.close();
-            } catch (Exception e) {
-                log.warn("关闭工作区资源失败: {} ({})", sourceFile.getAbsolutePath(),
-                        closeable.getClass().getName(), e);
-            }
-        }
+        resources.closeAll();
     }
 
     /**
