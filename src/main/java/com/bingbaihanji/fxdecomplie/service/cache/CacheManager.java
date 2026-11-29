@@ -5,6 +5,7 @@ import com.bingbaihanji.fxdecomplie.service.CacheStats;
 import com.bingbaihanji.fxdecomplie.service.DecompileCache;
 import com.bingbaihanji.fxdecomplie.service.DiskCodeCache;
 import com.bingbaihanji.fxdecomplie.service.WorkspaceIndexCache;
+import com.bingbaihanji.fxdecomplie.service.android.DexConversionCache;
 import com.bingbaihanji.fxdecomplie.service.decompile.DecompileCacheService;
 
 import java.util.List;
@@ -13,7 +14,7 @@ import java.util.Objects;
 /**
  * 应用缓存装配入口与分类统计/清理.
  *
- * <p>受管缓存包括 L2、L3、工作区索引与搜索快照；JADX 运行时临时目录不在此管理.</p>
+ * <p>受管缓存包括 L2、L3、工作区索引、搜索快照与 DEX 转换缓存；JADX 运行时临时目录不在此管理.</p>
  *
  * @author bingbaihanji
  * @date 2026-10-29
@@ -63,9 +64,14 @@ public final class CacheManager implements AutoCloseable {
         return WorkspaceIndexCache.stats();
     }
 
+    /** DEX 转换缓存统计 */
+    public CacheStats dexStats() {
+        return DexConversionCache.stats();
+    }
+
     /** 所有受管缓存的统计快照 */
     public List<CacheStats> stats() {
-        return List.of(l2Stats(), l3Stats(), indexStats(), snapshots.stats());
+        return List.of(l2Stats(), l3Stats(), indexStats(), snapshots.stats(), dexStats());
     }
 
     /** 分类清理；磁盘清理为同步 IO，调用方应在后台线程执行 */
@@ -75,10 +81,12 @@ public final class CacheManager implements AutoCloseable {
             case DECOMPILE_L3 -> decompileCache.clearL3();
             case INDEX -> WorkspaceIndexCache.clearAll();
             case SNAPSHOTS -> snapshots.invalidateAll();
+            case DEX -> DexConversionCache.clearAll();
             case ALL_MANAGED -> {
                 decompileCache.clearAllLevels();
                 WorkspaceIndexCache.clearAll();
                 snapshots.invalidateAll();
+                DexConversionCache.clearAll();
             }
         }
     }

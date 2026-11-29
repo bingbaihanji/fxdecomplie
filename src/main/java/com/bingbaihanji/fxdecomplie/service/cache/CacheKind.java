@@ -11,5 +11,6 @@ public enum CacheKind {
     DECOMPILE_L3,
     INDEX,
     SNAPSHOTS,
+    DEX,
     ALL_MANAGED
 }

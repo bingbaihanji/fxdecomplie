@@ -1,6 +1,7 @@
 package com.bingbaihanji.fxdecomplie.service.android;
 
 import com.bingbaihanji.fxdecomplie.service.CacheLayout;
+import com.bingbaihanji.fxdecomplie.service.CacheStats;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -68,6 +69,45 @@ public final class DexConversionCache {
             } catch (IOException e) {
                 log.debug("删除 DEX 缓存失败: {}", path, e);
             }
+        }
+    }
+
+    /** 统计 DEX 转换缓存文件数与总字节数;目录不存在或 IO 失败时返回 0 统计. */
+    public static CacheStats stats() {
+        Path root = CacheLayout.dexDir();
+        if (!Files.isDirectory(root)) {
+            return new CacheStats("dex", 0, 0, 0, 0);
+        }
+        long files = 0;
+        long total = 0;
+        try (Stream<Path> stream = Files.walk(root)) {
+            for (Path path : stream.filter(Files::isRegularFile).toList()) {
+                files++;
+                total += Files.size(path);
+            }
+        } catch (IOException e) {
+            log.debug("统计 DEX 缓存失败: {}", root, e);
+            return new CacheStats("dex", 0, 0, 0, 0);
+        }
+        return new CacheStats("dex", files, total, 0, 0);
+    }
+
+    /** 删除 DEX 转换缓存中的所有文件,保留 converter/workspace 目录结构. */
+    public static void clearAll() {
+        Path root = CacheLayout.dexDir();
+        if (!Files.isDirectory(root)) {
+            return;
+        }
+        try (Stream<Path> stream = Files.walk(root)) {
+            for (Path path : stream.filter(Files::isRegularFile).toList()) {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (IOException e) {
+                    log.debug("删除 DEX 缓存失败: {}", path, e);
+                }
+            }
+        } catch (IOException e) {
+            log.debug("清理 DEX 缓存失败: {}", root, e);
         }
     }
 

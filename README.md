@@ -179,7 +179,7 @@ src/main/java/
 1. JAR 同级目录 `language/` 文件夹（外部文件，方便用户自定义）
 2. classpath `resources/language/`（内置默认）
 
-当前中英文语言包各 642 个 key，覆盖全部 UI 文本。
+当前中英文语言包各 644 个 key，覆盖全部 UI 文本。
 
 ## 维护约定
 
