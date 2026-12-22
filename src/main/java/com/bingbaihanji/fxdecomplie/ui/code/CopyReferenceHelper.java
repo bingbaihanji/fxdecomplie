@@ -1,4 +1,4 @@
-package com.bingbaihanji.fxdecomplie.util.reference;
+package com.bingbaihanji.fxdecomplie.ui.code;
 
 import com.bingbaihanji.fxdecomplie.model.OpenFile;
 import com.bingbaihanji.fxdecomplie.ui.outline.OutlineMember;

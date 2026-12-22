@@ -202,7 +202,7 @@ public class CodeViewPanel extends VBox {
             if (e.isAltDown() && e.isControlDown() && e.isShiftDown()
                     && e.getCode() == javafx.scene.input.KeyCode.C) {
                 e.consume();
-                String ref = com.bingbaihanji.fxdecomplie.util.reference.CopyReferenceHelper
+                String ref = CopyReferenceHelper
                         .getReferenceString(contextMenuContext.openFile(), area);
                 if (!ref.isEmpty()) {
                     javafx.scene.input.Clipboard.getSystemClipboard().setContent(

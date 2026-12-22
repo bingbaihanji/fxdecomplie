@@ -3,7 +3,6 @@ package com.bingbaihanji.fxdecomplie.decompiler.jadx;
 import com.bingbaihanji.fxdecomplie.constants.AppPaths;
 import com.bingbaihanji.fxdecomplie.core.jadx.api.JadxArgs;
 import com.bingbaihanji.fxdecomplie.core.jadx.api.args.GeneratedRenamesMappingFileMode;
-import com.bingbaihanji.fxdecomplie.util.jadx.JadxOptionsBridge;
 
 import java.util.Map;
 

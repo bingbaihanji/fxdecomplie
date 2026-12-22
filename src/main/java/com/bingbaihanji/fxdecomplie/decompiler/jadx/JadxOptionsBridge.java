@@ -1,14 +1,13 @@
-package com.bingbaihanji.fxdecomplie.util.jadx;
+package com.bingbaihanji.fxdecomplie.decompiler.jadx;
 
 import com.bingbaihanji.fxdecomplie.core.jadx.api.JadxArgs;
-import com.bingbaihanji.fxdecomplie.decompiler.jadx.JadxEngineOptions;
 
 /**
  * 将 {@link JadxEngineOptions} 映射到 {@link JadxArgs} setter 的桥接工具
  *
  * @author bingbaihanji
  */
-public final class JadxOptionsBridge {
+final class JadxOptionsBridge {
 
     private JadxOptionsBridge() {
         throw new AssertionError("utility class");
