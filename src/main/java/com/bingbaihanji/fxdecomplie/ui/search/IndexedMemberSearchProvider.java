@@ -1,7 +1,7 @@
 package com.bingbaihanji.fxdecomplie.ui.search;
 
 import com.bingbaihanji.fxdecomplie.model.workspace.ClassIndexEntry;
-import com.bingbaihanji.fxdecomplie.model.workspace.MemberIndexEntry;
+import com.bingbaihanji.fxdecomplie.model.MemberIndexEntry;
 import com.bingbaihanji.fxdecomplie.model.search.SearchOptions;
 import com.bingbaihanji.fxdecomplie.model.search.SearchResult;
 import com.bingbaihanji.fxdecomplie.model.search.SearchScope;

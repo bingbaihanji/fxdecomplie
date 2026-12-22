@@ -1,4 +1,4 @@
-package com.bingbaihanji.fxdecomplie.model.workspace;
+package com.bingbaihanji.fxdecomplie.model;
 
 import java.util.Objects;
 

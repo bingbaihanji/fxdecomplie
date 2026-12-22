@@ -1,6 +1,6 @@
 package com.bingbaihanji.fxdecomplie.ui.outline;
 
-import com.bingbaihanji.fxdecomplie.model.workspace.MemberIndexEntry;
+import com.bingbaihanji.fxdecomplie.model.MemberIndexEntry;
 import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.service.task.BackgroundTasks;

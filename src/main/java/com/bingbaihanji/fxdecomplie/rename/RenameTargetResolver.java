@@ -4,7 +4,7 @@ import com.bingbaihanji.fxdecomplie.bytecode.ClassFileMetadata;
 import com.bingbaihanji.fxdecomplie.bytecode.ClassFileParser;
 import com.bingbaihanji.fxdecomplie.constants.RenameTypes;
 import com.bingbaihanji.fxdecomplie.model.workspace.ClassIndexEntry;
-import com.bingbaihanji.fxdecomplie.model.workspace.MemberIndexEntry;
+import com.bingbaihanji.fxdecomplie.model.MemberIndexEntry;
 import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
 
 import java.util.ArrayList;

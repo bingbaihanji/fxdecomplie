@@ -1,5 +1,7 @@
 package com.bingbaihanji.fxdecomplie.model.workspace;
 
+import com.bingbaihanji.fxdecomplie.model.MemberIndexEntry;
+
 import com.bingbaihanji.fxdecomplie.bytecode.ClassFileParser;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.util.Textifier;

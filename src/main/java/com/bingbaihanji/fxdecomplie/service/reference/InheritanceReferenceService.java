@@ -1,7 +1,7 @@
 package com.bingbaihanji.fxdecomplie.service.reference;
 
 import com.bingbaihanji.fxdecomplie.model.workspace.ClassIndexEntry;
-import com.bingbaihanji.fxdecomplie.model.workspace.MemberIndexEntry;
+import com.bingbaihanji.fxdecomplie.model.MemberIndexEntry;
 import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.model.reference.InheritanceReferenceGroup;

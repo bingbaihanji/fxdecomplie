@@ -3,7 +3,7 @@ package com.bingbaihanji.fxdecomplie.service.cache;
 import com.bingbaihanji.fxdecomplie.model.workspace.ClassIndexEntry;
 import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
 import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.workspace.MemberIndexEntry;
+import com.bingbaihanji.fxdecomplie.model.MemberIndexEntry;
 import com.bingbaihanji.fxdecomplie.model.workspace.ResourceIndexEntry;
 import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;

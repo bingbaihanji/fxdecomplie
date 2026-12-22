@@ -5,7 +5,7 @@ import com.bingbaihanji.fxdecomplie.bytecode.ClassFileParser;
 import com.bingbaihanji.fxdecomplie.model.workspace.ClassIndexEntry;
 import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
 import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.workspace.MemberIndexEntry;
+import com.bingbaihanji.fxdecomplie.model.MemberIndexEntry;
 import com.bingbaihanji.fxdecomplie.model.workspace.ResourceIndexEntry;
 import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.util.jvm.ClassNameUtil;
