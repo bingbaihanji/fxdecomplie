@@ -510,12 +510,7 @@ public final class ClassTools {
         if (value.isBlank()) {
             return fallback == null ? DecompilerTypeEnum.JADX : fallback;
         }
-        try {
-            return DecompilerTypeEnum.valueOf(value.toUpperCase(Locale.ROOT));
-        } catch (IllegalArgumentException e) {
-            throw new McpToolException("INVALID_ARGUMENT",
-                    "Unknown engine: " + value, Map.of("engine", value));
-        }
+        return McpArgs.parseEngine(value);
     }
 
     private static List<Map<String, Object>> members(List<ClassFileMetadata.MemberInfo> members,

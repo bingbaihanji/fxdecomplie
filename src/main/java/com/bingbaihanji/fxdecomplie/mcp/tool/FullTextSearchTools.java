@@ -82,11 +82,12 @@ public final class FullTextSearchTools {
                     String engineValue = McpArgs.optionalString(args, "engine", "");
                     DecompilerTypeEnum engine = engineValue.isBlank()
                             ? context.config().decompiler().defaultEngine()
-                            : parseEngine(engineValue);
+                            : McpArgs.parseEngine(engineValue);
                     int limit = McpArgs.intValue(args, "limit", 200, 1, 500);
                     List<String> finalScopes = scopes;
                     McpJob job = context.jobs().submit("FULL_TEXT_SEARCH", session.id(), running -> {
                         WorkspaceIndex index = awaitIndex(workspace, 60);
+                        LineMatcher matcher = new LineMatcher(query, options);
                         List<Map<String, Object>> matches = new ArrayList<>();
                         int total = index.classes().size();
                         int processed = 0;
@@ -103,7 +104,7 @@ public final class FullTextSearchTools {
                                                 engine, Map.of(), false, true, 30,
                                                 () -> !running.isCancelled()));
                                 if (!result.failure()) {
-                                    searchLines(cls.fullPath(), result.sourceCode(), query, options,
+                                    searchLines(cls.fullPath(), result.sourceCode(), matcher,
                                             "CODE_TEXT", matches, limit);
                                 }
                             }
@@ -118,7 +119,7 @@ public final class FullTextSearchTools {
                                 List<CommentData> comments = CommentManager.load(hash,
                                         cls.fullPath());
                                 for (CommentData comment : comments) {
-                                    if (matches(comment.text(), query, options)) {
+                                    if (matcher.matches(comment.text())) {
                                         matches.add(item(cls.fullPath(), comment.text(),
                                                 comment.line(), "COMMENT_TEXT"));
                                         if (matches.size() >= MAX_MATCHES) {
@@ -138,7 +139,7 @@ public final class FullTextSearchTools {
                                     continue;
                                 }
                                 String text = new String(resource.bytes(), StandardCharsets.UTF_8);
-                                searchLines(resource.fullPath(), text, query, options,
+                                searchLines(resource.fullPath(), text, matcher,
                                         "RESOURCE_TEXT", matches, limit);
                             }
                         }
@@ -156,15 +157,15 @@ public final class FullTextSearchTools {
                 });
     }
 
-    private static void searchLines(String fullPath, String text, String query,
-                                    SearchOptions options, String matchType,
-                                    List<Map<String, Object>> matches, int limit) {
+    private static void searchLines(String fullPath, String text, LineMatcher matcher,
+                                    String matchType, List<Map<String, Object>> matches,
+                                    int limit) {
         if (text == null) {
             return;
         }
         String[] lines = text.split("\n", -1);
         for (int i = 0; i < lines.length; i++) {
-            if (matches(lines[i], query, options)) {
+            if (matcher.matches(lines[i])) {
                 matches.add(item(fullPath, lines[i].trim(), i + 1, matchType));
                 if (matches.size() >= Math.min(limit, MAX_MATCHES)) {
                     return;
@@ -192,26 +193,60 @@ public final class FullTextSearchTools {
         throw new IllegalStateException("workspace index is still building");
     }
 
-    private static boolean matches(String text, String query, SearchOptions options) {
-        if (text == null || query == null) {
-            return false;
-        }
-        if (options.regex()) {
-            try {
-                int flags = options.caseSensitive() ? 0 : Pattern.CASE_INSENSITIVE;
-                return Pattern.compile(query, flags).matcher(text).find();
-            } catch (PatternSyntaxException e) {
-                throw new IllegalArgumentException("invalid regex: " + e.getMessage(), e);
+    /** 单次搜索预构建的行匹配器,避免逐行转换查询大小写或重复编译 Pattern. */
+    private static final class LineMatcher {
+
+        private final String query;
+        private final boolean regex;
+        private final boolean caseSensitive;
+        private final String needle;
+        private final Pattern pattern;
+
+        private LineMatcher(String query, SearchOptions options) {
+            this.query = query;
+            this.regex = options.regex();
+            this.caseSensitive = options.caseSensitive();
+            if (query == null) {
+                this.needle = null;
+                this.pattern = null;
+                return;
+            }
+            String normalized = options.caseSensitive()
+                    ? query : query.toLowerCase(Locale.ROOT);
+            if (options.regex()) {
+                Pattern compiled;
+                try {
+                    int flags = options.caseSensitive() ? 0 : Pattern.CASE_INSENSITIVE;
+                    compiled = Pattern.compile(query, flags);
+                } catch (PatternSyntaxException e) {
+                    throw new IllegalArgumentException("invalid regex: " + e.getMessage(), e);
+                }
+                this.pattern = compiled;
+                this.needle = null;
+            } else if (options.wholeWord()) {
+                this.pattern = Pattern.compile("(?<![\\p{javaJavaIdentifierPart}])"
+                        + Pattern.quote(normalized)
+                        + "(?![\\p{javaJavaIdentifierPart}])");
+                this.needle = null;
+            } else {
+                this.pattern = null;
+                this.needle = normalized;
             }
         }
-        String value = options.caseSensitive() ? text : text.toLowerCase(Locale.ROOT);
-        String needle = options.caseSensitive() ? query : query.toLowerCase(Locale.ROOT);
-        if (!options.wholeWord()) {
+
+        private boolean matches(String text) {
+            if (text == null || query == null) {
+                return false;
+            }
+            if (regex) {
+                return pattern.matcher(text).find();
+            }
+            String value = caseSensitive ? text : text.toLowerCase(Locale.ROOT);
+            if (pattern != null) {
+                return pattern.matcher(value).find();
+            }
             return value.contains(needle);
         }
-        return Pattern.compile("(?<![\\p{javaJavaIdentifierPart}])"
-                        + Pattern.quote(needle) + "(?![\\p{javaJavaIdentifierPart}])")
-                .matcher(value).find();
     }
 
     private static Map<String, Object> item(String fullPath, String line, int lineNumber,
@@ -222,14 +257,5 @@ public final class FullTextSearchTools {
         item.put("lineNumber", lineNumber);
         item.put("matchType", matchType);
         return item;
-    }
-
-    private static DecompilerTypeEnum parseEngine(String value) {
-        try {
-            return DecompilerTypeEnum.valueOf(value.toUpperCase(Locale.ROOT));
-        } catch (IllegalArgumentException e) {
-            throw new McpToolException("INVALID_ARGUMENT",
-                    "Unknown engine: " + value, Map.of("engine", value));
-        }
     }
 }

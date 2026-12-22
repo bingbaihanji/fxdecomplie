@@ -207,20 +207,6 @@ public final class WorkspaceIndex {
         }
     }
 
-    /**
-     * 构建并返回按路径索引的字节码文本
-     * 每次调用都会重新生成(不缓存),因为在反编译视图与字节码视图间切换时需要最新数据
-     *
-     * @return 类路径到字节码文本字符串的映射
-     */
-    public Map<String, String> bytecodeTextByPath() {
-        Map<String, String> map = new LinkedHashMap<>();
-        for (ClassIndexEntry cls : classes) {
-            map.put(cls.fullPath(), cls.bytecodeText());
-        }
-        return map;
-    }
-
     public record BuildProgress(int processed, int total, String phase) {
 
         public double progress() {

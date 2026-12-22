@@ -34,17 +34,31 @@ public interface SearchProvider {
     /**
      * 预编译搜索模式,避免在循环中重复编译 Pattern
      *
+     * <p>正则模式返回编译后的正则 Pattern;非正则整词模式返回整词 Pattern;
+     * 非正则普通模式返回字面量 Pattern(等价于 contains).</p>
+     *
      * @param options 搜索选项
      * @param query   搜索查询字符串
-     * @return 正则模式下返回编译后的 Pattern,否则返回 null
+     * @return 预编译的 Pattern;选项或查询为空时返回 null
      */
     default Pattern compileSearchPattern(SearchOptions options, String query) {
-        if (options == null || !options.regex()) {
+        if (options == null || query == null) {
             return null;
         }
         try {
-            int flags = options.caseSensitive() ? 0 : Pattern.CASE_INSENSITIVE;
-            return Pattern.compile(query, flags);
+            if (options.regex()) {
+                int flags = options.caseSensitive() ? 0 : Pattern.CASE_INSENSITIVE;
+                return Pattern.compile(query, flags);
+            }
+            String needle = options.caseSensitive()
+                    ? query : query.toLowerCase(java.util.Locale.ROOT);
+            if (options.wholeWord()) {
+                String pattern = "(?<![\\p{javaJavaIdentifierPart}])"
+                        + Pattern.quote(needle)
+                        + "(?![\\p{javaJavaIdentifierPart}])";
+                return Pattern.compile(pattern);
+            }
+            return Pattern.compile(Pattern.quote(needle));
         } catch (PatternSyntaxException e) {
             return null;
         }
@@ -75,7 +89,7 @@ public interface SearchProvider {
      * @param query        搜索字符串或正则
      * @param options      搜索选项(正则 大小写 整词匹配)
      * @param precompiled  预编译的 Pattern(由 {@link #compileSearchPattern} 生成),
-     *                     非正则模式时为 null
+     *                     可为 null,此时在方法内按需构建
      * @return 匹配成功返回 true
      */
     default boolean lineMatches(String line, String query, SearchOptions options,
@@ -97,16 +111,23 @@ public interface SearchProvider {
         }
 
         String content = options.caseSensitive() ? line : line.toLowerCase(java.util.Locale.ROOT);
-        String q = options.caseSensitive() ? query : query.toLowerCase(java.util.Locale.ROOT);
 
         if (options.wholeWord()) {
-            // 使用 Unicode 感知的 Java 标识符边界替代 \w
-            String pattern = "(?<![\\p{javaJavaIdentifierPart}])"
-                    + Pattern.quote(q)
-                    + "(?![\\p{javaJavaIdentifierPart}])";
-            return Pattern.compile(pattern).matcher(content).find();
+            Pattern pattern = precompiled;
+            if (pattern == null) {
+                String q = options.caseSensitive() ? query : query.toLowerCase(java.util.Locale.ROOT);
+                // 使用 Unicode 感知的 Java 标识符边界替代 \w
+                pattern = Pattern.compile("(?<![\\p{javaJavaIdentifierPart}])"
+                        + Pattern.quote(q)
+                        + "(?![\\p{javaJavaIdentifierPart}])");
+            }
+            return pattern.matcher(content).find();
         }
 
+        if (precompiled != null) {
+            return precompiled.matcher(content).find();
+        }
+        String q = options.caseSensitive() ? query : query.toLowerCase(java.util.Locale.ROOT);
         return content.contains(q);
     }
 }

@@ -87,7 +87,7 @@ public final class ExportTools {
                     String engineValue = McpArgs.optionalString(args, "engine", "");
                     DecompilerTypeEnum engine = engineValue.isBlank()
                             ? context.config().decompiler().defaultEngine()
-                            : parseEngine(engineValue);
+                            : McpArgs.parseEngine(engineValue);
                     ExportConfig.ConflictPolicy conflict = parseConflict(
                             McpArgs.optionalString(args, "conflictPolicy", "SKIP"));
                     boolean exportResources = McpArgs.booleanValue(args, "exportResources", true);
@@ -106,7 +106,7 @@ public final class ExportTools {
                         throw new McpToolException("INVALID_ARGUMENT",
                                 "No exportable entries matched the scope", Map.of("scope", scope));
                     }
-                    Map<String, String> options = McpEngineOptions.merge(
+                    Map<String, String> options = DecompilerOptions.merge(
                             context.config(), engine, McpArgs.stringMap(args, "options"));
                     CommentScope commentScope = includeComments
                             ? CommentScope.of(workspace, DecompilerOptions.hash(options)) : null;
@@ -196,15 +196,6 @@ public final class ExportTools {
         }
         for (FileTreeModel child : model.getChildren()) {
             collect(child, result);
-        }
-    }
-
-    private static DecompilerTypeEnum parseEngine(String value) {
-        try {
-            return DecompilerTypeEnum.valueOf(value.toUpperCase(Locale.ROOT));
-        } catch (IllegalArgumentException e) {
-            throw new McpToolException("INVALID_ARGUMENT",
-                    "Unknown engine: " + value, Map.of("engine", value));
         }
     }
 

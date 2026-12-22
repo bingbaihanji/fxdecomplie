@@ -14,7 +14,5 @@ public enum TaskKind {
     /** 工作区索引构建(独立单线程池,避免阻塞 IO 池) */
     INDEX,
     /** 导出任务专用 */
-    EXPORT,
-    /** 反编译任务(独立池,避免阻塞短任务) */
-    DECOMPILE
+    EXPORT
 }

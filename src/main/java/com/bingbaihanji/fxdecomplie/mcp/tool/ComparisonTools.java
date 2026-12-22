@@ -12,7 +12,6 @@ import com.github.difflib.patch.Patch;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -57,7 +56,7 @@ public final class ComparisonTools {
                     List<String> engineNames = McpArgs.stringList(args, "engines");
                     List<DecompilerTypeEnum> engines = engineNames.isEmpty()
                             ? java.util.Arrays.asList(DecompilerTypeEnum.values())
-                            : engineNames.stream().map(ComparisonTools::parseEngine).toList();
+                            : engineNames.stream().map(McpArgs::parseEngine).toList();
                     if (engines.isEmpty()) {
                         throw new McpToolException("INVALID_ARGUMENT",
                                 "At least one engine is required", Map.of());
@@ -150,15 +149,6 @@ public final class ComparisonTools {
             return String.join("\n", diff);
         }
         return String.join("\n", diff.subList(0, maxLines)) + "\n...[diff truncated]";
-    }
-
-    private static DecompilerTypeEnum parseEngine(String value) {
-        try {
-            return DecompilerTypeEnum.valueOf(value.toUpperCase(Locale.ROOT));
-        } catch (IllegalArgumentException e) {
-            throw new McpToolException("INVALID_ARGUMENT",
-                    "Unknown engine: " + value, Map.of("engine", value));
-        }
     }
 
     private static byte[] readBytes(ClassResolver.ResolvedClass resolved) {

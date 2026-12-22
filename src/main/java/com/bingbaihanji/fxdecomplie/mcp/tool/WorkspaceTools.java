@@ -202,7 +202,8 @@ public final class WorkspaceTools {
                 "Switch the current decompiler engine, persist it and refresh the active GUI tab.",
                 schema,
                 (context, args) -> {
-                    DecompilerTypeEnum engine = parseEngine(McpArgs.requireString(args, "engine"));
+                    DecompilerTypeEnum engine = McpArgs.parseEngine(
+                            McpArgs.requireString(args, "engine"));
                     DecompilerTypeEnum previous = context.config().decompiler().defaultEngine();
                     context.config().decompiler().defaultEngine(engine);
                     context.config().save();
@@ -428,15 +429,6 @@ public final class WorkspaceTools {
         int dot = path.lastIndexOf('.');
         int slash = path.lastIndexOf('/');
         return dot > slash ? path.substring(dot + 1) : "";
-    }
-
-    private static DecompilerTypeEnum parseEngine(String value) {
-        try {
-            return DecompilerTypeEnum.valueOf(value.toUpperCase(java.util.Locale.ROOT));
-        } catch (IllegalArgumentException e) {
-            throw new McpToolException("INVALID_ARGUMENT",
-                    "Unknown engine: " + value, Map.of("engine", value));
-        }
     }
 
     private static List<com.bingbaihanji.fxdecomplie.model.FileTreeNode> allNodes(

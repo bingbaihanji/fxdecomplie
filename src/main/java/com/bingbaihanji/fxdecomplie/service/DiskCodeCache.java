@@ -34,6 +34,9 @@ public final class DiskCodeCache implements CodeCacheStore {
     /** 统计快照中的分类名 */
     private static final String STATS_NAME = "decompile-l3";
 
+    /** 命中时刷新 mtime 的最小间隔(1 小时),避免每次读取都写文件元数据 */
+    private static final long ACCESS_TOUCH_INTERVAL_MILLIS = 3_600_000L;
+
     private final Path decompileRoot;
 
     private final DiskQuotaGuard quotaGuard;
@@ -118,14 +121,30 @@ public final class DiskCodeCache implements CodeCacheStore {
         if (content.isEmpty()) {
             return null;
         }
-        // 读取即视为使用,刷新 mtime 以便配额守卫按 LRU 近似淘汰;
+        // 读取即视为使用,按间隔节流刷新 mtime 以便配额守卫按 LRU 近似淘汰;
         // 刷新失败不影响已成功读取的内容
+        touchIfStale(file);
+        return content;
+    }
+
+    /** mtime 距当前超过刷新间隔才更新;读取属性失败时回退为直接尝试刷新 */
+    private void touchIfStale(Path file) {
+        long now = System.currentTimeMillis();
+        boolean stale = true;
         try {
-            Files.setLastModifiedTime(file, FileTime.fromMillis(System.currentTimeMillis()));
+            long mtime = Files.getLastModifiedTime(file).toMillis();
+            stale = now - mtime > ACCESS_TOUCH_INTERVAL_MILLIS;
+        } catch (IOException e) {
+            log.debug("读取磁盘缓存时间失败,回退为直接刷新: {}", file, e);
+        }
+        if (!stale) {
+            return;
+        }
+        try {
+            Files.setLastModifiedTime(file, FileTime.fromMillis(now));
         } catch (IOException e) {
             log.debug("刷新磁盘缓存访问时间失败: {}", file, e);
         }
-        return content;
     }
 
     /** 原子写入缓存文件;null/空白源码或写入失败返回 false */

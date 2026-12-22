@@ -24,6 +24,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -44,6 +45,11 @@ public final class DexConversionService implements AutoCloseable {
     private static final long ACQUIRE_TIMEOUT_SECONDS = 30;
 
     private static final long AWAIT_TIMEOUT_MINUTES = 5;
+
+    /** DEX 缓存配额清理的最小间隔(60 秒),避免每次转换都全量遍历缓存目录. */
+    private static final long CLEANUP_INTERVAL_MILLIS = 60_000L;
+
+    private static final AtomicLong LAST_CLEANUP_MILLIS = new AtomicLong();
 
     /** 进程级共享预转换线程池，避免每个 APK 工作区各自创建 2 个线程. */
     private static final ExecutorService PREFETCH_EXECUTOR = Executors.newFixedThreadPool(
@@ -134,13 +140,26 @@ public final class DexConversionService implements AutoCloseable {
         PREFETCH_EXECUTOR.shutdownNow();
     }
 
+    /** 节流执行 DEX 缓存配额清理:首次执行,60 秒内不重复全量遍历;失败同样计入间隔. */
+    private static void cleanupCacheThrottled() {
+        long now = System.currentTimeMillis();
+        long last = LAST_CLEANUP_MILLIS.get();
+        if (last != 0 && now - last < CLEANUP_INTERVAL_MILLIS) {
+            return;
+        }
+        if (!LAST_CLEANUP_MILLIS.compareAndSet(last, now)) {
+            return;
+        }
+        DexConversionCache.cleanup();
+    }
+
     private Path convertNow(String workspaceId, DexSource source) throws IOException {
         Path target = DexConversionCache.path(workspaceId, source.sha256());
         if (isUsableCache(target)) {
             return target;
         }
         Files.deleteIfExists(target);
-        DexConversionCache.cleanup();
+        cleanupCacheThrottled();
         byte[] bytes = source.input().source().read();
         if (bytes == null || bytes.length == 0) {
             throw new IOException("DEX 内容为空: " + source.input().entryName());

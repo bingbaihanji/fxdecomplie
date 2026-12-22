@@ -1,6 +1,5 @@
 package com.bingbaihanji.fxdecomplie.decompiler;
 
-import com.bingbaihanji.fxdecomplie.decompiler.bdec.BdecParameters;
 import com.bingbaihanji.fxdecomplie.model.DecompilerParameter;
 
 import java.util.List;

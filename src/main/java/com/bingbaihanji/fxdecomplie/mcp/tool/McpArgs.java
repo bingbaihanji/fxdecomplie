@@ -1,8 +1,11 @@
 package com.bingbaihanji.fxdecomplie.mcp.tool;
 
+import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -68,6 +71,16 @@ public final class McpArgs {
             }
         }
         return Map.copyOf(result);
+    }
+
+    /** 解析引擎名称(忽略大小写);无法识别时抛出 INVALID_ARGUMENT. */
+    public static DecompilerTypeEnum parseEngine(String value) {
+        try {
+            return DecompilerTypeEnum.valueOf(value.toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            throw new McpToolException("INVALID_ARGUMENT",
+                    "Unknown engine: " + value, Map.of("engine", value));
+        }
     }
 
     @SuppressWarnings("unchecked")

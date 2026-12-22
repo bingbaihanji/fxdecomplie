@@ -17,7 +17,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 
@@ -96,7 +95,7 @@ public final class ClassSourceService {
         }
         String internalName = ClassNameUtil.normalizeInternalName(request.fullPath());
         DecompilerTypeEnum engine = effectiveEngine(classBytes, request.engine());
-        Map<String, String> options = mergedOptions(engine, request.optionOverrides());
+        Map<String, String> options = DecompilerOptions.merge(config, engine, request.optionOverrides());
         CodeCacheKey cacheKey = CacheKeys.forClass(workspace, classBytes, internalName,
                 engine, options);
         if (bypassCache) {
@@ -150,16 +149,5 @@ public final class ClassSourceService {
             log.debug("读取类字节失败: {}", fullPath, e);
             return null;
         }
-    }
-
-    private Map<String, String> mergedOptions(DecompilerTypeEnum engine,
-                                              Map<String, String> overrides) {
-        Map<String, String> base = DecompilerOptions.forEngine(config, engine);
-        if (overrides == null || overrides.isEmpty()) {
-            return base;
-        }
-        Map<String, String> merged = new LinkedHashMap<>(base);
-        merged.putAll(overrides);
-        return Map.copyOf(merged);
     }
 }

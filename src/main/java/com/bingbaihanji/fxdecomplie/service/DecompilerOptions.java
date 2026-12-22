@@ -96,6 +96,25 @@ public final class DecompilerOptions {
         return options == null ? Map.of() : normalize(engine, options);
     }
 
+    /**
+     * 合并应用配置中的引擎选项与单次调用覆盖值
+     *
+     * @param appConfig 应用配置
+     * @param engine    目标反编译引擎
+     * @param overrides 单次调用覆盖值,可为 null
+     * @return 合并后的选项,配置与覆盖值均为空时返回空 Map
+     */
+    public static Map<String, String> merge(AppConfig appConfig, DecompilerTypeEnum engine,
+                                            Map<String, String> overrides) {
+        Map<String, String> base = forEngine(appConfig, engine);
+        if (overrides == null || overrides.isEmpty()) {
+            return base;
+        }
+        Map<String, String> merged = new LinkedHashMap<>(base);
+        merged.putAll(overrides);
+        return Map.copyOf(merged);
+    }
+
     /** 大小写不敏感地从所有引擎选项中查找指定引擎的配置 */
     private static Map<String, String> findEngineOptions(Map<String, Map<String, String>> allOptions,
                                                          DecompilerTypeEnum engine) {

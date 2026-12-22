@@ -181,18 +181,19 @@ public final class AnalysisTools {
                     int offset = McpArgs.intValue(args, "offset", 0, 0, Integer.MAX_VALUE - 1);
                     int limit = McpArgs.intValue(args, "limit", 50, 1, 200);
                     int maxCollect = Math.min(5000, Math.max(offset + limit, limit * 4));
+                    LineMatcher matcher = new LineMatcher(query, options);
                     List<Map<String, Object>> all = new ArrayList<>();
                     if (scopes.contains("class")) {
-                        searchClasses(index, workspace, query, options, all, maxCollect);
+                        searchClasses(index, workspace, matcher, all, maxCollect);
                     }
                     if (scopes.contains("member")) {
-                        searchMembers(index, query, options, all, maxCollect);
+                        searchMembers(index, matcher, all, maxCollect);
                     }
                     if (scopes.contains("bytecode")) {
-                        searchBytecode(index, query, options, all, maxCollect);
+                        searchBytecode(index, matcher, all, maxCollect);
                     }
                     if (scopes.contains("resource")) {
-                        searchResources(index, query, options, all, maxCollect);
+                        searchResources(index, matcher, all, maxCollect);
                     }
                     all.sort(Comparator.comparingInt((Map<String, Object> item) ->
                                     ((Number) item.get("rank")).intValue())
@@ -214,8 +215,8 @@ public final class AnalysisTools {
                 });
     }
 
-    private static void searchClasses(WorkspaceIndex index, Workspace workspace, String query,
-                                      SearchOptions options, List<Map<String, Object>> out,
+    private static void searchClasses(WorkspaceIndex index, Workspace workspace,
+                                      LineMatcher matcher, List<Map<String, Object>> out,
                                       int maxCollect) {
         String hash = CommentScope.workspaceHash(workspace);
         for (String path : index.classPaths()) {
@@ -225,16 +226,15 @@ public final class AnalysisTools {
             String internal = ClassNameUtil.normalizeInternalName(path);
             String simple = internal.substring(internal.lastIndexOf('/') + 1);
             String display = RenameService.displayClassName(internal, hash);
-            if (matches(internal, query, options) || matches(simple, query, options)
-                    || matches(display, query, options)) {
+            if (matcher.matches(internal) || matcher.matches(simple)
+                    || matcher.matches(display)) {
                 out.add(item(path, display, 1, "CLASS_NAME", 0));
             }
         }
     }
 
-    private static void searchMembers(WorkspaceIndex index, String query,
-                                      SearchOptions options, List<Map<String, Object>> out,
-                                      int maxCollect) {
+    private static void searchMembers(WorkspaceIndex index, LineMatcher matcher,
+                                      List<Map<String, Object>> out, int maxCollect) {
         for (ClassIndexEntry cls : index.classes()) {
             if (out.size() >= maxCollect) {
                 return;
@@ -243,8 +243,8 @@ public final class AnalysisTools {
                 if (out.size() >= maxCollect) {
                     return;
                 }
-                if (matches(member.displayName(), query, options)
-                        || matches(member.name(), query, options)) {
+                if (matcher.matches(member.displayName())
+                        || matcher.matches(member.name())) {
                     out.add(item(member.ownerPath(), member.displayName(), 1, "METHOD_NAME", 1));
                 }
             }
@@ -252,17 +252,16 @@ public final class AnalysisTools {
                 if (out.size() >= maxCollect) {
                     return;
                 }
-                if (matches(member.displayName(), query, options)
-                        || matches(member.name(), query, options)) {
+                if (matcher.matches(member.displayName())
+                        || matcher.matches(member.name())) {
                     out.add(item(member.ownerPath(), member.displayName(), 1, "FIELD_NAME", 2));
                 }
             }
         }
     }
 
-    private static void searchBytecode(WorkspaceIndex index, String query,
-                                       SearchOptions options, List<Map<String, Object>> out,
-                                       int maxCollect) {
+    private static void searchBytecode(WorkspaceIndex index, LineMatcher matcher,
+                                       List<Map<String, Object>> out, int maxCollect) {
         for (ClassIndexEntry cls : index.classes()) {
             if (out.size() >= maxCollect) {
                 return;
@@ -270,7 +269,7 @@ public final class AnalysisTools {
             String text = cls.bytecodeText();
             String[] lines = text.split("\n", -1);
             for (int i = 0; i < lines.length; i++) {
-                if (matches(lines[i], query, options)) {
+                if (matcher.matches(lines[i])) {
                     out.add(item(cls.fullPath(), lines[i].trim(), i + 1, "BYTECODE_TEXT", 3));
                     break;
                 }
@@ -278,9 +277,8 @@ public final class AnalysisTools {
         }
     }
 
-    private static void searchResources(WorkspaceIndex index, String query,
-                                        SearchOptions options, List<Map<String, Object>> out,
-                                        int maxCollect) {
+    private static void searchResources(WorkspaceIndex index, LineMatcher matcher,
+                                        List<Map<String, Object>> out, int maxCollect) {
         for (var resource : index.resources()) {
             if (out.size() >= maxCollect) {
                 return;
@@ -291,7 +289,7 @@ public final class AnalysisTools {
             String text = new String(resource.bytes(), StandardCharsets.UTF_8);
             String[] lines = text.split("\n", -1);
             for (int i = 0; i < lines.length; i++) {
-                if (matches(lines[i], query, options)) {
+                if (matcher.matches(lines[i])) {
                     out.add(item(resource.fullPath(), lines[i].trim(), i + 1,
                             "RESOURCE_TEXT", 4));
                     break;
@@ -300,27 +298,61 @@ public final class AnalysisTools {
         }
     }
 
-    private static boolean matches(String text, String query, SearchOptions options) {
-        if (text == null || query == null) {
-            return false;
-        }
-        if (options.regex()) {
-            try {
-                int flags = options.caseSensitive() ? 0 : Pattern.CASE_INSENSITIVE;
-                return Pattern.compile(query, flags).matcher(text).find();
-            } catch (PatternSyntaxException e) {
-                throw new McpToolException("INVALID_ARGUMENT",
-                        "Invalid regex: " + e.getMessage(), Map.of("query", query));
+    /** 单次搜索预构建的行匹配器,避免逐行转换查询大小写或重复编译 Pattern. */
+    private static final class LineMatcher {
+
+        private final String query;
+        private final boolean regex;
+        private final boolean caseSensitive;
+        private final String needle;
+        private final Pattern pattern;
+
+        private LineMatcher(String query, SearchOptions options) {
+            this.query = query;
+            this.regex = options.regex();
+            this.caseSensitive = options.caseSensitive();
+            if (query == null) {
+                this.needle = null;
+                this.pattern = null;
+                return;
+            }
+            String normalized = options.caseSensitive()
+                    ? query : query.toLowerCase(Locale.ROOT);
+            if (options.regex()) {
+                Pattern compiled;
+                try {
+                    int flags = options.caseSensitive() ? 0 : Pattern.CASE_INSENSITIVE;
+                    compiled = Pattern.compile(query, flags);
+                } catch (PatternSyntaxException e) {
+                    throw new McpToolException("INVALID_ARGUMENT",
+                            "Invalid regex: " + e.getMessage(), Map.of("query", query));
+                }
+                this.pattern = compiled;
+                this.needle = null;
+            } else if (options.wholeWord()) {
+                this.pattern = Pattern.compile("(?<![\\p{javaJavaIdentifierPart}])"
+                        + Pattern.quote(normalized)
+                        + "(?![\\p{javaJavaIdentifierPart}])");
+                this.needle = null;
+            } else {
+                this.pattern = null;
+                this.needle = normalized;
             }
         }
-        String value = options.caseSensitive() ? text : text.toLowerCase(Locale.ROOT);
-        String needle = options.caseSensitive() ? query : query.toLowerCase(Locale.ROOT);
-        if (!options.wholeWord()) {
+
+        private boolean matches(String text) {
+            if (text == null || query == null) {
+                return false;
+            }
+            if (regex) {
+                return pattern.matcher(text).find();
+            }
+            String value = caseSensitive ? text : text.toLowerCase(Locale.ROOT);
+            if (pattern != null) {
+                return pattern.matcher(value).find();
+            }
             return value.contains(needle);
         }
-        String pattern = "(?<![\\p{javaJavaIdentifierPart}])"
-                + Pattern.quote(needle) + "(?![\\p{javaJavaIdentifierPart}])";
-        return Pattern.compile(pattern).matcher(value).find();
     }
 
     private static Map<String, Object> item(String fullPath, String line, int lineNumber,

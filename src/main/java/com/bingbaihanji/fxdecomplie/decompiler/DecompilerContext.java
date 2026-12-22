@@ -105,21 +105,6 @@ public final class DecompilerContext implements AutoCloseable {
     }
 
     /**
-     * 创建一次性使用的上下文(语义等同 {@link #of(ClassBytecodeProvider, Map, AutoCloseable)},
-     * closeAfterUse 固定为 true)
-     *
-     * @param bytecodeProvider 字节码提供器
-     * @param options          反编译选项
-     * @param closeable        反编译完成后需要关闭的资源
-     * @return 反编译上下文
-     */
-    public static DecompilerContext singleUse(ClassBytecodeProvider bytecodeProvider,
-                                              Map<String, String> options,
-                                              AutoCloseable closeable) {
-        return of(bytecodeProvider, options, closeable, true);
-    }
-
-    /**
      * 核心工厂方法:校验参数并按规则创建上下文
      * 若 bytecodeProvider 为 null 且传入了 closeable,则立即关闭 closeable 并抛出异常(参数无效) 
      * 若仅 bytecodeProvider 为 null,则回退为仅带选项的上下文

@@ -1,4 +1,4 @@
-package com.bingbaihanji.fxdecomplie.decompiler.bdec;
+package com.bingbaihanji.fxdecomplie.decompiler;
 
 import com.bingbaihanji.fxdecomplie.model.DecompilerParameter;
 import com.bingbaihanji.fxdecomplie.model.DecompilerParameter.Category;
