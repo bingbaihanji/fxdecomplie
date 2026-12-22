@@ -6,7 +6,6 @@ import com.bingbaihanji.fxdecomplie.core.jadx.api.metadata.ICodeMetadata;
 import com.bingbaihanji.fxdecomplie.core.jadx.api.metadata.ICodeNodeRef;
 import com.bingbaihanji.fxdecomplie.core.jadx.api.metadata.annotations.NodeDeclareRef;
 import com.bingbaihanji.fxdecomplie.core.jadx.core.utils.Utils;
-import com.bingbaihanji.fxdecomplie.model.workspace.CodeMetadata;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Collections;

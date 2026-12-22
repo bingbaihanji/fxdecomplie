@@ -1,6 +1,5 @@
 package com.bingbaihanji.fxdecomplie.config;
 
-import com.bingbaihanji.fxdecomplie.config.AppConfig;
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.fxdecomplie.util.io.ByteUtils;
 import org.jetbrains.java.decompiler.main.extern.IFernflowerPreferences;

@@ -1,13 +1,6 @@
 package com.bingbaihanji.fxdecomplie.service.cache;
 
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
-import com.bingbaihanji.fxdecomplie.service.cache.CodeCacheKey;
-import com.bingbaihanji.fxdecomplie.service.cache.CodeCacheScope;
-import com.bingbaihanji.fxdecomplie.service.cache.CacheLayout;
-import com.bingbaihanji.fxdecomplie.service.cache.CacheLimits;
-import com.bingbaihanji.fxdecomplie.service.cache.CacheStats;
-import com.bingbaihanji.fxdecomplie.service.cache.DiskCodeCache;
-import com.bingbaihanji.fxdecomplie.service.cache.DiskQuotaGuard;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 

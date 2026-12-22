@@ -1,8 +1,5 @@
 package com.bingbaihanji.fxdecomplie.service.cache;
 
-import com.bingbaihanji.fxdecomplie.service.cache.CacheLimits;
-import com.bingbaihanji.fxdecomplie.service.cache.CacheStats;
-import com.bingbaihanji.fxdecomplie.service.cache.DiskQuotaGuard;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;

@@ -4,7 +4,6 @@ import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
 import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 import com.bingbaihanji.fxdecomplie.service.cache.WorkspaceIndexCache;
-import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceIndexService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
