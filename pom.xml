@@ -20,7 +20,6 @@
         <maven.compiler.source>${java.version}</maven.compiler.source>
         <maven.compiler.target>${java.version}</maven.compiler.target>
         <jna.version>5.17.0</jna.version>
-        <commons-lang3.version>3.17.0</commons-lang3.version>
         <org.vineflower.version>1.12.0</org.vineflower.version>
         <org.benf.cfr.version>0.152</org.benf.cfr.version>
         <org.bitbucket.procyon.version>0.6.0</org.bitbucket.procyon.version>
@@ -186,13 +185,6 @@
             <version>${jna.version}</version>
         </dependency>
 
-
-        <!-- commons-lang3 -->
-        <dependency>
-            <groupId>org.apache.commons</groupId>
-            <artifactId>commons-lang3</artifactId>
-            <version>${commons-lang3.version}</version>
-        </dependency>
 
         <!-- MCP Java SDK: protocol server, Streamable HTTP + legacy SSE transports -->
         <dependency>
