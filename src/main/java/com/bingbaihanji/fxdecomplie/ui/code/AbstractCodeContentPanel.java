@@ -1,5 +1,6 @@
 package com.bingbaihanji.fxdecomplie.ui.code;
 
+import com.bingbaihanji.fxdecomplie.ui.theme.EditorFonts;
 import javafx.application.Platform;
 import javafx.scene.control.Label;
 import javafx.scene.control.ProgressIndicator;
@@ -68,14 +69,7 @@ public abstract class AbstractCodeContentPanel extends StackPane {
             return;
         }
         try {
-            java.net.URL url = getClass().getResource("/ttf/FiraCode-Light.ttf");
-            if (url != null) {
-                area.setFont(javafx.scene.text.Font.loadFont(url.toExternalForm(), fontSize));
-            } else if (fontFamily != null && !fontFamily.isBlank()) {
-                area.setFont(javafx.scene.text.Font.font(fontFamily, fontSize));
-            } else {
-                area.setFont(javafx.scene.text.Font.font("Consolas", fontSize));
-            }
+            area.setFont(EditorFonts.load(fontSize, fontFamily));
         } catch (Exception ignored) {
             log.debug("加载自定义字体失败,使用 Consolas 回退", ignored);
             area.setFont(javafx.scene.text.Font.font("Consolas", fontSize));

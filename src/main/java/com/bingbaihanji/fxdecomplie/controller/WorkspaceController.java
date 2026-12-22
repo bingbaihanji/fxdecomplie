@@ -216,12 +216,19 @@ public final class WorkspaceController {
         if (view == null) {
             return;
         }
-        java.util.List<String> classNames = new ArrayList<>();
-        collectClassNames(view.workspace().getTreeRoot(), classNames);
+        Workspace workspace = view.workspace();
+        java.util.List<String> classNames;
+        if (workspace.isIndexReady()) {
+            // 索引已就绪时直接复用索引中的类路径,避免在 FX 线程递归遍历整棵文件树
+            classNames = workspace.getIndex().classPaths();
+        } else {
+            classNames = new ArrayList<>();
+            collectClassNames(workspace.getTreeRoot(), classNames);
+        }
         QuickOpenDialog.show(owner.stage(), classNames, fullPath -> {
-            FileTreeNode node = view.workspace().findNodeByPath(fullPath);
+            FileTreeNode node = workspace.findNodeByPath(fullPath);
             if (node != null) {
-                owner.classTabOpener().openClassTab(node, view.workspace(), view.codeTabPane(),
+                owner.classTabOpener().openClassTab(node, workspace, view.codeTabPane(),
                         owner.currentEngine(), owner.lineNumbersEnabled());
             } else {
                 owner.statusBar().setFilePath(I18nUtil.getString("status.locateFailed", fullPath));

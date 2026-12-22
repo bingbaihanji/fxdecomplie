@@ -93,10 +93,14 @@ public class HexContentPanel extends AbstractCodeContentPanel {
         return hexView;
     }
 
-    /** 释放资源:清理 HexView 引用并调用父类清理 */
+    /** 释放资源:停止 HexView 渲染计时器并清理引用,最后调用父类清理 */
     @Override
     public void dispose() {
         super.dispose();
+        HexView view = hexView;
+        if (view != null) {
+            view.dispose();
+        }
         hexView = null;
     }
 }

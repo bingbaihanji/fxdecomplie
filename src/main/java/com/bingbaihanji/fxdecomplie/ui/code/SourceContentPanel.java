@@ -2,6 +2,7 @@ package com.bingbaihanji.fxdecomplie.ui.code;
 
 import com.bingbaihanji.fxdecomplie.model.CodeMetadata;
 import com.bingbaihanji.fxdecomplie.ui.CodeLinkHandler;
+import com.bingbaihanji.fxdecomplie.ui.theme.EditorFonts;
 import com.bingbaihanji.fxdecomplie.ui.theme.RegexHighlighter;
 import com.bingbaihanji.fxdecomplie.ui.theme.VsCodeThemeLoader;
 import javafx.scene.Node;
@@ -25,9 +26,6 @@ public class SourceContentPanel extends AbstractCodeContentPanel {
 
     /** 超大源码禁用正则高亮和链接扫描 */
     private static final int LARGE_SOURCE_THRESHOLD = 500_000;
-
-    /** Fira Code 字体资源路径 */
-    private static final String FIRA_CODE_LIGHT = "/ttf/FiraCode-Light.ttf";
 
     private final VsCodeThemeLoader.ThemeData theme;
 
@@ -144,18 +142,7 @@ public class SourceContentPanel extends AbstractCodeContentPanel {
 
     /** 加载字体,优先 Fira Code Light,失败则用系统字体,最后回退到 Consolas */
     private Font loadFont() {
-        try {
-            java.net.URL fontUrl = getClass().getResource(FIRA_CODE_LIGHT);
-            if (fontUrl != null) {
-                return Font.loadFont(fontUrl.toExternalForm(), fontSize);
-            }
-        } catch (Exception ignored) {
-            log.debug("加载自定义字体失败,回退到系统字体", ignored);
-        }
-        if (fontFamily != null && !fontFamily.isBlank()) {
-            return Font.font(fontFamily, fontSize);
-        }
-        return Font.font("Consolas", fontSize);
+        return EditorFonts.load(fontSize, fontFamily);
     }
 
     /** 更新源码内容并重建 CodeArea */

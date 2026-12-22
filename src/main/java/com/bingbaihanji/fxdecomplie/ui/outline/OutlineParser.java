@@ -56,6 +56,46 @@ public final class OutlineParser {
     }
 
     /**
+     * 查找首个有效源码行(跳过空行、注释行与注解行)
+     * <p>
+     * 逐字符定位行边界,避免对整份源码执行 replace + split 产生大量临时对象
+     * </p>
+     *
+     * @param sourceCode 反编译后的 Java 源码
+     * @return 首个有效行原始文本,无有效行时返回 null
+     */
+    private static String firstValidLine(String sourceCode) {
+        int length = sourceCode.length();
+        int lineStart = 0;
+        while (lineStart < length) {
+            int lineEnd = lineStart;
+            while (lineEnd < length) {
+                char c = sourceCode.charAt(lineEnd);
+                if (c == '\n' || c == '\r') {
+                    break;
+                }
+                lineEnd++;
+            }
+            String line = sourceCode.substring(lineStart, lineEnd);
+            String trimmed = line.trim();
+            if (!trimmed.isEmpty() && !trimmed.startsWith("//") && !trimmed.startsWith("/*")
+                    && !trimmed.startsWith("*") && !trimmed.startsWith("@")) {
+                return line;
+            }
+            if (lineEnd >= length) {
+                break;
+            }
+            // \r\n 视为一个换行符,\r 或 \n 单独出现时也视为换行符
+            lineStart = lineEnd + 1;
+            if (sourceCode.charAt(lineEnd) == '\r' && lineStart < length
+                    && sourceCode.charAt(lineStart) == '\n') {
+                lineStart++;
+            }
+        }
+        return null;
+    }
+
+    /**
      * 检测源码是否为接口声明
      *
      * @param sourceCode 反编译后的 Java 源码
@@ -65,17 +105,13 @@ public final class OutlineParser {
         if (sourceCode == null || sourceCode.isEmpty()) {
             return false;
         }
-        String[] lines = sourceCode.replace("\r\n", "\n").replace("\r", "\n").split("\n");
-        for (String line : lines) {
-            String trimmed = line.trim();
-            if (trimmed.isEmpty() || trimmed.startsWith("//") || trimmed.startsWith("/*")
-                    || trimmed.startsWith("*") || trimmed.startsWith("@")) {
-                continue;
-            }
-            return INTERFACE_PATTERN.matcher(line).find()
-                    && !trimmed.contains("@interface");
+        String line = firstValidLine(sourceCode);
+        if (line == null) {
+            return false;
         }
-        return false;
+        String trimmed = line.trim();
+        return INTERFACE_PATTERN.matcher(line).find()
+                && !trimmed.contains("@interface");
     }
 
     /**
@@ -88,16 +124,8 @@ public final class OutlineParser {
         if (sourceCode == null || sourceCode.isEmpty()) {
             return false;
         }
-        String[] lines = sourceCode.replace("\r\n", "\n").replace("\r", "\n").split("\n");
-        for (String line : lines) {
-            String trimmed = line.trim();
-            if (trimmed.isEmpty() || trimmed.startsWith("//") || trimmed.startsWith("/*")
-                    || trimmed.startsWith("*") || trimmed.startsWith("@")) {
-                continue;
-            }
-            return ABSTRACT_CLASS_PATTERN.matcher(line).find();
-        }
-        return false;
+        String line = firstValidLine(sourceCode);
+        return line != null && ABSTRACT_CLASS_PATTERN.matcher(line).find();
     }
 
     /**

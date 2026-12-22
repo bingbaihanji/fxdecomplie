@@ -1,14 +1,18 @@
 package com.bingbaihanji.fxdecomplie.ui.hex.util;
 
+import com.bingbaihanji.fxdecomplie.ui.theme.EditorFonts;
 import javafx.scene.text.Font;
 
-import java.io.InputStream;
-
+/**
+ * 十六进制视图字体加载工具,统一委托 {@link EditorFonts},失败时回退到 Monospaced
+ */
 public final class HexFonts {
 
-    public static final String FIRA_CODE_LIGHT_RESOURCE = "/ttf/FiraCode-Light.ttf";
+    public static final String FIRA_CODE_LIGHT_RESOURCE = EditorFonts.FIRA_CODE_LIGHT_RESOURCE;
 
     private static final double DEFAULT_SIZE = 13.0;
+
+    private static final String MONOSPACE_FALLBACK_FAMILY = "Monospaced";
 
     private HexFonts() {
     }
@@ -18,16 +22,6 @@ public final class HexFonts {
     }
 
     public static Font firaCodeLight(double size) {
-        try (InputStream in = HexFonts.class.getResourceAsStream(FIRA_CODE_LIGHT_RESOURCE)) {
-            if (in != null) {
-                Font font = Font.loadFont(in, size);
-                if (font != null) {
-                    return font;
-                }
-            }
-        } catch (Exception ignored) {
-            // Fall through to platform monospace
-        }
-        return Font.font("Monospaced", size);
+        return EditorFonts.load(size, null, MONOSPACE_FALLBACK_FAMILY);
     }
 }

@@ -8,6 +8,7 @@ import com.bingbaihanji.fxdecomplie.model.Workspace;
 import com.bingbaihanji.fxdecomplie.service.DecompilerRunner;
 import com.bingbaihanji.fxdecomplie.ui.DialogHelper;
 import com.bingbaihanji.fxdecomplie.ui.outline.OutlineParser;
+import com.bingbaihanji.fxdecomplie.ui.theme.EditorFonts;
 import com.bingbaihanji.fxdecomplie.ui.theme.VsCodeThemeLoader;
 import com.bingbaihanji.fxdecomplie.util.i18n.I18nUtil;
 import javafx.scene.control.Label;
@@ -18,8 +19,6 @@ import javafx.scene.control.Tab;
 import javafx.scene.control.ToggleGroup;
 import jfx.incubator.scene.control.richtext.CodeArea;
 import jfx.incubator.scene.control.richtext.TextPos;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -31,8 +30,6 @@ import java.util.function.Consumer;
  * @date 2026-06-17
  */
 public class CodeEditorTab extends Tab {
-
-    private static final Logger log = LoggerFactory.getLogger(CodeEditorTab.class);
 
     private static final int METADATA_SOURCE_THRESHOLD = 500_000;
 
@@ -183,18 +180,7 @@ public class CodeEditorTab extends Tab {
 
     /** 加载字体,优先级:内置 FiraCode → 指定字体族 → Consolas 回退 */
     private static javafx.scene.text.Font loadFont(String fontFamily, int fontSize) {
-        try {
-            java.net.URL url = CodeEditorTab.class.getResource("/ttf/FiraCode-Light.ttf");
-            if (url != null) {
-                return javafx.scene.text.Font.loadFont(url.toExternalForm(), fontSize);
-            }
-        } catch (Exception ignored) {
-            log.debug("加载自定义字体失败,回退到系统字体", ignored);
-        }
-        if (fontFamily != null && !fontFamily.isBlank()) {
-            return javafx.scene.text.Font.font(fontFamily, fontSize);
-        }
-        return javafx.scene.text.Font.font("Consolas", fontSize);
+        return EditorFonts.load(fontSize, fontFamily);
     }
 
     /** @return 所属的分屏编辑器,未设置时返回 null */

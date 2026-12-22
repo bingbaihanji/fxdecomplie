@@ -1,5 +1,6 @@
 package com.bingbaihanji.fxdecomplie.ui.code;
 
+import com.bingbaihanji.fxdecomplie.ui.theme.EditorFonts;
 import com.bingbaihanji.fxdecomplie.ui.theme.VsCodeThemeLoader;
 import com.bingbaihanji.fxdecomplie.util.i18n.I18nUtil;
 import javafx.scene.Node;
@@ -9,8 +10,6 @@ import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -42,8 +41,6 @@ public class CodeContentDeck extends VBox {
 
     /** 标签总数 */
     private static final int TAB_COUNT = 5;
-
-    private static final Logger log = LoggerFactory.getLogger(CodeContentDeck.class);
 
     private final AbstractCodeContentPanel[] panels;
 
@@ -245,18 +242,7 @@ public class CodeContentDeck extends VBox {
 
     /** 加载字体,优先级:内置 FiraCode → 指定字体族 → Consolas 回退 */
     private javafx.scene.text.Font loadFont() {
-        try {
-            java.net.URL url = getClass().getResource("/ttf/FiraCode-Light.ttf");
-            if (url != null) {
-                return javafx.scene.text.Font.loadFont(url.toExternalForm(), fontSize);
-            }
-        } catch (Exception ignored) {
-            log.debug("加载自定义字体失败,回退到系统字体", ignored);
-        }
-        if (fontFamily != null && !fontFamily.isBlank()) {
-            return javafx.scene.text.Font.font(fontFamily, fontSize);
-        }
-        return javafx.scene.text.Font.font("Consolas", fontSize);
+        return EditorFonts.load(fontSize, fontFamily);
     }
 
     /** @return 当前激活的面板索引 */

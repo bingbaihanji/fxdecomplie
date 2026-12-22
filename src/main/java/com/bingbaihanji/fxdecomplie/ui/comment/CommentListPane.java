@@ -5,6 +5,8 @@ import com.bingbaihanji.fxdecomplie.service.BackgroundTasks;
 import com.bingbaihanji.fxdecomplie.service.CommentManager;
 import com.bingbaihanji.fxdecomplie.util.i18n.I18nUtil;
 import javafx.application.Platform;
+import javafx.beans.property.ReadOnlyObjectWrapper;
+import javafx.beans.property.ReadOnlyStringWrapper;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
@@ -19,6 +21,7 @@ import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /**
@@ -43,6 +46,9 @@ public final class CommentListPane extends VBox {
 
     private String className;
 
+    /** 后台加载代数:仅当结果仍属于最新请求且目标未变化时才更新列表 */
+    private final AtomicLong loadGeneration = new AtomicLong();
+
     /**
      * 构建注释列表面板,包含过滤器输入框和四列表格(行号 成员 摘要 时间)
      */
@@ -60,30 +66,32 @@ public final class CommentListPane extends VBox {
 
         // 行号列
         TableColumn<CommentData, Integer> lineCol = new TableColumn<>(I18nUtil.getString("comment.column.line"));
-        lineCol.setCellValueFactory(c -> javafx.beans.binding.Bindings.createObjectBinding(() -> c.getValue().line()));
+        lineCol.setCellValueFactory(c -> new ReadOnlyObjectWrapper<>(c.getValue().line()));
         lineCol.setPrefWidth(45);
         lineCol.setMaxWidth(55);
 
         // 成员签名列
         TableColumn<CommentData, String> memberCol = new TableColumn<>(I18nUtil.getString("comment.column.member"));
-        memberCol.setCellValueFactory(c -> javafx.beans.binding.Bindings.createStringBinding(() ->
-                c.getValue().memberSignature() != null && !c.getValue().memberSignature().isBlank()
-                        ? c.getValue().memberSignature() : "—"));
+        memberCol.setCellValueFactory(c -> {
+            String member = c.getValue().memberSignature();
+            return new ReadOnlyStringWrapper(member != null && !member.isBlank() ? member : "—");
+        });
         memberCol.setPrefWidth(100);
 
         // 注释摘要列(截取前 40 字符)
         TableColumn<CommentData, String> summaryCol = new TableColumn<>(I18nUtil.getString("comment.column.summary"));
-        summaryCol.setCellValueFactory(c -> javafx.beans.binding.Bindings.createStringBinding(() -> {
+        summaryCol.setCellValueFactory(c -> {
             String t = c.getValue().text();
-            return t != null && t.length() > 40 ? t.substring(0, 40) + "..." : t != null ? t : "";
-        }));
+            return new ReadOnlyStringWrapper(t != null && t.length() > 40 ? t.substring(0, 40) + "..." : t != null ? t : "");
+        });
 
         // 时间/作者列
         TableColumn<CommentData, String> timeCol = new TableColumn<>(I18nUtil.getString("comment.column.time"));
-        timeCol.setCellValueFactory(c -> javafx.beans.binding.Bindings.createStringBinding(() -> {
-            String t = c.getValue().time();
-            return (t != null && t.length() >= 10 ? t.substring(0, 10) : "") + " " + c.getValue().author();
-        }));
+        timeCol.setCellValueFactory(c -> {
+            CommentData data = c.getValue();
+            String t = data.time();
+            return new ReadOnlyStringWrapper((t != null && t.length() >= 10 ? t.substring(0, 10) : "") + " " + data.author());
+        });
         timeCol.setPrefWidth(140);
 
         table.getColumns().addAll(lineCol, memberCol, summaryCol, timeCol);
@@ -130,6 +138,7 @@ public final class CommentListPane extends VBox {
      * @param clsName 类全限定名
      */
     public void load(String wsHash, String clsName) {
+        loadGeneration.incrementAndGet();
         this.workspaceHash = wsHash;
         this.className = clsName;
         refresh();
@@ -139,6 +148,7 @@ public final class CommentListPane extends VBox {
      * 刷新当前注释列表,从 CommentManager 后台线程重新加载数据
      */
     public void refresh() {
+        long generation = loadGeneration.incrementAndGet();
         if (workspaceHash == null || className == null) {
             allRows.clear();
             return;
@@ -148,6 +158,11 @@ public final class CommentListPane extends VBox {
         BackgroundTasks.run("CommentLoad", () -> {
             List<CommentData> list = CommentManager.load(ws, cn);
             Platform.runLater(() -> {
+                // 快速切换类或清空时,过期加载结果不再覆盖当前列表
+                if (generation != loadGeneration.get()
+                        || !ws.equals(workspaceHash) || !cn.equals(className)) {
+                    return;
+                }
                 allRows.setAll(list);
                 applyFilter();
             });
@@ -156,6 +171,7 @@ public final class CommentListPane extends VBox {
 
     /** 清空面板状态和所有数据行 */
     public void clear() {
+        loadGeneration.incrementAndGet();
         workspaceHash = null;
         className = null;
         allRows.clear();

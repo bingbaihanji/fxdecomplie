@@ -330,10 +330,25 @@ public class HexView extends Region {
     }
 
     /**
-     * 标记视图为"脏",在下一个脉冲时重新绘制 
+     * 标记视图为"脏",在下一个脉冲时重新绘制
      */
     public void markDirty() {
         dirty = true;
+    }
+
+    /**
+     * 释放渲染资源,幂等
+     * <p>
+     * 停止并置空 {@link AnimationTimer},避免关闭标签后计时器继续持有视图导致泄漏
+     * </p>
+     */
+    public void dispose() {
+        AnimationTimer timer = renderTimer;
+        renderTimer = null;
+        if (timer != null) {
+            timer.stop();
+        }
+        dirty = false;
     }
 
     // ===================== 布局设置 =====================

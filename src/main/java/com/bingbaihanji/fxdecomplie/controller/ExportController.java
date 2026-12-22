@@ -27,6 +27,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -41,6 +43,12 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class ExportController {
 
     private static final Logger log = LoggerFactory.getLogger(ExportController.class);
+
+    /** 导出进度上报最小间隔(纳秒),避免逐文件刷新 UI 造成事件洪水 */
+    private static final long PROGRESS_THROTTLE_NANOS = 50_000_000L;
+
+    /** 进度百分比变化达到该阈值时立即上报 */
+    private static final int PROGRESS_SIGNIFICANT_DELTA = 5;
 
     private final MainWindow owner;
 
@@ -108,6 +116,8 @@ public final class ExportController {
         persistExportConfig(exportConfig);
 
         ExportDialog.ProgressHandle progressHandle = ExportDialog.showProgress(owner.stage());
+        AtomicLong lastProgressNanos = new AtomicLong();
+        AtomicInteger lastProgressPercent = new AtomicInteger(-1);
         AtomicReference<Future<?>> exportTaskRef = new AtomicReference<>();
         AtomicBoolean exportCanceled = new AtomicBoolean(false);
         // 必须在提交任务前注册取消回调,避免用户点击取消时 exportTaskRef 尚未设置
@@ -127,11 +137,27 @@ public final class ExportController {
             try {
                 ExportResult result = ExportService.exportAll(
                         nodes, exportConfig, provider, owner.commentScope(workspace, exportConfig),
-                        (path, pct) -> Platform.runLater(() -> {
-                            owner.statusBar().setFilePath(I18nUtil.getString(
-                                    "status.exporting.detail", pct, path));
-                            progressHandle.update(path, pct);
-                        }),
+                        (path, pct) -> {
+                            // 进度回调在后台线程触发,按时间间隔/百分比变化节流合并,
+                            // 首次与 100% 进度始终提交,确保最终状态完整
+                            long now = System.nanoTime();
+                            int previousPct = lastProgressPercent.get();
+                            long lastNanos = lastProgressNanos.get();
+                            boolean shouldReport = previousPct < 0
+                                    || pct >= 100
+                                    || Math.abs(pct - previousPct) >= PROGRESS_SIGNIFICANT_DELTA
+                                    || now - lastNanos >= PROGRESS_THROTTLE_NANOS;
+                            if (!shouldReport) {
+                                return;
+                            }
+                            lastProgressNanos.set(now);
+                            lastProgressPercent.set(pct);
+                            Platform.runLater(() -> {
+                                owner.statusBar().setFilePath(I18nUtil.getString(
+                                        "status.exporting.detail", pct, path));
+                                progressHandle.update(path, pct);
+                            });
+                        },
                         (java.util.function.BooleanSupplier) () -> exportCanceled.get(),
                         sourceCache);
                 // 立即快照,避免 Platform.runLater 延迟执行期间被用户点取消覆盖
