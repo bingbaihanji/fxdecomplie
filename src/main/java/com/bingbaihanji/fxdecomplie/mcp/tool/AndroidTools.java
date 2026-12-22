@@ -1,10 +1,11 @@
 package com.bingbaihanji.fxdecomplie.mcp.tool;
 
-import com.bingbaihanji.fxdecomplie.model.WorkspaceKind;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceKind;
 import com.bingbaihanji.fxdecomplie.model.android.ApkComponent;
 import com.bingbaihanji.fxdecomplie.model.android.ApkInfo;
 import com.bingbaihanji.fxdecomplie.model.android.DexInfo;
 import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceSession;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;

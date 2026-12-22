@@ -1,6 +1,6 @@
 package com.bingbaihanji.fxdecomplie.ui.uml;
 
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.junit.jupiter.api.Test;
 

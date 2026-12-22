@@ -1,9 +1,9 @@
 package com.bingbaihanji.fxdecomplie.service.workspace;
 
 import com.bingbaihanji.fxdecomplie.decompiler.ClassBytecodeProvider;
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.service.WorkspaceByteReader;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.service.archive.WorkspaceByteReader;
 import com.bingbaihanji.fxdecomplie.util.jvm.ClassNameUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

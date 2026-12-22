@@ -1,6 +1,6 @@
 package com.bingbaihanji.fxdecomplie.model.android;
 
-import com.bingbaihanji.fxdecomplie.model.MemberIndexEntry;
+import com.bingbaihanji.fxdecomplie.model.workspace.MemberIndexEntry;
 
 import java.util.List;
 import java.util.Objects;

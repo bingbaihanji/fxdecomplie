@@ -1,11 +1,11 @@
 package com.bingbaihanji.fxdecomplie;
 
-import com.bingbaihanji.fxdecomplie.model.CodeMetadata;
-import com.bingbaihanji.fxdecomplie.model.CommentScope;
-import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.workspace.CodeMetadata;
+import com.bingbaihanji.fxdecomplie.model.comment.CommentScope;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.rename.RenameService;
 import com.bingbaihanji.fxdecomplie.util.jvm.ClassNameUtil;
 import com.bingbaihanji.fxdecomplie.util.text.JavaSourceAnalyzer;

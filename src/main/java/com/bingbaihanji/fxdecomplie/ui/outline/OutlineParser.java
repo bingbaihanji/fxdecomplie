@@ -1,7 +1,7 @@
 package com.bingbaihanji.fxdecomplie.ui.outline;
 
 import com.bingbaihanji.fxdecomplie.bytecode.BytecodeSignatureParser;
-import com.bingbaihanji.fxdecomplie.model.CodeMetadata;
+import com.bingbaihanji.fxdecomplie.model.workspace.CodeMetadata;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

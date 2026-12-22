@@ -1,9 +1,7 @@
 package com.bingbaihanji.fxdecomplie.service.cache;
 
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.service.CacheLimits;
-import com.bingbaihanji.fxdecomplie.service.CacheStats;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 import com.bingbaihanji.fxdecomplie.util.cache.LruCache;
 
 import java.util.Collections;

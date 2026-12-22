@@ -1,7 +1,7 @@
 package com.bingbaihanji.fxdecomplie.rename;
 
 import com.bingbaihanji.fxdecomplie.constants.RenameTypes;
-import com.bingbaihanji.fxdecomplie.model.CodeMetadata;
+import com.bingbaihanji.fxdecomplie.model.workspace.CodeMetadata;
 import com.bingbaihanji.fxdecomplie.util.collection.ArrayMap;
 
 import java.util.ArrayList;

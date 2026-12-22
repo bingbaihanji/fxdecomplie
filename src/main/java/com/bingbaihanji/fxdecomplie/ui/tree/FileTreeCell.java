@@ -1,6 +1,6 @@
 package com.bingbaihanji.fxdecomplie.ui.tree;
 
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
 import javafx.scene.control.TreeCell;
 import javafx.scene.image.Image;
 import javafx.scene.image.ImageView;

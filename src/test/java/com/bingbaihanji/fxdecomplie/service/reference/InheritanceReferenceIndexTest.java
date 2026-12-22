@@ -1,6 +1,6 @@
 package com.bingbaihanji.fxdecomplie.service.reference;
 
-import com.bingbaihanji.fxdecomplie.model.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassGraphClassScanService;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassScanRequest;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassScanResult;

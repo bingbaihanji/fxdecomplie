@@ -1,11 +1,11 @@
 package com.bingbaihanji.fxdecomplie.service.workspace;
 
-import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
-import com.bingbaihanji.fxdecomplie.service.ClassDiscoverer;
-import com.bingbaihanji.fxdecomplie.service.FileTreeBuilder;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.service.discovery.ClassDiscoverer;
+import com.bingbaihanji.fxdecomplie.service.discovery.FileTreeBuilder;
 import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;

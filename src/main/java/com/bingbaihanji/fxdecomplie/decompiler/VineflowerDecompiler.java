@@ -1,7 +1,7 @@
 package com.bingbaihanji.fxdecomplie.decompiler;
 
 import com.bingbaihanji.fxdecomplie.bytecode.ClassFileParser;
-import com.bingbaihanji.fxdecomplie.service.DecompilerOptions;
+import com.bingbaihanji.fxdecomplie.config.DecompilerOptions;
 import com.bingbaihanji.fxdecomplie.util.collection.ArrayMap;
 import org.jetbrains.java.decompiler.main.decompiler.BaseDecompiler;
 import org.jetbrains.java.decompiler.main.extern.IContextSource;

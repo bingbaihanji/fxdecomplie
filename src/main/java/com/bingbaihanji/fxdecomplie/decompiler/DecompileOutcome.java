@@ -1,6 +1,7 @@
 package com.bingbaihanji.fxdecomplie.decompiler;
 
-import com.bingbaihanji.fxdecomplie.model.CodeMetadata;
+import com.bingbaihanji.fxdecomplie.model.workspace.CodeMetadata;
+import com.bingbaihanji.fxdecomplie.service.decompile.DecompilerRunner;
 
 /**
  * 结构化反编译结果 — 替代字符串匹配判断.

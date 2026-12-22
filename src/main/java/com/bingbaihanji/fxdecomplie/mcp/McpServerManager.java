@@ -16,6 +16,7 @@ import com.bingbaihanji.fxdecomplie.mcp.tool.McpToolRegistry;
 import com.bingbaihanji.fxdecomplie.mcp.tool.WorkspaceTools;
 import com.bingbaihanji.fxdecomplie.mcp.transport.McpHealthServlet;
 import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceSessionRegistry;
+import com.bingbaihanji.fxdecomplie.service.cache.DecompileCacheService;
 import io.modelcontextprotocol.server.McpServer;
 import io.modelcontextprotocol.server.McpServerFeatures;
 import io.modelcontextprotocol.server.McpSyncServer;
@@ -64,7 +65,7 @@ public final class McpServerManager {
 
     private volatile com.bingbaihanji.fxdecomplie.service.decompile.ClassSourceService classSource;
 
-    private volatile com.bingbaihanji.fxdecomplie.service.decompile.DecompileCacheService decompileCache;
+    private volatile com.bingbaihanji.fxdecomplie.service.cache.DecompileCacheService decompileCache;
 
     private volatile com.bingbaihanji.fxdecomplie.mcp.job.McpJobManager jobs;
 
@@ -101,7 +102,7 @@ public final class McpServerManager {
 
     /** 由应用装配层注入共享反编译缓存;MCP 不反向依赖 app 包. */
     public void setDecompileCache(
-            com.bingbaihanji.fxdecomplie.service.decompile.DecompileCacheService cache) {
+            com.bingbaihanji.fxdecomplie.service.cache.DecompileCacheService cache) {
         this.decompileCache = cache;
     }
 

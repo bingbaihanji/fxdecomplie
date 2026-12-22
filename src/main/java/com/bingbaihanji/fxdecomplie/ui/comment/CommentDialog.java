@@ -1,6 +1,6 @@
 package com.bingbaihanji.fxdecomplie.ui.comment;
 
-import com.bingbaihanji.fxdecomplie.model.CommentData;
+import com.bingbaihanji.fxdecomplie.model.comment.CommentData;
 import com.bingbaihanji.fxdecomplie.ui.DialogHelper;
 import com.bingbaihanji.fxdecomplie.util.i18n.I18nUtil;
 import javafx.geometry.Insets;

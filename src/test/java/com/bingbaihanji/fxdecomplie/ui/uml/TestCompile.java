@@ -1,7 +1,7 @@
 package com.bingbaihanji.fxdecomplie.ui.uml;
 
-import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
 
 import javax.tools.FileObject;
 import javax.tools.ForwardingJavaFileManager;

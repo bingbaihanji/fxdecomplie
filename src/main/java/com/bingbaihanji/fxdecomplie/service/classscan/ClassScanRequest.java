@@ -1,6 +1,6 @@
 package com.bingbaihanji.fxdecomplie.service.classscan;
 
-import com.bingbaihanji.fxdecomplie.model.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 
 import java.util.Objects;
 import java.util.function.Predicate;

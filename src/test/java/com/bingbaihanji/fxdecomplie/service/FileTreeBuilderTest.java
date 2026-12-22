@@ -1,7 +1,9 @@
 package com.bingbaihanji.fxdecomplie.service;
 
-import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.service.discovery.ClassDiscoverer;
+import com.bingbaihanji.fxdecomplie.service.discovery.FileTreeBuilder;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;

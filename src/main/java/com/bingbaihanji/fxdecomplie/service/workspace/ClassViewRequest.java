@@ -1,7 +1,7 @@
 package com.bingbaihanji.fxdecomplie.service.workspace;
 
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 
 import java.util.Objects;
 

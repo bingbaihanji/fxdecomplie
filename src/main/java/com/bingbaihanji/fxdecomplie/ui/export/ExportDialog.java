@@ -2,9 +2,10 @@ package com.bingbaihanji.fxdecomplie.ui.export;
 
 import com.bingbaihanji.fxdecomplie.config.AppConfig;
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
-import com.bingbaihanji.fxdecomplie.model.ExportConfig;
+import com.bingbaihanji.fxdecomplie.model.export.ExportConfig;
 import com.bingbaihanji.fxdecomplie.ui.DialogHelper;
 import com.bingbaihanji.fxdecomplie.util.i18n.I18nUtil;
+import com.bingbaihanji.fxdecomplie.config.DecompilerOptions;
 import javafx.event.ActionEvent;
 import javafx.geometry.Insets;
 import javafx.scene.Node;
@@ -121,7 +122,7 @@ public final class ExportDialog {
                     formatCombo.getValue());
             return new ExportConfig(outputPath, engineCombo.getValue(), formatCombo.getValue(),
                     conflictCombo.getValue(), resourcesCheck.isSelected(),
-                    com.bingbaihanji.fxdecomplie.service.DecompilerOptions.forEngine(
+                    com.bingbaihanji.fxdecomplie.config.DecompilerOptions.forEngine(
                             appConfig, engineCombo.getValue()));
         });
 

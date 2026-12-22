@@ -5,6 +5,7 @@ import com.bingbaihanji.fxdecomplie.mcp.job.McpJob;
 import com.bingbaihanji.fxdecomplie.service.decompile.ClassSourceRequest;
 import com.bingbaihanji.fxdecomplie.service.decompile.ClassSourceResult;
 import com.bingbaihanji.fxdecomplie.util.io.ByteUtils;
+import com.bingbaihanji.fxdecomplie.service.archive.WorkspaceByteReader;
 import com.github.difflib.DiffUtils;
 import com.github.difflib.UnifiedDiffUtils;
 import com.github.difflib.patch.Patch;
@@ -153,7 +154,7 @@ public final class ComparisonTools {
 
     private static byte[] readBytes(ClassResolver.ResolvedClass resolved) {
         try {
-            byte[] bytes = com.bingbaihanji.fxdecomplie.service.WorkspaceByteReader
+            byte[] bytes = com.bingbaihanji.fxdecomplie.service.archive.WorkspaceByteReader
                     .readNodeBytes(resolved.workspace(), resolved.node(), true);
             if (bytes == null || bytes.length == 0) {
                 throw new McpToolException("CLASS_NOT_FOUND",

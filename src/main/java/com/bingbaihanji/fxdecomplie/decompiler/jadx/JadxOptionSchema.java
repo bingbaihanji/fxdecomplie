@@ -1,5 +1,6 @@
 package com.bingbaihanji.fxdecomplie.decompiler.jadx;
 
+import com.bingbaihanji.fxdecomplie.config.DecompilerOptions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -11,7 +12,7 @@ import java.util.Map;
  * <p>
  * {@link com.bingbaihanji.fxdecomplie.decompiler.JadxParameters}
  * {@link JadxOptionsBridge}
- * 和 {@link com.bingbaihanji.fxdecomplie.service.DecompilerOptions#hash}
+ * 和 {@link com.bingbaihanji.fxdecomplie.config.DecompilerOptions#hash}
  * 均消费此 schema,确保 key/默认值/类型定义一致
  *
  * @author bingbaihanji

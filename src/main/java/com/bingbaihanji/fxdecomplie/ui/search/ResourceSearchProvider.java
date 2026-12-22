@@ -1,9 +1,9 @@
 package com.bingbaihanji.fxdecomplie.ui.search;
 
-import com.bingbaihanji.fxdecomplie.model.SearchOptions;
-import com.bingbaihanji.fxdecomplie.model.SearchResult;
-import com.bingbaihanji.fxdecomplie.model.SearchScope;
-import com.bingbaihanji.fxdecomplie.service.SearchProvider;
+import com.bingbaihanji.fxdecomplie.model.search.SearchOptions;
+import com.bingbaihanji.fxdecomplie.model.search.SearchResult;
+import com.bingbaihanji.fxdecomplie.model.search.SearchScope;
+import com.bingbaihanji.fxdecomplie.service.search.SearchProvider;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

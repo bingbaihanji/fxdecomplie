@@ -2,9 +2,8 @@ package com.bingbaihanji.fxdecomplie.service.cache;
 
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.fxdecomplie.decompiler.jadx.JadxProjectRenameSynchronizer;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.service.DecompilerOptions;
-import com.bingbaihanji.fxdecomplie.service.decompile.CodeCacheKey;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.config.DecompilerOptions;
 import com.bingbaihanji.fxdecomplie.util.io.ByteUtils;
 
 import java.io.File;

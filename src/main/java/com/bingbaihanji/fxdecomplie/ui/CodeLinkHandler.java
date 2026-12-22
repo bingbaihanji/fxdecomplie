@@ -1,6 +1,6 @@
 package com.bingbaihanji.fxdecomplie.ui;
 
-import com.bingbaihanji.fxdecomplie.model.CodeMetadata;
+import com.bingbaihanji.fxdecomplie.model.workspace.CodeMetadata;
 import javafx.scene.input.MouseButton;
 import javafx.scene.input.MouseEvent;
 import jfx.incubator.scene.control.richtext.CodeArea;

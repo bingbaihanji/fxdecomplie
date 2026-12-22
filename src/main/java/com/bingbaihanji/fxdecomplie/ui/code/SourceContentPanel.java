@@ -1,6 +1,6 @@
 package com.bingbaihanji.fxdecomplie.ui.code;
 
-import com.bingbaihanji.fxdecomplie.model.CodeMetadata;
+import com.bingbaihanji.fxdecomplie.model.workspace.CodeMetadata;
 import com.bingbaihanji.fxdecomplie.ui.CodeLinkHandler;
 import com.bingbaihanji.fxdecomplie.ui.theme.EditorFonts;
 import com.bingbaihanji.fxdecomplie.ui.theme.RegexHighlighter;

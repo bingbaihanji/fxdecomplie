@@ -2,8 +2,8 @@ package com.bingbaihanji.fxdecomplie.ui.inheritance;
 
 import com.bingbaihanji.fxdecomplie.bytecode.ClassFileMetadata;
 import com.bingbaihanji.fxdecomplie.bytecode.ClassFileParser;
-import com.bingbaihanji.fxdecomplie.model.ClassIndexEntry;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.workspace.ClassIndexEntry;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.util.collection.ArraySet;
 import javafx.scene.control.TreeItem;
 import org.slf4j.Logger;

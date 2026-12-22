@@ -1,7 +1,7 @@
 package com.bingbaihanji.fxdecomplie.ui.code;
 
-import com.bingbaihanji.fxdecomplie.service.BackgroundTasks;
-import com.bingbaihanji.fxdecomplie.service.WorkspaceIndexService;
+import com.bingbaihanji.fxdecomplie.service.task.BackgroundTasks;
+import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceIndexService;
 import com.bingbaihanji.fxdecomplie.util.i18n.I18nUtil;
 import javafx.animation.Animation;
 import javafx.animation.KeyFrame;

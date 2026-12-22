@@ -1,6 +1,6 @@
 package com.bingbaihanji.fxdecomplie.service.archive;
 
-import com.bingbaihanji.fxdecomplie.model.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 
 import java.io.IOException;
 import java.util.IdentityHashMap;

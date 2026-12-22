@@ -2,6 +2,7 @@ package com.bingbaihanji.fxdecomplie.service;
 
 import com.bingbaihanji.fxdecomplie.config.AppConfig;
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
+import com.bingbaihanji.fxdecomplie.config.DecompilerOptions;
 import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashMap;

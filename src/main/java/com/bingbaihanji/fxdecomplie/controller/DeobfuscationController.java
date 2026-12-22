@@ -1,16 +1,16 @@
 package com.bingbaihanji.fxdecomplie.controller;
 
-import com.bingbaihanji.fxdecomplie.model.CommentScope;
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.comment.CommentScope;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.rename.AutoDeobfuscator;
-import com.bingbaihanji.fxdecomplie.rename.DeobfuscatePreviewDialog;
+import com.bingbaihanji.fxdecomplie.ui.rename.DeobfuscatePreviewDialog;
 import com.bingbaihanji.fxdecomplie.rename.RenameEntry;
 import com.bingbaihanji.fxdecomplie.rename.RenameService;
-import com.bingbaihanji.fxdecomplie.service.BackgroundTasks;
-import com.bingbaihanji.fxdecomplie.service.WorkspaceIndexService;
-import com.bingbaihanji.fxdecomplie.ui.WorkspaceView;
+import com.bingbaihanji.fxdecomplie.service.task.BackgroundTasks;
+import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceIndexService;
+import com.bingbaihanji.fxdecomplie.ui.workspace.WorkspaceView;
 import com.bingbaihanji.fxdecomplie.ui.code.CodeEditorTab;
 import com.bingbaihanji.fxdecomplie.util.i18n.I18nUtil;
 import javafx.application.Platform;

@@ -5,23 +5,23 @@ import com.bingbaihanji.fxdecomplie.app.ApplicationServices;
 import com.bingbaihanji.fxdecomplie.config.AppConfig;
 import com.bingbaihanji.fxdecomplie.context.AppContext;
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
-import com.bingbaihanji.fxdecomplie.model.CodeMetadata;
-import com.bingbaihanji.fxdecomplie.model.CommentData;
-import com.bingbaihanji.fxdecomplie.model.CommentScope;
-import com.bingbaihanji.fxdecomplie.model.ExportConfig;
-import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.OpenFile;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.service.BackgroundTasks;
-import com.bingbaihanji.fxdecomplie.service.CommentExportDecorator;
-import com.bingbaihanji.fxdecomplie.service.CommentManager;
-import com.bingbaihanji.fxdecomplie.service.DecompilerOptions;
+import com.bingbaihanji.fxdecomplie.model.workspace.CodeMetadata;
+import com.bingbaihanji.fxdecomplie.model.comment.CommentData;
+import com.bingbaihanji.fxdecomplie.model.comment.CommentScope;
+import com.bingbaihanji.fxdecomplie.model.export.ExportConfig;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.OpenFile;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.service.task.BackgroundTasks;
+import com.bingbaihanji.fxdecomplie.service.comment.CommentExportDecorator;
+import com.bingbaihanji.fxdecomplie.service.comment.CommentManager;
+import com.bingbaihanji.fxdecomplie.config.DecompilerOptions;
 import com.bingbaihanji.fxdecomplie.service.cache.CacheManager;
 import com.bingbaihanji.fxdecomplie.service.reference.InheritanceReferenceIndexService;
 import com.bingbaihanji.fxdecomplie.ui.DialogHelper;
-import com.bingbaihanji.fxdecomplie.ui.WorkspaceTabManager;
-import com.bingbaihanji.fxdecomplie.ui.WorkspaceView;
+import com.bingbaihanji.fxdecomplie.ui.workspace.WorkspaceTabManager;
+import com.bingbaihanji.fxdecomplie.ui.workspace.WorkspaceView;
 import com.bingbaihanji.fxdecomplie.ui.code.ClassTabOpener;
 import com.bingbaihanji.fxdecomplie.ui.code.CodeActionHandler;
 import com.bingbaihanji.fxdecomplie.ui.code.CodeEditorTab;
@@ -673,7 +673,7 @@ public class MainWindow implements MainMenuBar.Actions, CodeActionHandler {
         }
 
         // 查找已有注释
-        java.util.List<CommentData> existing = com.bingbaihanji.fxdecomplie.service.CommentManager
+        java.util.List<CommentData> existing = com.bingbaihanji.fxdecomplie.service.comment.CommentManager
                 .load(context.workspaceHash(), context.classInternalName());
         CommentData existingComment = null;
         for (CommentData c : existing) {

@@ -1,5 +1,6 @@
 package com.bingbaihanji.fxdecomplie.service;
 
+import com.bingbaihanji.fxdecomplie.service.task.BackgroundTasks;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.CountDownLatch;

@@ -1,10 +1,10 @@
 package com.bingbaihanji.fxdecomplie.ui.code;
 
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
-import com.bingbaihanji.fxdecomplie.model.CodeMetadata;
-import com.bingbaihanji.fxdecomplie.model.CommentScope;
-import com.bingbaihanji.fxdecomplie.model.OpenFile;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.CodeMetadata;
+import com.bingbaihanji.fxdecomplie.model.comment.CommentScope;
+import com.bingbaihanji.fxdecomplie.model.workspace.OpenFile;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 import com.bingbaihanji.fxdecomplie.rename.RenameService;
 import com.bingbaihanji.fxdecomplie.service.cache.SourceSnapshotCache;
 import com.bingbaihanji.fxdecomplie.service.decompile.ClassSourceRequest;

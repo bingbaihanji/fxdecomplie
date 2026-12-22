@@ -1,8 +1,10 @@
 package com.bingbaihanji.fxdecomplie.service;
 
-import com.bingbaihanji.fxdecomplie.model.SearchOptions;
-import com.bingbaihanji.fxdecomplie.model.SearchResult;
-import com.bingbaihanji.fxdecomplie.model.SearchScope;
+import com.bingbaihanji.fxdecomplie.model.search.SearchOptions;
+import com.bingbaihanji.fxdecomplie.model.search.SearchResult;
+import com.bingbaihanji.fxdecomplie.model.search.SearchScope;
+import com.bingbaihanji.fxdecomplie.service.search.SearchProvider;
+import com.bingbaihanji.fxdecomplie.service.search.SearchService;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;

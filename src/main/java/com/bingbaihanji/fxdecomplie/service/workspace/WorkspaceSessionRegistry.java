@@ -1,8 +1,7 @@
 package com.bingbaihanji.fxdecomplie.service.workspace;
 
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.service.BackgroundTasks;
-import com.bingbaihanji.fxdecomplie.service.WorkspaceLoader;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.service.task.BackgroundTasks;
 import com.bingbaihanji.fxdecomplie.util.io.ByteUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

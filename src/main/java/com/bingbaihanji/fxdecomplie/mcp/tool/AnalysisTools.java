@@ -1,21 +1,22 @@
 package com.bingbaihanji.fxdecomplie.mcp.tool;
 
-import com.bingbaihanji.fxdecomplie.model.ClassIndexEntry;
-import com.bingbaihanji.fxdecomplie.model.CommentScope;
-import com.bingbaihanji.fxdecomplie.model.SearchOptions;
-import com.bingbaihanji.fxdecomplie.model.UsageResult;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.workspace.ClassIndexEntry;
+import com.bingbaihanji.fxdecomplie.model.comment.CommentScope;
+import com.bingbaihanji.fxdecomplie.model.search.SearchOptions;
+import com.bingbaihanji.fxdecomplie.model.search.UsageResult;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.model.reference.InheritanceReferenceGroup;
 import com.bingbaihanji.fxdecomplie.model.reference.InheritanceReferenceNode;
 import com.bingbaihanji.fxdecomplie.model.reference.InheritanceReferenceTree;
 import com.bingbaihanji.fxdecomplie.rename.RenameService;
-import com.bingbaihanji.fxdecomplie.service.UsageSearchService;
-import com.bingbaihanji.fxdecomplie.service.WorkspaceIndexService;
+import com.bingbaihanji.fxdecomplie.service.search.UsageSearchService;
+import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceIndexService;
 import com.bingbaihanji.fxdecomplie.service.reference.InheritanceReferenceIndexService;
 import com.bingbaihanji.fxdecomplie.service.reference.InheritanceReferenceService;
 import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceSession;
 import com.bingbaihanji.fxdecomplie.util.jvm.ClassNameUtil;
+import com.bingbaihanji.fxdecomplie.service.archive.WorkspaceByteReader;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -398,7 +399,7 @@ public final class AnalysisTools {
 
     private static byte[] readBytes(ClassResolver.ResolvedClass resolved) {
         try {
-            byte[] bytes = com.bingbaihanji.fxdecomplie.service.WorkspaceByteReader
+            byte[] bytes = com.bingbaihanji.fxdecomplie.service.archive.WorkspaceByteReader
                     .readNodeBytes(resolved.workspace(), resolved.node(), true);
             if (bytes == null || bytes.length == 0) {
                 throw new McpToolException("CLASS_NOT_FOUND",

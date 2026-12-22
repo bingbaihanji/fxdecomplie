@@ -1,10 +1,14 @@
 package com.bingbaihanji.fxdecomplie.mcp.tool;
 
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
-import com.bingbaihanji.fxdecomplie.model.CommentScope;
+import com.bingbaihanji.fxdecomplie.model.comment.CommentScope;
 import com.bingbaihanji.fxdecomplie.rename.RenameEntry;
 import com.bingbaihanji.fxdecomplie.rename.RenameService;
 import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceSession;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceIndexService;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -176,7 +180,7 @@ public final class WorkspaceTools {
                     data.put("classCount", classNodes.size());
                     data.put("resourceCount", resourceCount);
                     data.put("indexReady", workspace.isIndexReady());
-                    data.put("indexing", com.bingbaihanji.fxdecomplie.service.WorkspaceIndexService
+                    data.put("indexing", com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceIndexService
                             .isIndexing(workspace));
                     data.put("currentEngine", context.config().decompiler().defaultEngine().name());
                     data.put("activeJobs", context.jobs().activeCount());
@@ -431,15 +435,15 @@ public final class WorkspaceTools {
         return dot > slash ? path.substring(dot + 1) : "";
     }
 
-    private static List<com.bingbaihanji.fxdecomplie.model.FileTreeNode> allNodes(
-            com.bingbaihanji.fxdecomplie.model.Workspace workspace) {
-        List<com.bingbaihanji.fxdecomplie.model.FileTreeNode> nodes = new ArrayList<>();
+    private static List<com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode> allNodes(
+            com.bingbaihanji.fxdecomplie.model.workspace.Workspace workspace) {
+        List<com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode> nodes = new ArrayList<>();
         collect(workspace.getTreeRoot(), nodes);
         return nodes;
     }
 
-    private static void collect(com.bingbaihanji.fxdecomplie.model.FileTreeModel model,
-                                List<com.bingbaihanji.fxdecomplie.model.FileTreeNode> nodes) {
+    private static void collect(com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel model,
+                                List<com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode> nodes) {
         if (model == null) {
             return;
         }
@@ -452,8 +456,8 @@ public final class WorkspaceTools {
     }
 
     private static List<Map<String, Object>> topPackages(
-            com.bingbaihanji.fxdecomplie.model.Workspace workspace,
-            List<com.bingbaihanji.fxdecomplie.model.FileTreeNode> classNodes, int limit) {
+            com.bingbaihanji.fxdecomplie.model.workspace.Workspace workspace,
+            List<com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode> classNodes, int limit) {
         Map<String, Integer> counts = new LinkedHashMap<>();
         for (var node : classNodes) {
             String internal = com.bingbaihanji.fxdecomplie.util.jvm.ClassNameUtil

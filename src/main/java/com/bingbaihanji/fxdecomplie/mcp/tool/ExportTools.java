@@ -2,15 +2,15 @@ package com.bingbaihanji.fxdecomplie.mcp.tool;
 
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.fxdecomplie.mcp.job.McpJob;
-import com.bingbaihanji.fxdecomplie.model.CommentScope;
-import com.bingbaihanji.fxdecomplie.model.ExportConfig;
-import com.bingbaihanji.fxdecomplie.model.ExportResult;
-import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.service.DecompilerOptions;
-import com.bingbaihanji.fxdecomplie.service.ExportService;
-import com.bingbaihanji.fxdecomplie.service.WorkspaceExportCache;
+import com.bingbaihanji.fxdecomplie.model.comment.CommentScope;
+import com.bingbaihanji.fxdecomplie.model.export.ExportConfig;
+import com.bingbaihanji.fxdecomplie.model.export.ExportResult;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.config.DecompilerOptions;
+import com.bingbaihanji.fxdecomplie.service.export.ExportService;
+import com.bingbaihanji.fxdecomplie.service.export.WorkspaceExportCache;
 import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceClassBytecodeProvider;
 import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceSession;
 

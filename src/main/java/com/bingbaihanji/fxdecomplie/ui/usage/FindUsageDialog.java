@@ -1,9 +1,9 @@
 package com.bingbaihanji.fxdecomplie.ui.usage;
 
-import com.bingbaihanji.fxdecomplie.model.UsageResult;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
-import com.bingbaihanji.fxdecomplie.service.BackgroundTasks;
-import com.bingbaihanji.fxdecomplie.service.UsageSearchService;
+import com.bingbaihanji.fxdecomplie.model.search.UsageResult;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.service.task.BackgroundTasks;
+import com.bingbaihanji.fxdecomplie.service.search.UsageSearchService;
 import com.bingbaihanji.fxdecomplie.ui.IconHelper;
 import com.bingbaihanji.fxdecomplie.util.i18n.I18nUtil;
 import com.bingbaihanji.windows.jfx.DefaultWindowTheme;

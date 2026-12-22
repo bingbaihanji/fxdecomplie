@@ -1,6 +1,6 @@
 package com.bingbaihanji.fxdecomplie.ui.uml;
 
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;

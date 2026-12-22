@@ -1,13 +1,18 @@
 package com.bingbaihanji.fxdecomplie.service;
 
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
-import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.service.cache.CacheKeys;
-import com.bingbaihanji.fxdecomplie.service.decompile.CodeCacheKey;
-import com.bingbaihanji.fxdecomplie.service.decompile.DecompileCacheService;
+import com.bingbaihanji.fxdecomplie.service.cache.CodeCacheKey;
+import com.bingbaihanji.fxdecomplie.service.cache.DecompileCacheService;
+import com.bingbaihanji.fxdecomplie.service.cache.CacheLimits;
+import com.bingbaihanji.fxdecomplie.service.cache.DecompileCache;
+import com.bingbaihanji.fxdecomplie.service.cache.DiskCodeCache;
+import com.bingbaihanji.fxdecomplie.service.export.ExportSourceCache;
+import com.bingbaihanji.fxdecomplie.service.export.WorkspaceExportCache;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 

@@ -1,12 +1,12 @@
 package com.bingbaihanji.fxdecomplie.ui.search;
 
-import com.bingbaihanji.fxdecomplie.model.ClassIndexEntry;
-import com.bingbaihanji.fxdecomplie.model.MemberIndexEntry;
-import com.bingbaihanji.fxdecomplie.model.SearchOptions;
-import com.bingbaihanji.fxdecomplie.model.SearchResult;
-import com.bingbaihanji.fxdecomplie.model.SearchScope;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
-import com.bingbaihanji.fxdecomplie.service.SearchProvider;
+import com.bingbaihanji.fxdecomplie.model.workspace.ClassIndexEntry;
+import com.bingbaihanji.fxdecomplie.model.workspace.MemberIndexEntry;
+import com.bingbaihanji.fxdecomplie.model.search.SearchOptions;
+import com.bingbaihanji.fxdecomplie.model.search.SearchResult;
+import com.bingbaihanji.fxdecomplie.model.search.SearchScope;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.service.search.SearchProvider;
 
 import java.util.ArrayList;
 import java.util.List;

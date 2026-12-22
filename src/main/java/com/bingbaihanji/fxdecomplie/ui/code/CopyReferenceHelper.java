@@ -1,6 +1,6 @@
 package com.bingbaihanji.fxdecomplie.ui.code;
 
-import com.bingbaihanji.fxdecomplie.model.OpenFile;
+import com.bingbaihanji.fxdecomplie.model.workspace.OpenFile;
 import com.bingbaihanji.fxdecomplie.ui.outline.OutlineMember;
 import com.bingbaihanji.fxdecomplie.ui.outline.OutlineParser;
 import jfx.incubator.scene.control.richtext.CodeArea;

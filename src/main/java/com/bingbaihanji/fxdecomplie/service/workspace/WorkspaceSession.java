@@ -1,6 +1,6 @@
 package com.bingbaihanji.fxdecomplie.service.workspace;
 
-import com.bingbaihanji.fxdecomplie.model.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 
 import java.time.Instant;
 import java.util.Objects;

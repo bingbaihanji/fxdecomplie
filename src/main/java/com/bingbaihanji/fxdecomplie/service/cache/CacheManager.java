@@ -1,12 +1,6 @@
 package com.bingbaihanji.fxdecomplie.service.cache;
 
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.service.CacheStats;
-import com.bingbaihanji.fxdecomplie.service.DecompileCache;
-import com.bingbaihanji.fxdecomplie.service.DiskCodeCache;
-import com.bingbaihanji.fxdecomplie.service.WorkspaceIndexCache;
-import com.bingbaihanji.fxdecomplie.service.android.DexConversionCache;
-import com.bingbaihanji.fxdecomplie.service.decompile.DecompileCacheService;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 
 import java.util.List;
 import java.util.Objects;

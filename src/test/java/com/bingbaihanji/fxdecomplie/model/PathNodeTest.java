@@ -1,5 +1,10 @@
 package com.bingbaihanji.fxdecomplie.model;
 
+import com.bingbaihanji.fxdecomplie.model.workspace.ClassPathNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspacePathNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 

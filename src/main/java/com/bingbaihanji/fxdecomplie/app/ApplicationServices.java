@@ -1,15 +1,15 @@
 package com.bingbaihanji.fxdecomplie.app;
 
 import com.bingbaihanji.fxdecomplie.constants.AppPaths;
-import com.bingbaihanji.fxdecomplie.service.BackgroundTasks;
-import com.bingbaihanji.fxdecomplie.service.CacheLayout;
-import com.bingbaihanji.fxdecomplie.service.CacheLimits;
-import com.bingbaihanji.fxdecomplie.service.DecompileCache;
-import com.bingbaihanji.fxdecomplie.service.DiskCodeCache;
+import com.bingbaihanji.fxdecomplie.service.task.BackgroundTasks;
+import com.bingbaihanji.fxdecomplie.service.cache.CacheLayout;
+import com.bingbaihanji.fxdecomplie.service.cache.CacheLimits;
+import com.bingbaihanji.fxdecomplie.service.cache.DecompileCache;
+import com.bingbaihanji.fxdecomplie.service.cache.DiskCodeCache;
 import com.bingbaihanji.fxdecomplie.service.cache.CacheManager;
 import com.bingbaihanji.fxdecomplie.service.cache.SourceSnapshotCache;
 import com.bingbaihanji.fxdecomplie.service.android.DexConversionService;
-import com.bingbaihanji.fxdecomplie.service.decompile.DecompileCacheService;
+import com.bingbaihanji.fxdecomplie.service.cache.DecompileCacheService;
 import com.bingbaihanji.fxdecomplie.service.task.TaskExecutorService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

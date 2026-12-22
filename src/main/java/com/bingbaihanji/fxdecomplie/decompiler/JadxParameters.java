@@ -4,9 +4,10 @@ import com.bingbaihanji.fxdecomplie.decompiler.jadx.JadxAdapterOptions;
 import com.bingbaihanji.fxdecomplie.decompiler.jadx.JadxOptionSchema;
 import com.bingbaihanji.fxdecomplie.decompiler.jadx.JadxOptionSchema.OptionDef;
 import com.bingbaihanji.fxdecomplie.decompiler.jadx.JadxOptionSchema.OptionType;
-import com.bingbaihanji.fxdecomplie.model.DecompilerParameter;
-import com.bingbaihanji.fxdecomplie.model.DecompilerParameter.Category;
-import com.bingbaihanji.fxdecomplie.model.DecompilerParameter.ParamType;
+import com.bingbaihanji.fxdecomplie.model.decompiler.DecompilerParameter;
+import com.bingbaihanji.fxdecomplie.model.decompiler.DecompilerParameter.Category;
+import com.bingbaihanji.fxdecomplie.model.decompiler.DecompilerParameter.ParamType;
+import com.bingbaihanji.fxdecomplie.config.DecompilerOptions;
 
 import java.util.ArrayList;
 import java.util.List;

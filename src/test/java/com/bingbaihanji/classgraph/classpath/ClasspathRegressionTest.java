@@ -1,8 +1,8 @@
 package com.bingbaihanji.classgraph.classpath;
 
-import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassGraphClassScanService;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassScanRequest;
 import com.bingbaihanji.fxdecomplie.service.classscan.ClassScanResult;

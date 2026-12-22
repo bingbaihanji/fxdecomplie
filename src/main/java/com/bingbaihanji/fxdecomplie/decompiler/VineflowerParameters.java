@@ -1,8 +1,8 @@
 package com.bingbaihanji.fxdecomplie.decompiler;
 
-import com.bingbaihanji.fxdecomplie.model.DecompilerParameter;
-import com.bingbaihanji.fxdecomplie.model.DecompilerParameter.Category;
-import com.bingbaihanji.fxdecomplie.model.DecompilerParameter.ParamType;
+import com.bingbaihanji.fxdecomplie.model.decompiler.DecompilerParameter;
+import com.bingbaihanji.fxdecomplie.model.decompiler.DecompilerParameter.Category;
+import com.bingbaihanji.fxdecomplie.model.decompiler.DecompilerParameter.ParamType;
 
 import java.util.List;
 import java.util.Map;

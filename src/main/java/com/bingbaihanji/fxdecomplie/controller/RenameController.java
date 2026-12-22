@@ -1,19 +1,20 @@
 package com.bingbaihanji.fxdecomplie.controller;
 
-import com.bingbaihanji.fxdecomplie.model.CommentScope;
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.OpenFile;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.comment.CommentScope;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.OpenFile;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.rename.RenameEntry;
 import com.bingbaihanji.fxdecomplie.rename.RenameService;
-import com.bingbaihanji.fxdecomplie.service.CommentExportDecorator;
-import com.bingbaihanji.fxdecomplie.ui.WorkspaceView;
+import com.bingbaihanji.fxdecomplie.service.comment.CommentExportDecorator;
+import com.bingbaihanji.fxdecomplie.ui.workspace.WorkspaceView;
 import com.bingbaihanji.fxdecomplie.ui.code.CodeActionHandler;
 import com.bingbaihanji.fxdecomplie.ui.code.CodeEditorTab;
 import com.bingbaihanji.fxdecomplie.ui.code.CodeViewContext;
 import com.bingbaihanji.fxdecomplie.util.jvm.ClassNameUtil;
 import com.bingbaihanji.fxdecomplie.util.text.JavaSourceAnalyzer;
+import com.bingbaihanji.fxdecomplie.ui.rename.RenameDialog;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
 import jfx.incubator.scene.control.richtext.TextPos;
@@ -103,7 +104,7 @@ public final class RenameController {
         repairCurrentClassDisplayMappingIfNeeded(context, codeTab, wsHash, baseEntry, oldName, text);
 
         // 显示对话框
-        String newName = com.bingbaihanji.fxdecomplie.rename.RenameDialog
+        String newName = com.bingbaihanji.fxdecomplie.ui.rename.RenameDialog
                 .show(owner.stage(), oldName, target.kind());
         if (newName == null || newName.equals(oldName)) {
             owner.statusBar().setFilePath("Rename canceled: " + oldName);

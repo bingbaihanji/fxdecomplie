@@ -1,19 +1,21 @@
 package com.bingbaihanji.fxdecomplie.controller;
 
 import com.bingbaihanji.fxdecomplie.decompiler.ClassBytecodeProvider;
-import com.bingbaihanji.fxdecomplie.model.ExportConfig;
-import com.bingbaihanji.fxdecomplie.model.ExportResult;
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
-import com.bingbaihanji.fxdecomplie.service.BackgroundTasks;
-import com.bingbaihanji.fxdecomplie.service.ExportService;
+import com.bingbaihanji.fxdecomplie.model.export.ExportConfig;
+import com.bingbaihanji.fxdecomplie.model.export.ExportResult;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.service.task.BackgroundTasks;
+import com.bingbaihanji.fxdecomplie.service.export.ExportService;
 import com.bingbaihanji.fxdecomplie.service.index.WorkspaceIndexBuilder;
 import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceClassBytecodeProvider;
 import com.bingbaihanji.fxdecomplie.ui.DialogHelper;
-import com.bingbaihanji.fxdecomplie.ui.WorkspaceView;
+import com.bingbaihanji.fxdecomplie.ui.workspace.WorkspaceView;
 import com.bingbaihanji.fxdecomplie.ui.export.ExportDialog;
 import com.bingbaihanji.fxdecomplie.util.i18n.I18nUtil;
+import com.bingbaihanji.fxdecomplie.service.export.ExportSourceCache;
+import com.bingbaihanji.fxdecomplie.service.export.WorkspaceExportCache;
 import javafx.application.Platform;
 import javafx.scene.control.Alert;
 import javafx.scene.control.ButtonType;
@@ -129,9 +131,9 @@ public final class ExportController {
             }
         });
         owner.statusBar().setTask(I18nUtil.getString("task.exporting"));
-        com.bingbaihanji.fxdecomplie.service.ExportSourceCache sourceCache = workspace == null
-                ? com.bingbaihanji.fxdecomplie.service.ExportSourceCache.none()
-                : new com.bingbaihanji.fxdecomplie.service.WorkspaceExportCache(
+        com.bingbaihanji.fxdecomplie.service.export.ExportSourceCache sourceCache = workspace == null
+                ? com.bingbaihanji.fxdecomplie.service.export.ExportSourceCache.none()
+                : new com.bingbaihanji.fxdecomplie.service.export.WorkspaceExportCache(
                 workspace, owner.cacheManager().decompileCache());
         exportTaskRef.set(BackgroundTasks.run(BackgroundTasks.PoolType.EXPORT, "Export", () -> {
             try {

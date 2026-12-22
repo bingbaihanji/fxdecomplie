@@ -1,19 +1,19 @@
 package com.bingbaihanji.fxdecomplie.controller;
 
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerContext;
-import com.bingbaihanji.fxdecomplie.model.CommentScope;
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.comment.CommentScope;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.rename.RenameService;
-import com.bingbaihanji.fxdecomplie.service.DecompilerOptions;
-import com.bingbaihanji.fxdecomplie.service.DecompilerRunner;
-import com.bingbaihanji.fxdecomplie.service.SearchService;
-import com.bingbaihanji.fxdecomplie.service.WorkspaceIndexService;
+import com.bingbaihanji.fxdecomplie.config.DecompilerOptions;
+import com.bingbaihanji.fxdecomplie.service.decompile.DecompilerRunner;
+import com.bingbaihanji.fxdecomplie.service.search.SearchService;
+import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceIndexService;
 import com.bingbaihanji.fxdecomplie.service.cache.CacheKeys;
 import com.bingbaihanji.fxdecomplie.service.cache.SourceSnapshotCache;
-import com.bingbaihanji.fxdecomplie.service.decompile.CodeCacheKey;
-import com.bingbaihanji.fxdecomplie.ui.WorkspaceView;
+import com.bingbaihanji.fxdecomplie.service.cache.CodeCacheKey;
+import com.bingbaihanji.fxdecomplie.ui.workspace.WorkspaceView;
 import com.bingbaihanji.fxdecomplie.ui.code.CodeEditorTab;
 import com.bingbaihanji.fxdecomplie.ui.search.BytecodeSearchProvider;
 import com.bingbaihanji.fxdecomplie.ui.search.ClassSearchProvider;
@@ -99,7 +99,7 @@ public final class SearchController {
         }
 
         // 构建 classPath → displayName 映射(支持搜索反混淆/重命名后的名称)
-        String wsHash = com.bingbaihanji.fxdecomplie.model.CommentScope
+        String wsHash = com.bingbaihanji.fxdecomplie.model.comment.CommentScope
                 .of(view.workspace(), "").workspaceHash();
         Map<String, String> displayNamesByPath = new HashMap<>();
         for (String classPath : index.classPaths()) {

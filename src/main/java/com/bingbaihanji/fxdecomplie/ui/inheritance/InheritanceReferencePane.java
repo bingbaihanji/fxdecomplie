@@ -1,12 +1,12 @@
 package com.bingbaihanji.fxdecomplie.ui.inheritance;
 
-import com.bingbaihanji.fxdecomplie.model.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 import com.bingbaihanji.fxdecomplie.model.reference.InheritanceReferenceGroup;
 import com.bingbaihanji.fxdecomplie.model.reference.InheritanceReferenceNode;
 import com.bingbaihanji.fxdecomplie.model.reference.InheritanceReferenceTree;
 import com.bingbaihanji.fxdecomplie.model.reference.Kind;
-import com.bingbaihanji.fxdecomplie.service.BackgroundTasks;
-import com.bingbaihanji.fxdecomplie.service.WorkspaceIndexService;
+import com.bingbaihanji.fxdecomplie.service.task.BackgroundTasks;
+import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceIndexService;
 import com.bingbaihanji.fxdecomplie.service.reference.InheritanceReferenceService;
 import com.bingbaihanji.fxdecomplie.util.i18n.I18nUtil;
 import javafx.application.Platform;

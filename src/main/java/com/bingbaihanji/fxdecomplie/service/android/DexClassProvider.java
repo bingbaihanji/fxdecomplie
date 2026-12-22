@@ -1,7 +1,7 @@
 package com.bingbaihanji.fxdecomplie.service.android;
 
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.MemberIndexEntry;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.MemberIndexEntry;
 import com.bingbaihanji.fxdecomplie.model.android.DexClassInfo;
 import com.bingbaihanji.fxdecomplie.model.android.DexInfo;
 import com.bingbaihanji.fxdecomplie.util.io.ByteUtils;

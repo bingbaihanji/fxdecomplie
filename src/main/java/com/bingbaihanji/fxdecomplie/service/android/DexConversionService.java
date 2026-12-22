@@ -1,6 +1,7 @@
 package com.bingbaihanji.fxdecomplie.service.android;
 
 import com.bingbaihanji.fxdecomplie.util.io.ByteUtils;
+import com.bingbaihanji.fxdecomplie.service.cache.DexConversionCache;
 import com.googlecode.d2j.Method;
 import com.googlecode.d2j.dex.BaseDexExceptionHandler;
 import com.googlecode.d2j.dex.Dex2jar;

@@ -1,7 +1,11 @@
 package com.bingbaihanji.fxdecomplie.service.decompile;
 
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
-import com.bingbaihanji.fxdecomplie.service.DecompileCache;
+import com.bingbaihanji.fxdecomplie.service.cache.DecompileCache;
+import com.bingbaihanji.fxdecomplie.service.cache.CodeCacheKey;
+import com.bingbaihanji.fxdecomplie.service.cache.CodeCacheScope;
+import com.bingbaihanji.fxdecomplie.service.cache.CodeCacheStore;
+import com.bingbaihanji.fxdecomplie.service.cache.DecompileCacheService;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;

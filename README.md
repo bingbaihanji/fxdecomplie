@@ -89,36 +89,50 @@ src/main/java/
 │   ├── AppLauncher.java / FxDecompilerApp.java
 │   ├── app/           # ApplicationServices：缓存与任务服务装配
 │   ├── bytecode/      # 字节码签名/元数据解析
-│   ├── config/        # 应用配置 POJO 与 JSON 持久化
-│   ├── constants/     # 应用目录与启动路径
+│   ├── config/        # 应用配置 POJO、JSON 持久化、引擎选项合并
+│   ├── constants/     # 应用目录、启动路径与重命名类型常量
 │   ├── context/       # AppContext 全局生命周期
 │   ├── controller/    # 主窗口、工作区、导航、编辑器动作
 │   ├── core/jadx/     # vendored JADX 反编译内核
-│   ├── decompiler/    # 引擎接口、6 个实现、工厂与上下文
-│   │   └── jadx/      # JADX 适配层（输入/参数/输出/重命名/诊断）
+│   ├── decompiler/    # 引擎接口、6 个实现、工厂、上下文与参数定义
+│   │   └── jadx/      # JADX 适配层（输入/参数/输出/重命名/诊断/APK 清单）
 │   ├── mcp/           # MCP 入站适配层（Jetty、鉴权、工具、异步任务）
-│   ├── model/         # 工作区、文件树、索引、导出与导航模型
-│   │   └── reference/ # 继承引用视图模型
-│   ├── rename/        # 项目级持久化重命名服务
-│   ├── service/       # 发现、索引、反编译、搜索、导出、导航
-│   │   ├── android/   # APK/DEX 输入、DEX 转换缓存与清单解析
-│   │   ├── cache/     # CacheManager / CacheKeys / SourceSnapshotCache
+│   ├── model/         # 工作区、搜索、导出、注释、引擎参数模型
+│   │   ├── android/   # APK/DEX 信息模型
+│   │   ├── comment/   # 注释数据与导出作用域
+│   │   ├── decompiler/ # 引擎参数与项目文件模型
+│   │   ├── export/    # 导出配置与结果摘要
+│   │   ├── reference/ # 继承引用视图模型
+│   │   ├── search/    # 搜索选项、结果与用法结果
+│   │   └── workspace/ # 工作区、文件树、索引与路径节点
+│   ├── rename/        # 重命名门面、存储、匹配、源码应用与映射编解码
+│   ├── service/       # 业务服务按职责分包
+│   │   ├── android/   # APK/DEX 输入、DEX 转换服务与清单解析
+│   │   ├── archive/   # 共享归档访问、工作区字节读取
+│   │   ├── cache/     # CacheManager / CacheKeys / L2-L3 缓存与配额
 │   │   ├── classscan/ # ClassGraph 扫描适配（ClassScanService）
-│   │   ├── decompile/ # L2/L3 缓存协调（DecompileCacheService）
+│   │   ├── comment/   # 注释持久化与导出装饰
+│   │   ├── decompile/ # 类源码加载与反编译执行（DecompilerRunner）
+│   │   ├── discovery/ # 文件树构建与类发现
+│   │   ├── export/    # 导出流水线、写入器与导出缓存
+│   │   ├── index/     # WorkspaceIndexBuilder
 │   │   ├── reference/ # 继承引用索引与查询
-│   │   ├── task/      # TaskExecutorService / ThreadPoolTaskExecutor
-│   │   └── workspace/ # 工作区字节码提供器与会话注册表
+│   │   ├── search/    # 搜索服务与用法搜索
+│   │   ├── task/      # BackgroundTasks / TaskExecutorService
+│   │   └── workspace/ # 工作区加载、索引、会话、导航与项目文件
 │   ├── ui/            # JavaFX 界面
-│   │   ├── code/      #   代码编辑器标签页、状态栏、独立窗口
+│   │   ├── code/      #   代码编辑器标签页、字节码/HEX 视图、独立窗口
 │   │   ├── inheritance/ # 继承引用面板
 │   │   ├── outline/   #   结构大纲面板
 │   │   ├── quickopen/ #   快速打开对话框
+│   │   ├── rename/    #   重命名与反混淆预览对话框
 │   │   ├── search/    #   7 种搜索提供器 + 搜索对话框
-│   │   ├── theme/     #   主题系统（VS Code 主题加载、正则高亮）
+│   │   ├── theme/     #   主题系统（VS Code 主题加载、EditorFonts）
 │   │   ├── tree/      #   文件树视图
 │   │   ├── uml/       #   UML 类图
-│   │   └── usage/     #   Find Usages 对话框
-│   └── util/          # 国际化、ASM、缓存、导航等工具类
+│   │   ├── usage/     #   Find Usages 对话框
+│   │   └── workspace/ #   工作区标签管理、视图工厂、工具窗与生命周期
+│   └── util/          # 国际化、集合、IO、JVM/文本、LruCache 与导航辅助
 ├── com/bingbaihanji/classgraph/ # vendored ClassGraph 4.8.184（MIT）
 ├── com/bingbaihanji/bdec/      # vendored bdec 内核
 ├── com/bingbaihanji/utils/     # JSONUtils 等共享工具

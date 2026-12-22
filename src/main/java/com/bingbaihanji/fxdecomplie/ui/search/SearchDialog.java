@@ -1,13 +1,14 @@
 package com.bingbaihanji.fxdecomplie.ui.search;
 
-import com.bingbaihanji.fxdecomplie.model.SearchOptions;
-import com.bingbaihanji.fxdecomplie.model.SearchResult;
-import com.bingbaihanji.fxdecomplie.model.SearchScope;
-import com.bingbaihanji.fxdecomplie.service.BackgroundTasks;
-import com.bingbaihanji.fxdecomplie.service.SearchService;
+import com.bingbaihanji.fxdecomplie.model.search.SearchOptions;
+import com.bingbaihanji.fxdecomplie.model.search.SearchResult;
+import com.bingbaihanji.fxdecomplie.model.search.SearchScope;
+import com.bingbaihanji.fxdecomplie.service.task.BackgroundTasks;
+import com.bingbaihanji.fxdecomplie.service.search.SearchService;
 import com.bingbaihanji.fxdecomplie.ui.IconHelper;
 import com.bingbaihanji.fxdecomplie.util.i18n.I18nUtil;
 import com.bingbaihanji.windows.jfx.DefaultWindowTheme;
+import com.bingbaihanji.fxdecomplie.service.search.SearchProvider;
 import javafx.animation.PauseTransition;
 import javafx.application.Platform;
 import javafx.geometry.Insets;

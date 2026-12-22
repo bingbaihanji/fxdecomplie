@@ -1,8 +1,10 @@
 package com.bingbaihanji.fxdecomplie.service.classscan;
 
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.fxdecomplie.service.reference.ClassGraphWorkspaceAdapterTestHelper;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -44,9 +46,9 @@ class ClassGraphClassScanServiceTest {
         @DisplayName("returns empty result for workspace with EMPTY index")
         void emptyIndex() {
             Workspace ws = new Workspace("empty", tempDir.toFile(),
-                    new com.bingbaihanji.fxdecomplie.model.FileTreeModel(
-                            new com.bingbaihanji.fxdecomplie.model.FileTreeNode(
-                                    "root", "", com.bingbaihanji.fxdecomplie.model.FileTreeNode.NodeTypeEnum.PACKAGE)),
+                    new com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel(
+                            new com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode(
+                                    "root", "", com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode.NodeTypeEnum.PACKAGE)),
                     false);
             assertSame(WorkspaceIndex.EMPTY, ws.getIndex());
 

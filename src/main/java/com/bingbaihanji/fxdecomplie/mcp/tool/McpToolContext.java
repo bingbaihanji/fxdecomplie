@@ -3,7 +3,7 @@ package com.bingbaihanji.fxdecomplie.mcp.tool;
 import com.bingbaihanji.fxdecomplie.config.AppConfig;
 import com.bingbaihanji.fxdecomplie.mcp.job.McpJobManager;
 import com.bingbaihanji.fxdecomplie.service.decompile.ClassSourceService;
-import com.bingbaihanji.fxdecomplie.service.decompile.DecompileCacheService;
+import com.bingbaihanji.fxdecomplie.service.cache.DecompileCacheService;
 import com.bingbaihanji.fxdecomplie.service.workspace.WorkspaceSessionRegistry;
 
 import java.util.Objects;

@@ -1,14 +1,14 @@
 package com.bingbaihanji.fxdecomplie.service.android;
 
 import com.bingbaihanji.fxdecomplie.decompiler.jadx.ApkManifestAdapter;
-import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
-import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
-import com.bingbaihanji.fxdecomplie.model.Workspace;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
-import com.bingbaihanji.fxdecomplie.model.WorkspaceKind;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeNode;
+import com.bingbaihanji.fxdecomplie.model.workspace.FileTreeModel;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceIndex;
+import com.bingbaihanji.fxdecomplie.model.workspace.WorkspaceKind;
 import com.bingbaihanji.fxdecomplie.model.android.DexClassInfo;
-import com.bingbaihanji.fxdecomplie.service.ClassDiscoverer;
-import com.bingbaihanji.fxdecomplie.service.FileTreeBuilder;
+import com.bingbaihanji.fxdecomplie.service.discovery.ClassDiscoverer;
+import com.bingbaihanji.fxdecomplie.service.discovery.FileTreeBuilder;
 import com.bingbaihanji.fxdecomplie.util.io.ByteUtils;
 
 import java.io.File;

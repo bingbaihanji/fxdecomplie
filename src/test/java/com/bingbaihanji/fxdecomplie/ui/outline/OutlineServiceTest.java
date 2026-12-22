@@ -1,6 +1,6 @@
 package com.bingbaihanji.fxdecomplie.ui.outline;
 
-import com.bingbaihanji.fxdecomplie.model.Workspace;
+import com.bingbaihanji.fxdecomplie.model.workspace.Workspace;
 import com.bingbaihanji.fxdecomplie.service.reference.ClassGraphWorkspaceAdapterTestHelper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
