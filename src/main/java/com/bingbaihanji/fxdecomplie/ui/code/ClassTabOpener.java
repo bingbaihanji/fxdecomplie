@@ -3,54 +3,39 @@ package com.bingbaihanji.fxdecomplie.ui.code;
 import com.bingbaihanji.fxdecomplie.config.AppConfig;
 import com.bingbaihanji.fxdecomplie.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.fxdecomplie.model.CodeMetadata;
-import com.bingbaihanji.fxdecomplie.model.CommentScope;
-import com.bingbaihanji.fxdecomplie.model.FileTreeModel;
 import com.bingbaihanji.fxdecomplie.model.FileTreeNode;
 import com.bingbaihanji.fxdecomplie.model.OpenFile;
 import com.bingbaihanji.fxdecomplie.model.Workspace;
 import com.bingbaihanji.fxdecomplie.model.WorkspaceIndex;
-import com.bingbaihanji.fxdecomplie.rename.RenameService;
 import com.bingbaihanji.fxdecomplie.service.BackgroundTasks;
-import com.bingbaihanji.fxdecomplie.service.CommentExportDecorator;
-import com.bingbaihanji.fxdecomplie.service.DecompilerOptions;
 import com.bingbaihanji.fxdecomplie.service.DecompilerRunner;
 import com.bingbaihanji.fxdecomplie.service.WorkspaceByteReader;
 import com.bingbaihanji.fxdecomplie.service.cache.SourceSnapshotCache;
+import com.bingbaihanji.fxdecomplie.service.decompile.ClassSourceService;
 import com.bingbaihanji.fxdecomplie.service.decompile.DecompileCacheService;
 import com.bingbaihanji.fxdecomplie.ui.DialogHelper;
 import com.bingbaihanji.fxdecomplie.ui.WorkspaceTabManager;
-import com.bingbaihanji.fxdecomplie.ui.outline.OutlineParser;
 import com.bingbaihanji.fxdecomplie.ui.theme.VsCodeThemeLoader;
 import com.bingbaihanji.fxdecomplie.util.i18n.I18nUtil;
-import com.bingbaihanji.fxdecomplie.util.jvm.ClassNameUtil;
 import javafx.application.Platform;
-import javafx.scene.control.Label;
-import javafx.scene.control.ProgressIndicator;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
-import javafx.scene.text.Font;
-import jfx.incubator.scene.control.richtext.CodeArea;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -68,16 +53,7 @@ public final class ClassTabOpener {
             Thread.ofVirtual().name("class-open-", 0).factory());
 
     /** 限制并发反编译操作数量,防止虚拟线程无限制创建 */
-    private static final java.util.concurrent.Semaphore OPEN_SEMAPHORE =
-            new java.util.concurrent.Semaphore(4);
-
-    /** 超过该大小时跳过源码 metadata 提取,避免打开大类时延迟首屏显示 */
-    private static final int METADATA_SOURCE_THRESHOLD = 500_000;
-
-    /** 交互打开 class 的反编译超时,避免坏类/混淆类长时间占住首屏 */
-    private static final int INTERACTIVE_TIMEOUT_SECONDS = 15;
-
-    /** Java 21 class major version. JD-Core is unstable on this version and newer. */
+    private static final Semaphore OPEN_SEMAPHORE = new Semaphore(4);
 
     /** 应用配置 */
     private final AppConfig config;
@@ -85,10 +61,14 @@ public final class ClassTabOpener {
     /** 状态栏引用 */
     private final StatusBar statusBar;
 
-    private final SourceSnapshotCache sourceSnapshots;
+    /** 资源文件(Hex/图片/文本)标签页打开器 */
+    private final ResourceTabOpener resourceTabOpener;
 
-    /** UI 与 MCP 共享的类源码加载服务 */
-    private final com.bingbaihanji.fxdecomplie.service.decompile.ClassSourceService sourceService;
+    /** 代码标签页 UI 构建工厂 */
+    private final ClassTabViewFactory viewFactory;
+
+    /** 反编译及展示数据组装流程 */
+    private final ClassDecompilePipeline decompilePipeline;
 
     /** 主导航(打开新类)请求序号,用于丢弃快速切换产生的过期结果 */
     private final AtomicLong decompileGeneration = new AtomicLong();
@@ -122,13 +102,15 @@ public final class ClassTabOpener {
         this.config = config;
         this.editorTheme = editorTheme;
         this.statusBar = statusBar;
-        this.sourceSnapshots = sourceSnapshots;
-        this.sourceService = new com.bingbaihanji.fxdecomplie.service.decompile.ClassSourceService(
-                config, codeCache);
+        this.resourceTabOpener = new ResourceTabOpener(config, statusBar, this::showAlert);
+        this.viewFactory = new ClassTabViewFactory(this);
+        this.decompilePipeline = new ClassDecompilePipeline(
+                new ClassSourceService(config, codeCache), sourceSnapshots,
+                this::notifyRenameStateChanged);
     }
 
     /** 提取简短类名(去 .class 后缀) */
-    private static String className(FileTreeNode node) {
+    static String className(FileTreeNode node) {
         String name = node.getName();
         return name.endsWith(".class") ? name.substring(0, name.length() - 6) : name;
     }
@@ -151,29 +133,7 @@ public final class ClassTabOpener {
         return Thread.currentThread().isInterrupted();
     }
 
-    /** 检测字节数组的文本编码并解码为字符串(支持 BOM UTF-8 UTF-16 ISO-8859-1 回退) */
-    private static String decodeText(byte[] bytes) {
-        if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF
-                && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
-            return new String(bytes, 3, bytes.length - 3, java.nio.charset.StandardCharsets.UTF_8);
-        }
-        if (bytes.length >= 2) {
-            if ((bytes[0] & 0xFF) == 0xFE && (bytes[1] & 0xFF) == 0xFF) {
-                return new String(bytes, 2, bytes.length - 2, java.nio.charset.StandardCharsets.UTF_16);
-            }
-            if ((bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xFE) {
-                return new String(bytes, 2, bytes.length - 2, java.nio.charset.StandardCharsets.UTF_16LE);
-            }
-        }
-        try {
-            return new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            log.debug("UTF-8 解码失败,回退到 ISO-8859-1", e);
-            return new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1);
-        }
-    }
-
-    private static boolean isTabOpen(TabPane codeTabPane, Tab tab) {
+    static boolean isTabOpen(TabPane codeTabPane, Tab tab) {
         return codeTabPane != null && tab != null && codeTabPane.getTabs().contains(tab);
     }
 
@@ -195,7 +155,6 @@ public final class ClassTabOpener {
         });
     }
 
-
     private static CodeMetadata emptyMetadata() {
         return new CodeMetadata(Map.of());
     }
@@ -209,7 +168,7 @@ public final class ClassTabOpener {
         return I18nUtil.getString("tab.decompile.failed.source", node.getFullPath(), errorReason(ex));
     }
 
-    private static String errorReason(Throwable ex) {
+    static String errorReason(Throwable ex) {
         if (ex == null) {
             return "未知错误";
         }
@@ -250,7 +209,30 @@ public final class ClassTabOpener {
                 .findFirst().orElse(null);
     }
 
-    /** 创建代码编辑器标签页 */
+    /** 供内部视图工厂读取的配置(包级可见) */
+    AppConfig config() {
+        return config;
+    }
+
+    /** 供内部视图工厂读取的状态栏(包级可见) */
+    StatusBar statusBar() {
+        return statusBar;
+    }
+
+    /** 供内部视图工厂读取的当前编辑主题(包级可见) */
+    VsCodeThemeLoader.ThemeData editorTheme() {
+        return editorTheme;
+    }
+
+    /** 供内部视图工厂读取的代码操作回调(包级可见) */
+    CodeActionHandler codeActionHandler() {
+        return codeActionHandler;
+    }
+
+    /** 供内部视图工厂读取的标签页就绪回调(包级可见) */
+    Runnable onTabReady() {
+        return onTabReady;
+    }
 
     /** 更新编辑器主题,后续新打开的标签页将使用新主题 */
     public void setEditorTheme(VsCodeThemeLoader.ThemeData newTheme) {
@@ -317,11 +299,11 @@ public final class ClassTabOpener {
         long requestId = cancelPrevious ? decompileGeneration.incrementAndGet() : -1L;
         if (cancelPrevious) {
             BackgroundTasks.cancel(currentDecompileTask);
-            removeLoadingTab(codeTabPane, currentLoadingTab);
-            removePendingTab(codeTabPane, currentPendingTab);
+            viewFactory.removeLoadingTab(codeTabPane, currentLoadingTab);
+            viewFactory.removePendingTab(codeTabPane, currentPendingTab);
         }
 
-        Tab loadingTab = createLoadingTab(node, engine);
+        Tab loadingTab = viewFactory.createLoadingTab(node, engine);
         loadingTab.setUserData(node.getFullPath());
         AtomicReference<Future<?>> taskRef = new AtomicReference<>();
         // 必须在添加到 TabPane 之前注册 onClosed,避免用户快速关闭时
@@ -352,7 +334,7 @@ public final class ClassTabOpener {
                 if (bytes == null) {
                     Platform.runLater(() -> {
                         if (!isRequestCurrent(requestId, cancelPrevious)) {
-                            removeLoadingTab(codeTabPane, loadingTab);
+                            viewFactory.removeLoadingTab(codeTabPane, loadingTab);
                             return;
                         }
                         if (!isTabOpen(codeTabPane, loadingTab)) {
@@ -360,7 +342,7 @@ public final class ClassTabOpener {
                             return;
                         }
                         boolean clearTask = shouldClearTaskFor(loadingTab);
-                        removeLoadingTab(codeTabPane, loadingTab);
+                        viewFactory.removeLoadingTab(codeTabPane, loadingTab);
                         showAlert(I18nUtil.getString("dialog.error.title"),
                                 I18nUtil.getString("dialog.read.unable", node.getFullPath()));
                         if (clearTask) {
@@ -371,7 +353,7 @@ public final class ClassTabOpener {
                 }
 
                 String fullPath = node.getFullPath();
-                String internalName = fullPath.endsWith(".class") ? fullPath.substring(0, fullPath.length() - 6) : fullPath;
+                String internalName = ClassDecompilePipeline.internalNameOf(fullPath);
                 DecompilerTypeEnum effectiveEngine =
                         com.bingbaihanji.fxdecomplie.service.decompile.ClassSourceService
                                 .effectiveEngine(bytes, engine);
@@ -381,7 +363,7 @@ public final class ClassTabOpener {
                 OpenFile pendingOpenFile = new OpenFile(className(node), node.getFullPath(),
                         pendingSource(node, effectiveEngine), effectiveEngine);
 
-                CodeEditorTab pendingTab = createPendingCodeTab(codeTabPane, loadingTab,
+                CodeEditorTab pendingTab = viewFactory.createPendingCodeTab(codeTabPane, loadingTab,
                         node, workspace, pendingOpenFile, lineNumbersEnabled,
                         bytes, emptyMetadata, pendingNavigate, taskRef,
                         requestId, cancelPrevious);
@@ -393,36 +375,25 @@ public final class ClassTabOpener {
                     currentPendingTab = pendingTab;
                 }
 
-                String wsHash = com.bingbaihanji.fxdecomplie.model.CommentScope
-                        .of(workspace, "").workspaceHash();
-                int renameCountBeforeDecompile = RenameService
-                        .loadAll(wsHash).size();
-                DecompileResult result = decompileWithCache(internalName, effectiveEngine, bytes, node, workspace,
+                ClassDecompilePipeline.RenameBaseline renameBaseline =
+                        decompilePipeline.captureRenameBaseline(workspace);
+                ClassDecompilePipeline.DecompileResult result = decompilePipeline.decompile(
+                        fullPath, effectiveEngine, bytes, workspace, false,
                         () -> isRequestCurrent(requestId, cancelPrevious));
                 if (!isRequestCurrent(requestId, cancelPrevious)) {
                     return;
                 }
-                String sourceCode = result.sourceCode();
-                // 元数据从最终展示源码重建,保证 Ctrl+Click 坐标和可见名称一致
-                CodeMetadata metadata = sourceCode != null && sourceCode.length() <= METADATA_SOURCE_THRESHOLD
-                        ? OutlineParser.extractMetadata(sourceCode, bytes)
-                        : emptyMetadata();
-                DecompilerTypeEnum usedEngine = result.engine();
+                ClassDecompilePipeline.AssembledSource assembled = decompilePipeline.assemble(
+                        result, bytes, fullPath, internalName, workspace, renameBaseline);
+                DecompilerTypeEnum usedEngine = assembled.usedEngine();
                 Consumer<CodeMetadata.Reference> completedNavigate = createNavigationHandler(
                         workspace, codeTabPane, usedEngine, lineNumbersEnabled);
-                String displayName = RenameService
-                        .displayClassName(internalName, wsHash);
-                int renameCountAfterDisplay = RenameService
-                        .loadAll(wsHash).size();
-                if (renameCountAfterDisplay != renameCountBeforeDecompile && workspace != null) {
-                    sourceSnapshots.invalidateWorkspace(workspace);
-                    notifyRenameStateChanged(workspace);
-                }
-                OpenFile openFile = new OpenFile(displayName, node.getFullPath(), sourceCode, usedEngine);
+                CodeMetadata metadata = assembled.metadata();
+                OpenFile openFile = assembled.openFile();
 
                 Platform.runLater(() -> {
                     if (!isRequestCurrent(requestId, cancelPrevious)) {
-                        removePendingTab(codeTabPane, pendingTab);
+                        viewFactory.removePendingTab(codeTabPane, pendingTab);
                         return;
                     }
                     if (!isTabOpen(codeTabPane, pendingTab)) {
@@ -441,8 +412,8 @@ public final class ClassTabOpener {
                     statusBar.setEncoding("UTF-8");
                     statusBar.setEngine(usedEngine.name());
                     statusBar.clearTask();
-                    bindCaretPosition(pendingTab);
-                    installContextMenu(pendingTab, node, workspace, openFile, bytes, metadata);
+                    viewFactory.bindCaretPosition(pendingTab);
+                    viewFactory.installContextMenu(pendingTab, node, workspace, openFile, bytes, metadata);
                     clearCurrentPendingTab(pendingTab);
                 });
             } catch (Exception ex) {
@@ -450,8 +421,8 @@ public final class ClassTabOpener {
                 if (isInterruptRelated(ex)) {
                     Thread.interrupted();
                     Platform.runLater(() -> {
-                        removePendingTab(codeTabPane, pendingTabRef.get());
-                        removeLoadingTab(codeTabPane, loadingTab);
+                        viewFactory.removePendingTab(codeTabPane, pendingTabRef.get());
+                        viewFactory.removeLoadingTab(codeTabPane, loadingTab);
                         if (shouldClearTaskFor(loadingTab)) {
                             statusBar.clearTask();
                         }
@@ -461,8 +432,8 @@ public final class ClassTabOpener {
                 log.error("打开 class 失败: {}", node.getFullPath(), ex);
                 Platform.runLater(() -> {
                     if (!isRequestCurrent(requestId, cancelPrevious)) {
-                        removePendingTab(codeTabPane, pendingTabRef.get());
-                        removeLoadingTab(codeTabPane, loadingTab);
+                        viewFactory.removePendingTab(codeTabPane, pendingTabRef.get());
+                        viewFactory.removeLoadingTab(codeTabPane, loadingTab);
                         return;
                     }
                     CodeEditorTab pendingTab = pendingTabRef.get();
@@ -472,8 +443,8 @@ public final class ClassTabOpener {
                         pendingTab.setOnClosed(null);
                         pendingTab.updateDecompiledContent(failedFile, emptyMetadata(), null);
                         pendingTab.setSourceReady(true);
-                        bindCaretPosition(pendingTab);
-                        installContextMenu(pendingTab, node, workspace, failedFile,
+                        viewFactory.bindCaretPosition(pendingTab);
+                        viewFactory.installContextMenu(pendingTab, node, workspace, failedFile,
                                 pendingTab.getClassBytes(), emptyMetadata());
                         clearCurrentPendingTab(pendingTab);
                         statusBar.clearTask();
@@ -484,7 +455,7 @@ public final class ClassTabOpener {
                         return;
                     }
                     boolean clearTask = shouldClearTaskFor(loadingTab);
-                    removeLoadingTab(codeTabPane, loadingTab);
+                    viewFactory.removeLoadingTab(codeTabPane, loadingTab);
                     showAlert(I18nUtil.getString("dialog.error.title"),
                             I18nUtil.getString("dialog.decompile.failed", errorReason(ex)));
                     if (clearTask) {
@@ -556,48 +527,28 @@ public final class ClassTabOpener {
                     return;
                 }
 
-                String internalName = fullPath.endsWith(".class") ? fullPath.substring(0, fullPath.length() - 6) : fullPath;
-                String wsHash = com.bingbaihanji.fxdecomplie.model.CommentScope
-                        .of(workspace, "").workspaceHash();
-                int renameCountBeforeDecompile = RenameService
-                        .loadAll(wsHash).size();
-                DecompileResult result = bypassCache
-                        ? decompileFresh(internalName, engine, bytes, node, workspace,
-                        () -> isRequestCurrent(requestId, refreshGeneration, true))
-                        : decompileWithCache(internalName, engine, bytes, node, workspace,
+                String internalName = ClassDecompilePipeline.internalNameOf(fullPath);
+                ClassDecompilePipeline.RenameBaseline renameBaseline =
+                        decompilePipeline.captureRenameBaseline(workspace);
+                ClassDecompilePipeline.DecompileResult result = decompilePipeline.decompile(
+                        fullPath, engine, bytes, workspace, bypassCache,
                         () -> isRequestCurrent(requestId, refreshGeneration, true));
                 if (!isRequestCurrent(requestId, refreshGeneration, true)) {
                     return;
                 }
-                String sourceCode = result.sourceCode();
-                // 元数据从最终展示源码重建,保证 Ctrl+Click 坐标和可见名称一致
-                CodeMetadata metadata = sourceCode != null && sourceCode.length() <= METADATA_SOURCE_THRESHOLD
-                        ? OutlineParser.extractMetadata(sourceCode, bytes)
-                        : emptyMetadata();
-                DecompilerTypeEnum usedEngine = result.engine();
-                String displayName = RenameService
-                        .displayClassName(internalName, wsHash);
-                int renameCountAfterDisplay = RenameService
-                        .loadAll(wsHash).size();
-                if (renameCountAfterDisplay != renameCountBeforeDecompile) {
-                    sourceSnapshots.invalidateWorkspace(workspace);
-                    notifyRenameStateChanged(workspace);
-                }
-                OpenFile openFile = new OpenFile(displayName, fullPath, sourceCode, usedEngine);
+                ClassDecompilePipeline.AssembledSource assembled = decompilePipeline.assemble(
+                        result, bytes, fullPath, internalName, workspace, renameBaseline);
+                CodeMetadata metadata = assembled.metadata();
+                DecompilerTypeEnum usedEngine = assembled.usedEngine();
+                OpenFile openFile = assembled.openFile();
 
                 Platform.runLater(() -> {
                     if (!isRequestCurrent(requestId, refreshGeneration, true)) {
                         return;
                     }
-                    Consumer<CodeMetadata.Reference> onNavigate = ref -> {
-                        if (ref.type() == CodeMetadata.RefType.CLASS_REF && ref.targetClass() != null) {
-                            FileTreeNode targetNode = findNodeForClassRef(workspace, ref.targetClass());
-                            if (targetNode != null) {
-                                openClassTab(targetNode, workspace, codeTabPane, usedEngine, lineNumbersEnabled);
-                            }
-                        }
-                    };
-                    CodeEditorTab replacement = createCodeEditorTab(openFile, lineNumbersEnabled, bytes,
+                    Consumer<CodeMetadata.Reference> onNavigate = createNavigationHandler(
+                            workspace, codeTabPane, usedEngine, lineNumbersEnabled);
+                    CodeEditorTab replacement = viewFactory.createCodeEditorTab(openFile, lineNumbersEnabled, bytes,
                             metadata, onNavigate);
                     replacement.setWorkspaceContext(workspace, node);
                     if (tabIndex < 0 || tabIndex >= codeTabPane.getTabs().size()
@@ -607,8 +558,8 @@ public final class ClassTabOpener {
                     }
                     codeTabPane.getTabs().set(tabIndex, replacement);
                     codeTabPane.getSelectionModel().select(replacement);
-                    bindCaretPosition(replacement);
-                    installContextMenu(replacement, node, workspace, openFile, bytes, metadata);
+                    viewFactory.bindCaretPosition(replacement);
+                    viewFactory.installContextMenu(replacement, node, workspace, openFile, bytes, metadata);
                     statusBar.setFilePath(
                             WorkspaceTabManager.formatClassPath(fullPath));
                     statusBar.setEncoding("UTF-8");
@@ -632,11 +583,6 @@ public final class ClassTabOpener {
         }
     }
 
-    /**
-     * 打开文本文件标签页(XML/JSON/YML/properties/.java 等)
-     * 读取字节码转为 UTF-8 文本,在只读 CodeArea 中显示
-     */
-
     /** 取消当前运行的反编译任务(同时使主导航和刷新请求失效) */
     public void cancelCurrentTask() {
         decompileGeneration.incrementAndGet();
@@ -646,297 +592,12 @@ public final class ClassTabOpener {
 
     /** 以 Hex 视图打开任意文件(右键菜单入口,始终新建标签页) */
     public void openFileInHexView(FileTreeNode node, Workspace workspace, TabPane codeTabPane) {
-        statusBar.setFilePath(I18nUtil.getString("status.reading", node.getFullPath()));
-        BackgroundTasks.run("HexView-" + node.getName(), () -> {
-            try {
-                byte[] bytes = readFileBytes(node, workspace);
-                if (bytes == null) {
-                    Platform.runLater(() -> showAlert(I18nUtil.getString("dialog.error.title"),
-                            I18nUtil.getString("dialog.read.unable", node.getFullPath())));
-                    Platform.runLater(statusBar::clearTask);
-                    return;
-                }
-                Platform.runLater(() -> {
-                    com.bingbaihanji.fxdecomplie.ui.hex.HexView hexView =
-                            new com.bingbaihanji.fxdecomplie.ui.hex.HexView();
-                    hexView.setProvider(
-                            new com.bingbaihanji.fxdecomplie.ui.hex.ByteArrayProvider(bytes));
-                    Tab tab = new Tab(node.getName() + " [Hex]", hexView);
-                    tab.setUserData(node.getFullPath());
-                    codeTabPane.getTabs().add(tab);
-                    codeTabPane.getSelectionModel().select(tab);
-                    statusBar.setFilePath(node.getFullPath());
-                    statusBar.clearTask();
-                });
-            } catch (Exception ex) {
-                if (Thread.currentThread().isInterrupted()) {
-                    return;
-                }
-                log.error("Hex 视图打开失败: {}", node.getFullPath(), ex);
-                Platform.runLater(() -> {
-                    showAlert(I18nUtil.getString("dialog.error.title"),
-                            I18nUtil.getString("dialog.read.failed", errorReason(ex)));
-                    statusBar.clearTask();
-                });
-            }
-        });
+        resourceTabOpener.openFileInHexView(node, workspace, codeTabPane);
     }
 
-    /** 打开图片文件标签页 */
-    private void openImageFileTab(FileTreeNode node, Workspace workspace, TabPane codeTabPane) {
-        for (Tab tab : codeTabPane.getTabs()) {
-            if (node.getFullPath().equals(tab.getUserData())) {
-                codeTabPane.getSelectionModel().select(tab);
-                return;
-            }
-        }
-        statusBar.setFilePath(I18nUtil.getString("status.reading", node.getFullPath()));
-        BackgroundTasks.run("ImageView-" + node.getName(), () -> {
-            try {
-                byte[] bytes = readFileBytes(node, workspace);
-                if (bytes == null || bytes.length == 0) {
-                    Platform.runLater(() -> {
-                        showAlert(I18nUtil.getString("dialog.error.title"),
-                                "Cannot read: " + node.getFullPath());
-                        statusBar.clearTask();
-                    });
-                    return;
-                }
-                Platform.runLater(() -> {
-                    com.bingbaihanji.fxdecomplie.ui.view.ImageViewer viewer =
-                            new com.bingbaihanji.fxdecomplie.ui.view.ImageViewer();
-                    viewer.loadImage(bytes);
-                    viewer.requestFocus();
-                    Tab tab = new Tab(node.getName(), viewer);
-                    tab.setUserData(node.getFullPath());
-                    codeTabPane.getTabs().add(tab);
-                    codeTabPane.getSelectionModel().select(tab);
-                    statusBar.setFilePath(node.getFullPath());
-                    statusBar.clearTask();
-                });
-            } catch (Exception ex) {
-                if (Thread.currentThread().isInterrupted()) {
-                    return;
-                }
-                log.error("图片加载失败: {}", node.getFullPath(), ex);
-                Platform.runLater(() -> {
-                    showAlert(I18nUtil.getString("dialog.error.title"),
-                            I18nUtil.getString("dialog.read.failed", errorReason(ex)));
-                    statusBar.clearTask();
-                });
-            }
-        });
-    }
-
+    /** 打开文本文件标签页(XML/JSON/YML/properties/.java 等) */
     public void openTextFileTab(FileTreeNode node, Workspace workspace, TabPane codeTabPane) {
-        // 图片文件使用图片查看器打开
-        if (node.isImageFile()) {
-            openImageFileTab(node, workspace, codeTabPane);
-            return;
-        }
-        // 去重检查:使用完整路径避免同名不同路径文件冲突
-        for (Tab tab : codeTabPane.getTabs()) {
-            if (node.getFullPath().equals(tab.getUserData())) {
-                codeTabPane.getSelectionModel().select(tab);
-                return;
-            }
-        }
-
-        statusBar.setFilePath(I18nUtil.getString("status.reading", node.getFullPath()));
-        statusBar.setTask(I18nUtil.getString("task.reading"));
-
-        BackgroundTasks.run("TextFile-" + node.getName(), () -> {
-            try {
-                byte[] bytes = readFileBytes(node, workspace);
-                if (bytes == null) {
-                    Platform.runLater(() -> showAlert(I18nUtil.getString("dialog.error.title"),
-                            I18nUtil.getString("dialog.read.unable", node.getFullPath())));
-                    Platform.runLater(statusBar::clearTask);
-                    return;
-                }
-
-                String text = decodeText(bytes);
-
-                Platform.runLater(() -> {
-                    CodeArea codeArea = new CodeArea();
-                    codeArea.getStyleClass().add("code-editor");
-                    codeArea.setSyntaxDecorator(TextFileDecorator.instance());
-                    codeArea.setEditable(false);
-                    codeArea.setWrapText(config.decompiler().wrapText());
-                    LineNumberGutter.setEnabled(codeArea, true);
-                    codeArea.setText(text);
-                    codeArea.setFont(Font.font(config.theme().fontFamily(), config.theme().fontSize()));
-
-                    Tab tab = new Tab(node.getName(), codeArea);
-                    tab.setUserData(node.getFullPath());
-                    tab.setOnClosed(e -> {
-                    }); // no cleanup needed
-                    codeTabPane.getTabs().add(tab);
-                    codeTabPane.getSelectionModel().select(tab);
-
-                    statusBar.setFilePath(node.getFullPath());
-                    statusBar.setEncoding("UTF-8");
-                    statusBar.clearTask();
-                });
-            } catch (Exception ex) {
-                if (Thread.currentThread().isInterrupted()) {
-                    Thread.interrupted();
-                    return;
-                }
-                log.error("读取文本资源失败: {}", node.getFullPath(), ex);
-                Platform.runLater(() -> showAlert(I18nUtil.getString("dialog.error.title"),
-                        I18nUtil.getString("dialog.read.failed", errorReason(ex))));
-                Platform.runLater(statusBar::clearTask);
-            }
-        });
-    }
-
-    /** 读取文件字节码(与 readClassBytes 逻辑一致,但不查 class 索引) */
-    private byte[] readFileBytes(FileTreeNode node, Workspace workspace) throws IOException {
-        byte[] bytes = WorkspaceByteReader.readNodeBytes(workspace, node, false);
-        if (bytes != null) {
-            return bytes;
-        }
-        bytes = node.resolveBytes();
-        if (bytes != null) {
-            return bytes;
-        }
-        if (!workspace.isArchive()) {
-            File source = workspace.getSourceFile();
-            return Files.readAllBytes(new File(source, node.getFullPath()).toPath());
-        }
-        return null;
-    }
-
-    /** 在 CodeEditorTab 上安装右键上下文菜单 */
-    private void installContextMenu(CodeEditorTab codeTab, FileTreeNode node, Workspace workspace,
-                                    OpenFile openFile, byte[] classBytes, CodeMetadata metadata) {
-        CodeActionHandler handler = codeActionHandler;
-        if (handler == null) {
-            return;
-        }
-        WorkspaceIndex index = workspace.getIndex();
-        String workspaceHash = CommentScope.workspaceHash(workspace);
-        String sourceHash = CommentExportDecorator.sourceHash(openFile.sourceCode());
-        String optionsHash = DecompilerOptions.hash(DecompilerOptions.forEngine(config, openFile.engine()));
-        CodeViewContext ctx = new CodeViewContext(workspace, node, openFile,
-                classBytes, metadata, index, workspaceHash, sourceHash, optionsHash);
-        var panel = codeTab.getCodeViewPanel();
-        if (panel != null) {
-            panel.installContextMenu(ctx, handler);
-        }
-    }
-
-    private CodeEditorTab createCodeEditorTab(OpenFile openFile, boolean lineNumbersEnabled,
-                                              byte[] classBytes, CodeMetadata metadata,
-                                              Consumer<CodeMetadata.Reference> onNavigate) {
-        CodeEditorTab tab = new CodeEditorTab(
-                openFile, editorTheme,
-                config.theme().fontFamily(), config.theme().fontSize(),
-                config.decompiler().wrapText(), lineNumbersEnabled,
-                classBytes, metadata, onNavigate
-        );
-        CodeOnlyWindow.enableTabDrag(tab);
-        // 设置分屏请求回调:在右侧新 cell 中打开同 class 的不同引擎
-        tab.setOnSplitRequested(sourceTab -> {
-            SplitEditorPane sep = sourceTab.getSplitEditorPane();
-            if (sep == null || sep.activeCellCount() >= 3) {
-                return;
-            }
-            Workspace ws = (Workspace) sourceTab.getProperties().get("workspace");
-            FileTreeNode node = (FileTreeNode) sourceTab.getProperties().get("fileTreeNode");
-            if (ws == null || node == null) {
-                return;
-            }
-            // 使用与源 tab 相同的引擎
-            DecompilerTypeEnum sameEngine = sourceTab.getOpenFile().engine();
-            // 创建分屏 cell
-            TabPane targetPane = sep.splitRight(sourceTab);
-            if (targetPane == null) {
-                targetPane = sep.allTabPanes().get(sep.activeCellCount() - 1);
-            }
-            openClassTab(node, ws, targetPane, sameEngine, lineNumbersEnabled, true, false);
-        });
-        // 设置切换引擎回调:原地用新引擎重反编译
-        tab.setOnSwitchEngine(newEngine -> {
-            Workspace ws = (Workspace) tab.getProperties().get("workspace");
-            FileTreeNode node = (FileTreeNode) tab.getProperties().get("fileTreeNode");
-            if (ws == null || node == null) {
-                return;
-            }
-            TabPane pane = tab.getSplitEditorPane() != null
-                    ? tab.getSplitEditorPane().tabPaneFor(tab) : null;
-            if (pane == null) {
-                return;
-            }
-            refreshCurrentClassTab(ws, pane, tab, newEngine, lineNumbersEnabled);
-        });
-        return tab;
-    }
-
-    private CodeEditorTab createPendingCodeTab(TabPane codeTabPane, Tab loadingTab,
-                                               FileTreeNode node, Workspace workspace,
-                                               OpenFile pendingOpenFile, boolean lineNumbersEnabled,
-                                               byte[] bytes, CodeMetadata metadata,
-                                               Consumer<CodeMetadata.Reference> onNavigate,
-                                               AtomicReference<Future<?>> taskRef,
-                                               long requestId, boolean guarded) throws Exception {
-        CompletableFuture<CodeEditorTab> created = new CompletableFuture<>();
-        Platform.runLater(() -> {
-            try {
-                if (!isRequestCurrent(requestId, guarded)) {
-                    removeLoadingTab(codeTabPane, loadingTab);
-                    created.complete(null);
-                    return;
-                }
-                if (!isTabOpen(codeTabPane, loadingTab)) {
-                    clearTaskIfCurrent(loadingTab);
-                    created.complete(null);
-                    return;
-                }
-                CodeEditorTab pendingTab = createCodeEditorTab(pendingOpenFile, lineNumbersEnabled,
-                        bytes, metadata, onNavigate);
-                pendingTab.setWorkspaceContext(workspace, node);
-                pendingTab.setSourceReady(false);
-                pendingTab.setOnClosed(e -> {
-                    BackgroundTasks.cancel(taskRef.get());
-                    clearCurrentPendingTab(pendingTab);
-                });
-                if (!replaceLoadingTab(codeTabPane, loadingTab, pendingTab)) {
-                    created.complete(null);
-                    return;
-                }
-                codeTabPane.getSelectionModel().select(pendingTab);
-                if (onTabReady != null) {
-                    onTabReady.run();
-                }
-                statusBar.setFilePath(WorkspaceTabManager.formatClassPath(node.getFullPath()));
-                statusBar.setEncoding("UTF-8");
-                statusBar.setEngine(pendingOpenFile.engine().name());
-                bindCaretPosition(pendingTab);
-                installContextMenu(pendingTab, node, workspace, pendingOpenFile, bytes, metadata);
-                created.complete(pendingTab);
-            } catch (Exception e) {
-                created.completeExceptionally(e);
-            } catch (Error e) {
-                created.completeExceptionally(e);
-                throw e;
-            }
-        });
-        try {
-            return created.get(15, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw e;
-        } catch (ExecutionException e) {
-            Throwable cause = e.getCause() == null ? e : e.getCause();
-            if (cause instanceof Exception exception) {
-                throw exception;
-            }
-            throw new RuntimeException(cause);
-        } catch (TimeoutException e) {
-            throw new RuntimeException("UI 线程繁忙,创建代码标签页超时,请稍后重试", e);
-        }
+        resourceTabOpener.openTextFileTab(node, workspace, codeTabPane);
     }
 
     private Consumer<CodeMetadata.Reference> createNavigationHandler(Workspace workspace, TabPane codeTabPane,
@@ -944,7 +605,7 @@ public final class ClassTabOpener {
                                                                      boolean lineNumbersEnabled) {
         return ref -> {
             if (ref.type() == CodeMetadata.RefType.CLASS_REF && ref.targetClass() != null) {
-                FileTreeNode targetNode = findNodeForClassRef(workspace, ref.targetClass());
+                FileTreeNode targetNode = ClassNodeLocator.findNodeForClassRef(workspace, ref.targetClass());
                 if (targetNode != null) {
                     openClassTab(targetNode, workspace, codeTabPane, engine, lineNumbersEnabled);
                 }
@@ -952,129 +613,13 @@ public final class ClassTabOpener {
         };
     }
 
-    private FileTreeNode findNodeForClassRef(Workspace workspace, String targetClass) {
-        if (workspace == null || targetClass == null || targetClass.isBlank()) {
-            return null;
-        }
-        String normalized = ClassNameUtil.normalizeInternalName(targetClass);
-        for (String candidate : ClassNameUtil.classFilePathCandidates(normalized)) {
-            FileTreeNode direct = workspace.findNodeByPath(candidate);
-            if (direct != null) {
-                return direct;
-            }
-        }
-        String wsHash = CommentScope
-                .of(workspace, "").workspaceHash();
-        java.util.List<String> originals = RenameService
-                .originalInternalNameCandidates(targetClass, wsHash);
-        for (String original : originals) {
-            if (ClassNameUtil.sameInternalName(original, normalized)) {
-                continue;
-            }
-            FileTreeNode originalNode = findNodeByClassName(workspace, original);
-            if (originalNode != null) {
-                return originalNode;
-            }
-        }
-        return findNodeByInternalNameSuffix(workspace, normalized);
-    }
-
-    private FileTreeNode findNodeByClassName(Workspace workspace, String className) {
-        if (workspace == null || className == null || className.isBlank()) {
-            return null;
-        }
-        for (String candidate : ClassNameUtil.classFilePathCandidates(className)) {
-            FileTreeNode node = workspace.findNodeByPath(candidate);
-            if (node != null) {
-                return node;
-            }
-        }
-        return findNodeByInternalNameSuffix(workspace, className);
-    }
-
-    private FileTreeNode findNodeByInternalNameSuffix(Workspace workspace, String internalName) {
-        if (workspace == null || internalName == null || internalName.isBlank()
-                || workspace.getTreeRoot() == null) {
-            return null;
-        }
-        String suffix = ClassNameUtil.classFilePath(internalName);
-        ArrayDeque<FileTreeModel> queue =
-                new ArrayDeque<>();
-        queue.add(workspace.getTreeRoot());
-        while (!queue.isEmpty()) {
-            FileTreeModel item = queue.removeFirst();
-            FileTreeNode node = item.getValue();
-            if (node.isClassFile()) {
-                String path = node.getFullPath().replace('\\', '/');
-                if (path.equals(suffix) || path.endsWith("/" + suffix)) {
-                    return node;
-                }
-            }
-            queue.addAll(item.getChildren());
-        }
-        return null;
-    }
-
-    private Tab createLoadingTab(FileTreeNode node, DecompilerTypeEnum engine) {
-        ProgressIndicator indicator = new ProgressIndicator();
-        indicator.setMaxSize(28, 28);
-        Label title = new Label(
-                I18nUtil.getString("task.decompiling"));
-        title.setStyle("-fx-text-fill: #d4d4d4; -fx-font-size: 14px; -fx-font-weight: bold;");
-        Label detail = new Label(
-                I18nUtil.getString("tab.decompiling.message", node.getFullPath()));
-        detail.setWrapText(true);
-        detail.setStyle("-fx-text-fill: #9aa7b0; -fx-font-size: 12px;");
-        javafx.scene.layout.VBox content = new javafx.scene.layout.VBox(10, indicator, title, detail);
-        content.setAlignment(javafx.geometry.Pos.CENTER);
-        content.setPadding(new javafx.geometry.Insets(24));
-        content.setStyle("-fx-background-color: #1e1e1e;");
-        Tab tab = new Tab(className(node) + " [" + engine.name() + "]");
-        tab.setContent(content);
-        return tab;
-    }
-
-    private boolean replaceLoadingTab(TabPane codeTabPane, Tab loadingTab, CodeEditorTab codeTab) {
-        if (codeTabPane == null || loadingTab == null || codeTab == null) {
-            return false;
-        }
-        int index = codeTabPane.getTabs().indexOf(loadingTab);
-        if (index < 0) {
-            return false;
-        }
-        loadingTab.setOnClosed(null);
-        codeTabPane.getTabs().set(index, codeTab);
-        clearCurrentLoadingTab(loadingTab);
-        return true;
-    }
-
-    private void removeLoadingTab(TabPane codeTabPane, Tab loadingTab) {
-        if (codeTabPane == null || loadingTab == null) {
-            return;
-        }
-        loadingTab.setOnClosed(null);
-        codeTabPane.getTabs().remove(loadingTab);
-        clearCurrentLoadingTab(loadingTab);
-    }
-
-    private void removePendingTab(TabPane codeTabPane, CodeEditorTab pendingTab) {
-        if (codeTabPane == null || pendingTab == null) {
-            return;
-        }
-        pendingTab.setOnClosed(null);
-        if (!pendingTab.isSourceReady()) {
-            codeTabPane.getTabs().remove(pendingTab);
-        }
-        clearCurrentPendingTab(pendingTab);
-    }
-
-    private void clearCurrentLoadingTab(Tab loadingTab) {
+    void clearCurrentLoadingTab(Tab loadingTab) {
         if (currentLoadingTab == loadingTab) {
             currentLoadingTab = null;
         }
     }
 
-    private void clearCurrentPendingTab(CodeEditorTab pendingTab) {
+    void clearCurrentPendingTab(CodeEditorTab pendingTab) {
         if (currentPendingTab == pendingTab) {
             currentPendingTab = null;
         }
@@ -1086,13 +631,13 @@ public final class ClassTabOpener {
         return loadingCurrent && pendingCurrent;
     }
 
-    private void clearTaskIfCurrent(Tab loadingTab) {
+    void clearTaskIfCurrent(Tab loadingTab) {
         if (shouldClearTaskFor(loadingTab)) {
             statusBar.clearTask();
         }
     }
 
-    private boolean isRequestCurrent(long requestId, boolean guarded) {
+    boolean isRequestCurrent(long requestId, boolean guarded) {
         return isRequestCurrent(requestId, decompileGeneration, guarded);
     }
 
@@ -1131,7 +676,7 @@ public final class ClassTabOpener {
             return bytes;
         }
         String fullPath = node.getFullPath();
-        String internalName = fullPath.endsWith(".class") ? fullPath.substring(0, fullPath.length() - 6) : fullPath;
+        String internalName = ClassDecompilePipeline.internalNameOf(fullPath);
         bytes = workspaceIndexForBackground(workspace).getClassBytes(internalName);
         if (bytes != null) {
             return bytes;
@@ -1141,48 +686,6 @@ public final class ClassTabOpener {
             return Files.readAllBytes(new File(source, node.getFullPath()).toPath());
         }
         return null;
-    }
-
-    /** 绑定光标位置到状态栏(先移除旧监听器避免累积) */
-    private void bindCaretPosition(CodeEditorTab codeTab) {
-        // 移除旧的光标监听器(存储在 tab 的 userData 中)
-        Object oldListener = codeTab.getUserData();
-        if (oldListener instanceof javafx.beans.value.ChangeListener<?> cl) {
-            codeTab.getCodeArea().caretPositionProperty().removeListener(
-                    (javafx.beans.value.ChangeListener) cl);
-        }
-        javafx.beans.value.ChangeListener<jfx.incubator.scene.control.richtext.TextPos> listener =
-                (obs, oldPos, newPos) -> {
-                    if (newPos != null) {
-                        statusBar.setCursorPosition(newPos.index() + 1, newPos.offset() + 1);
-                    }
-                };
-        codeTab.setUserData(listener);
-        codeTab.getCodeArea().caretPositionProperty().addListener(listener);
-    }
-
-    /**
-     * 共享的反编译+缓存逻辑:委托给 ClassSourceService,与 MCP 使用同一套缓存与重命名语义.
-     */
-    private DecompileResult decompileWithCache(String internalName, DecompilerTypeEnum engine,
-                                               byte[] bytes, FileTreeNode node, Workspace workspace,
-                                               BooleanSupplier active) {
-        var result = sourceService.load(
-                new com.bingbaihanji.fxdecomplie.service.decompile.ClassSourceRequest(
-                        workspace, node.getFullPath(), bytes, engine, Map.of(), false, true,
-                        INTERACTIVE_TIMEOUT_SECONDS, active));
-        return new DecompileResult(result.sourceCode(), result.engine());
-    }
-
-    /** 强制重新反编译当前类,跳过 L2/L3 读取 成功后用新结果回填缓存 */
-    private DecompileResult decompileFresh(String internalName, DecompilerTypeEnum engine,
-                                           byte[] bytes, FileTreeNode node, Workspace workspace,
-                                           BooleanSupplier active) {
-        var result = sourceService.reload(
-                new com.bingbaihanji.fxdecomplie.service.decompile.ClassSourceRequest(
-                        workspace, node.getFullPath(), bytes, engine, Map.of(), false, true,
-                        INTERACTIVE_TIMEOUT_SECONDS, active));
-        return new DecompileResult(result.sourceCode(), result.engine());
     }
 
     private void notifyRenameStateChanged(Workspace workspace) {
@@ -1214,10 +717,6 @@ public final class ClassTabOpener {
             return workspace.getIndex();
         }
         return WorkspaceIndex.EMPTY;
-    }
-
-    /** 反编译结果,包含源码和实际使用的引擎 */
-    private record DecompileResult(String sourceCode, DecompilerTypeEnum engine) {
     }
 
 }
