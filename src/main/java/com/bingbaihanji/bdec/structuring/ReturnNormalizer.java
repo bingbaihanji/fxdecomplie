@@ -110,8 +110,9 @@ final class ReturnNormalizer {
                     // 只有简单值(常量,变量,转换)才包装为 return.
                     if (StatementUtils.isVoidExpr(e) || StatementUtils.isAssignExpr(e)
                             || e instanceof InvocationExpr
-                            || e instanceof FieldAccessExpr) {
-                        result.add(child); // 保留原样
+                            || e instanceof FieldAccessExpr
+                            || isVoidRet) {
+                        result.add(child); // 保留原样(void 方法中表达式语句不是返回值)
                     } else {
                         result.add(new ReturnStatement(boolLiteral(e, isBoolRet)));
                         addedReturn = true;
@@ -150,12 +151,12 @@ final class ReturnNormalizer {
             return new BlockStatement(result);
         }
         if (s instanceof ExpressionStatement es) {
+            if (isVoidRet) {
+                // void 方法:表达式语句(含结果被丢弃的非 void 调用)不是返回值
+                return new BlockStatement(List.of(s, new ReturnStatement(null)));
+            }
             if (StatementUtils.isVoidExpr(es.expression())
                     || StatementUtils.isAssignExpr(es.expression())) {
-                // 对 void 方法使用 return;(无值),否则追加合成 null/0/false return
-                if (isVoidRet) {
-                    return new BlockStatement(List.of(s, new ReturnStatement(null)));
-                }
                 return new BlockStatement(List.of(
                         s,
                         new ReturnStatement(isBoolRet

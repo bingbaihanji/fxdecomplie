@@ -28,15 +28,13 @@ public class SealedClassRewriter implements RewriteRule {
         // 转换为源码短名(如 "Circle")后交由 rewriteType 处理.
         // 嵌套子类须剥 $ 段(nestedSimpleName),否则 permits 输出二进制名
         // "Outer$Circle"(不可解析)而非短名.
-        List<String> permits = new ArrayList<>();
+        List<String> rawPermits = new ArrayList<>();
         if (context.classFile() != null) {
-            for (String internal : context.classFile().permittedSubclasses()) {
-                permits.add(TypeReferenceUtil.nestedSimpleName(internal));
-            }
+            rawPermits.addAll(context.classFile().permittedSubclasses());
         }
         List<TypeDeclaration> types = new ArrayList<>();
         for (TypeDeclaration td : unit.types()) {
-            types.add(rewriteType(td, unit.packageName(), context, permits));
+            types.add(rewriteType(td, unit.packageName(), context, rawPermits));
         }
         return new CompilationUnit(unit.packageName(), unit.imports(), types, unit.innerClassNames());
     }
@@ -57,10 +55,26 @@ public class SealedClassRewriter implements RewriteRule {
         boolean isSealed = (td.accessFlags() & AccessFlags.ACC_SEALED) != 0
                 || !permits.isEmpty();
         if (isSealed) {
-            return rewriteSealedType(td, permits);
+            List<String> rendered = new ArrayList<>();
+            for (String internal : permits) {
+                rendered.add(renderPermitName(internal, td.simpleName()));
+            }
+            return rewriteSealedType(td, rendered);
         }
         // 检查是否为密封父类的非密封子类
         return rewriteNonSealedType(td, pkg, context);
+    }
+
+    /** 渲染 permits 子类名: 声明于密封类型自身内部的嵌套子类须写成 Outer.Inner
+     *  (permits 子句作用域不包含类型体内部成员),其余用简单名. */
+    private static String renderPermitName(String internal, String sealedSimpleName) {
+        int slash = internal.lastIndexOf('/');
+        String last = slash >= 0 ? internal.substring(slash + 1) : internal;
+        if (last.startsWith(sealedSimpleName + "$")) {
+            return sealedSimpleName + "."
+                    + last.substring(sealedSimpleName.length() + 1).replace('$', '.');
+        }
+        return TypeReferenceUtil.nestedSimpleName(internal);
     }
 
     /**
@@ -141,10 +155,10 @@ public class SealedClassRewriter implements RewriteRule {
             // 优先使用反编译上下文的类加载器
             byte[] bytes = context.loadClassBytes(internalName);
             if (bytes == null) {
-                // 回退方案:尝试通过 JVM 反射获取
+                // 回退方案:非初始化反射读取密封标记,不触发目标类静态初始化
                 String className = internalName.replace('/', '.');
-                Class<?> c = Class.forName(className);
-                return c.isSealed();
+                Class<?> c = loadClassWithoutInit(className);
+                return c != null && c.isSealed();
             }
             var reader = new com.bingbaihanji.bdec.bytecode.parser.ClassFileReader();
             var model = reader.read(internalName, bytes);
@@ -152,8 +166,47 @@ public class SealedClassRewriter implements RewriteRule {
             // Java 22+:PermittedSubclasses 属性(无类标志位)
             return (model.accessFlags() & AccessFlags.ACC_SEALED) != 0
                     || !model.permittedSubclasses().isEmpty();
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             return false;
         }
+    }
+
+    /**
+     * 以非初始化方式反射加载类(只读取密封标记,不执行目标类静态初始化器).
+     *
+     * <p>{@link Class#forName(String)} 默认会初始化目标类;这里统一使用
+     * {@link Class#forName(String, boolean, ClassLoader)} 且 {@code initialize=false},
+     * 并按本类加载器、系统加载器、平台加载器、引导加载器依次回退.</p>
+     *
+     * @param className 二进制类名(点分)
+     * @return 加载到的类;所有候选类加载器都失败时返回 {@code null}
+     */
+    private static Class<?> loadClassWithoutInit(String className) {
+        ClassLoader own = SealedClassRewriter.class.getClassLoader();
+        ClassLoader[] candidates = {
+                own,
+                ClassLoader.getSystemClassLoader(),
+                ClassLoader.getPlatformClassLoader(),
+                null
+        };
+        for (int i = 0; i < candidates.length; i++) {
+            ClassLoader loader = candidates[i];
+            boolean alreadyTried = false;
+            for (int j = 0; j < i; j++) {
+                if (candidates[j] == loader) {
+                    alreadyTried = true;
+                    break;
+                }
+            }
+            if (alreadyTried) {
+                continue;
+            }
+            try {
+                return Class.forName(className, false, loader);
+            } catch (Exception | LinkageError ignored) {
+                // 当前类加载器不可见或加载失败,继续尝试下一个候选类加载器
+            }
+        }
+        return null;
     }
 }

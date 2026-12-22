@@ -265,7 +265,17 @@ public final class SynchronizedRecognizer {
     /** 将监视器对象 Value 转换为可读的描述字符串 */
     private String describeMonitor(Value v) {
         if (v instanceof Variable var) {
-            return var.slot() == 0 ? "this" : "var" + var.slot();
+            // 仅 slot0/version0 是 this 参数;静态方法中 slot0 的后续版本是
+            // 监视器副本临时变量(如 static synchronized(lock) 的 astore_0),不能当 this.
+            if (var.slot() == 0 && var.version() == 0) {
+                return "this";
+            }
+            return var.name();
+        }
+        if (v instanceof com.bingbaihanji.bdec.ir.InstructionRef ref
+                && ref.instruction().opcode() == IrOpcode.FIELD_LOAD
+                && ref.instruction().nameHint() != null) {
+            return ref.instruction().nameHint();
         }
         // 类字面量监视器:synchronized (SomeClass.class) 的 MONITOR_ENTER
         // 操作数是携带类名 String 值的 CONST,渲染为 SomeClass.class.

@@ -41,4 +41,7 @@ public enum SemanticTag {
     /** 源自 invokedynamic 字节码的 INVOKE IR 指令.
      *  下游遍历可用此标签生成 lambda 表达式或方法引用. */
     INDY,
+
+    /** 方法调用的 boolean 参数下标列表(逗号分隔,字符串),供实参布尔字面量转换 */
+    BOOLEAN_ARGS,
 }

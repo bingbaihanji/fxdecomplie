@@ -58,7 +58,7 @@ public final class IrBuilder {
     private MethodModel currentMethod = null;
 
     /** 来自类文件的引导方法列表,用于 invokedynamic 的解析. */
-    private List<BootstrapMethodEntry> currentBootstrapMethods = Collections.emptyList();
+    private List<BootstrapMethodEntry> currentBootstrapMethods = java.util.Collections.emptyList();
 
     /**
      * 当前被反编译的类(可为 null).用于泛型返回推断:类自身方法
@@ -489,6 +489,27 @@ public final class IrBuilder {
 
     // ── 栈操作 ─────────────────────────────────────────────────────
 
+    /** 判断两个栈值是否表示同一个值(用于消除冗余栈 PHI). */
+    private static boolean sameStackValue(Value a, Value b) {
+        if (a == b) {
+            return true;
+        }
+        if (a == null || b == null) {
+            return false;
+        }
+        if (a instanceof Variable va && b instanceof Variable vb) {
+            return va.slot() == vb.slot() && va.version() == vb.version();
+        }
+        if (a instanceof ConstantValue ca && b instanceof ConstantValue cb) {
+            return java.util.Objects.equals(ca.value(), cb.value())
+                    && java.util.Objects.equals(ca.type(), cb.type());
+        }
+        if (a instanceof InstructionRef ra && b instanceof InstructionRef rb) {
+            return ra.instruction() == rb.instruction();
+        }
+        return a.equals(b);
+    }
+
     /**
      * 合并一个基本块所有前驱的帧状态.
      *
@@ -602,7 +623,21 @@ public final class IrBuilder {
                 }
                 for (int si = 0; si < depth; si++) {
                     List<Value> phiOps = slotValues.get(si);
-                    JavaType phiType = phiOps.get(0).type();
+                    Value first = phiOps.get(0);
+                    boolean allSame = true;
+                    for (int k = 1; k < phiOps.size(); k++) {
+                        if (!sameStackValue(first, phiOps.get(k))) {
+                            allSame = false;
+                            break;
+                        }
+                    }
+                    if (allSame) {
+                        // 所有前驱的栈值相同(如 DUP 后跨分支的 NEW 引用或同一变量),
+                        // 无需 PHI;生成冗余 PHI 会被下游误解析为三元表达式.
+                        phiStack.addLast(first);
+                        continue;
+                    }
+                    JavaType phiType = first.type();
                     IrInstruction phi = new IrInstruction(nextId(), IrOpcode.PHI,
                             phiType, phiOps, -1, block.id());
                     instructions.add(phi);
@@ -1241,9 +1276,21 @@ public final class IrBuilder {
                             Value[] locals) {
         int idx = varIndex(insn, Opcode.IINC);
         int incr = insn.rawOperands().size() > 1 ? insn.rawOperands().get(1) : 0;
-        // IINC读取当前值并写入新值——创建新版本变量
-        Variable readVar = VariableFactory.lookupReadVar(variables, idx, JavaType.INT, offset, currentMethod);
+        // IINC读写同一局部槽位:读取当前块入口 locals 中的值(而非按全局
+        // 最新版本查找——分支出块按非字节码序处理时,同槽不同分支的变量
+        // 会串味,把 p++ 误关联到 i 的旧版本).
+        Value curVal = idx < locals.length ? locals[idx] : null;
+        Variable readVar = curVal instanceof Variable lv
+                ? lv : VariableFactory.lookupReadVar(variables, idx, JavaType.INT, offset, currentMethod);
+        // 自增写回的是同一逻辑变量的新版本,名称/泛型须继承 readVar
+        // (不能按 offset 重新查 LVT,否则槽位复用/分支乱序会得到别的名字).
         Variable writeVar = VariableFactory.createWriteVar(variables, idx, JavaType.INT, offset, currentMethod);
+        if (readVar != null) {
+            writeVar.setName(readVar.name());
+            if (readVar.genericType() != null) {
+                writeVar.setGenericType(readVar.genericType());
+            }
+        }
         // 更新locals数组以便同一块内后续LOAD看到新版本
         if (idx < locals.length) {
             locals[idx] = writeVar;
@@ -1533,6 +1580,19 @@ public final class IrBuilder {
                             declaringClass, recvType);
                     pendingGenericParams = boundParams != null
                             ? java.util.Arrays.asList(boundParams) : null;
+                } else if (declaringClass.startsWith("java/")
+                        || declaringClass.startsWith("javax/")) {
+                    // JDK 实例方法的参数泛型绑定:如 List<T>.add(T) 的 T 经
+                    // 接收者 List<T> 绑定为 T,实参擦除为 WorldObject 时
+                    // ExprTranslator 插入 (T) 强转.
+                    JavaType[] gp = GenericMethodResolver.genericParamTypes(
+                            declaringClass, methodName, paramTypes);
+                    if (gp != null) {
+                        JavaType[] boundParams = GenericMethodResolver.bindParamsToReceiver(
+                                gp, null, declaringClass, recvType);
+                        pendingGenericParams = boundParams != null
+                                ? java.util.Arrays.asList(boundParams) : null;
+                    }
                 }
             }
         } else {
@@ -1540,8 +1600,24 @@ public final class IrBuilder {
                     returnType, paramTypes, args);
         }
 
+        // 记录 boolean 参数位置:实参中的 int 0/1(如 cond ? 0 : 1)翻译后需转为布尔字面量.
+        StringBuilder boolArgs = new StringBuilder();
+        if (paramTypes != null) {
+            for (int p = 0; p < paramTypes.length && p < args.size(); p++) {
+                if (paramTypes[p].kind() == TypeKind.BOOLEAN) {
+                    if (boolArgs.length() > 0) {
+                        boolArgs.append(',');
+                    }
+                    boolArgs.append(p);
+                }
+            }
+        }
         IrInstruction inv = IrInstruction.invoke(nextId(), receiver, args, returnType,
                 offset, blockId, methodName);
+        if (boolArgs.length() > 0) {
+            inv.addAnnotation(SemanticAnnotation.of(SemanticTag.BOOLEAN_ARGS,
+                    SemanticAnnotation.KEY_BOOLEAN_ARGS, boolArgs.toString()));
+        }
         if (pendingGenericParams != null) {
             inv.setGenericParamTypes(pendingGenericParams);
         }
@@ -1622,7 +1698,7 @@ public final class IrBuilder {
                 offset, blockId, methodName);
 
         // 解析引导方法信息,供下游检测lambda vs 方法引用
-        Map<String, Object> annotProps = new java.util.LinkedHashMap<>();
+        java.util.Map<String, Object> annotProps = new java.util.LinkedHashMap<>();
         annotProps.put("bootstrapIdx", bootstrapIdx);
         annotProps.put("indyName", methodName);
         annotProps.put("descriptor", descriptor);
@@ -1788,6 +1864,17 @@ public final class IrBuilder {
                 && "java/lang/Object".equals(elementType.internalName())
                 && arr.type().kind() == TypeKind.ARRAY) {
             effectiveElement = JavaType.elementOf(arr.type());
+        } else if (elementType.kind() == TypeKind.INT
+                && arr.type() != null && arr.type().kind() == TypeKind.ARRAY) {
+            // BALOAD 可能读取 boolean[]/byte[], SALOAD/CHAR 等;以数组操作数的
+            // 真实元素类型为准,避免 boolean[] 元素被当作 int 导致后续比较输出 0/1.
+            JavaType elem = JavaType.elementOf(arr.type());
+            if (elem != null && (elem.kind() == TypeKind.BOOLEAN
+                    || elem.kind() == TypeKind.BYTE
+                    || elem.kind() == TypeKind.SHORT
+                    || elem.kind() == TypeKind.CHAR)) {
+                effectiveElement = elem;
+            }
         }
         IrInstruction al = new IrInstruction(nextId(), IrOpcode.ARRAY_LOAD,
                 effectiveElement, List.of(arr, index), offset, blockId, opcode, null);

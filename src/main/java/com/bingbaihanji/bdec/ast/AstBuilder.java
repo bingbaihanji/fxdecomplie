@@ -82,8 +82,8 @@ public class AstBuilder {
      *                     或 {@code TypeText.render})
      */
     public static void collectIrTypeImports(
-            List<com.bingbaihanji.bdec.ir.IrInstruction> instructions,
-            java.util.function.Consumer<JavaType> collector) {
+            java.util.List<com.bingbaihanji.bdec.ir.IrInstruction> instructions,
+            java.util.function.Consumer<com.bingbaihanji.bdec.type.JavaType> collector) {
         if (instructions == null) {
             return;
         }
@@ -94,7 +94,7 @@ public class AstBuilder {
                     String declClass = ann.getString(
                             com.bingbaihanji.bdec.semantic.SemanticAnnotation.KEY_DECLARING_CLASS);
                     if (declClass != null) {
-                        collector.accept(JavaType.classType(declClass));
+                        collector.accept(com.bingbaihanji.bdec.type.JavaType.classType(declClass));
                     }
                 }
                 if (ann.is(com.bingbaihanji.bdec.semantic.SemanticTag.INDY)) {
@@ -104,7 +104,7 @@ public class AstBuilder {
                     collector.accept(insn.resultType());
                     String implOwner = ann.getString("implOwner");
                     if (implOwner != null) {
-                        collector.accept(JavaType.classType(implOwner));
+                        collector.accept(com.bingbaihanji.bdec.type.JavaType.classType(implOwner));
                     }
                 }
             }
@@ -119,7 +119,18 @@ public class AstBuilder {
             // INSTANCE_OF指令:从nameHint提取目标类型
             if (insn.opcode() == com.bingbaihanji.bdec.ir.IrOpcode.INSTANCE_OF
                     && insn.nameHint() != null) {
-                collector.accept(JavaType.classType(insn.nameHint()));
+                collector.accept(com.bingbaihanji.bdec.type.JavaType.classType(insn.nameHint()));
+            }
+            // 类字面量 CONST(如 SomeClass.class):操作数携带内部名,须收集 import,
+            // 否则 lowercase 类名(如 opencv_imgproc)输出短名却无 import.
+            if (insn.opcode() == com.bingbaihanji.bdec.ir.IrOpcode.CONST
+                    && !insn.operands().isEmpty()
+                    && insn.operands().getFirst() instanceof com.bingbaihanji.bdec.ir.ConstantValue cv
+                    && cv.value() instanceof String className
+                    && cv.type() != null
+                    && "java/lang/Class".equals(cv.type().internalName())
+                    && !className.startsWith("[")) {
+                collector.accept(com.bingbaihanji.bdec.type.JavaType.classType(className));
             }
             // Iterator模式:当调用iterator()/hasNext()/next()时,添加Iterator导入
             if (insn.opcode() == com.bingbaihanji.bdec.ir.IrOpcode.INVOKE
@@ -127,13 +138,13 @@ public class AstBuilder {
                 String mName = insn.nameHint();
                 if ("iterator".equals(mName) || "hasNext".equals(mName)
                         || "next".equals(mName)) {
-                    collector.accept(JavaType.classType("java/util/Iterator"));
+                    collector.accept(com.bingbaihanji.bdec.type.JavaType.classType("java/util/Iterator"));
                 }
                 // Map.entry() 调用需要 Map.Entry 的导入
                 if ("entry".equals(mName) && insn.resultType() != null
                         && insn.resultType().internalName() != null
                         && insn.resultType().internalName().contains("Map$Entry")) {
-                    collector.accept(JavaType.classType("java/util/Map$Entry"));
+                    collector.accept(com.bingbaihanji.bdec.type.JavaType.classType("java/util/Map$Entry"));
                 }
             }
         }
@@ -149,11 +160,11 @@ public class AstBuilder {
      * 的数组自身注解落 {@code []}(数组本身).按元素根路径匹配才能只剔除
      * 声明副本,保留 {@code int @A []} 这类有意双写的数组注解.</p>
      */
-    private static List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>
-    elementRootPath(JavaType type) {
+    private static java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>
+    elementRootPath(com.bingbaihanji.bdec.type.JavaType type) {
         int dims = type != null && type.kind() == com.bingbaihanji.bdec.type.TypeKind.ARRAY
                 ? type.arrayDimensions() : 0;
-        List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> path
+        java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> path
                 = new ArrayList<>(dims);
         for (int d = 0; d < dims; d++) {
             path.add(new com.bingbaihanji.bdec.bytecode.model.TypePathElement(
@@ -178,17 +189,17 @@ public class AstBuilder {
      * @param elementRoot 该成员类型元素根路径
      * @return 剔除重复后的类型注解条目列表
      */
-    private static List<com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry>
+    private static java.util.List<com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry>
     stripDeclarationDupes(
-            List<com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry> entries,
+            java.util.List<com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry> entries,
             int targetType, int targetIdx,
-            List<com.bingbaihanji.bdec.bytecode.model.AnnotationEntry> declAnns,
-            List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> elementRoot) {
+            java.util.List<com.bingbaihanji.bdec.bytecode.model.AnnotationEntry> declAnns,
+            java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> elementRoot) {
         if (entries == null || entries.isEmpty()
                 || declAnns == null || declAnns.isEmpty()) {
             return entries;
         }
-        List<com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry> result
+        java.util.List<com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry> result
                 = new ArrayList<>(entries.size());
         for (var e : entries) {
             if (e.targetType() == targetType
@@ -200,13 +211,18 @@ public class AstBuilder {
             }
             result.add(e);
         }
-        return result.isEmpty() ? List.of() : result;
+        return result.isEmpty() ? java.util.List.of() : result;
     }
 
-    /** 桥接方法是否冗余:ACC_BRIDGE 且存在同名的非桥接真实实现(同擦除参数). */
+    /** 桥接方法是否冗余:ACC_BRIDGE 且(ACC_SYNTHETIC 或存在同名的非桥接真实实现). */
     private static boolean isRedundantBridge(MethodModel method, List<MethodModel> all) {
         if ((method.accessFlags() & AccessFlags.ACC_BRIDGE) == 0) {
             return false;
+        }
+        // javac 生成的泛型/协变桥接方法带 ACC_SYNTHETIC,源码从不声明;
+        // 输出会与真实实现形成名称冲突(如匿名 ListCell 的 updateItem(Object,boolean)).
+        if ((method.accessFlags() & AccessFlags.ACC_SYNTHETIC) != 0) {
+            return true;
         }
         String params = erasedParams(method.descriptor());
         for (MethodModel other : all) {
@@ -226,28 +242,6 @@ public class AstBuilder {
         int close = descriptor.indexOf(')');
         return close < 0 ? descriptor : descriptor.substring(1, close);
     }
-
-    // 判断签名类型是否为隐式父类 java/lang/Object
-    private static boolean isJavaLangObject(JavaType type) {
-        return type != null && "java/lang/Object".equals(type.internalName());
-    }
-
-    // 在类签名的接口区段按内部名称定位接口类型,保留其泛型实参
-    private static JavaType findSignatureInterface(JavaType[] signatures, int from,
-                                                   String internalName) {
-        if (signatures == null || internalName == null) {
-            return null;
-        }
-        for (int i = Math.max(from, 0); i < signatures.length; i++) {
-            JavaType candidate = signatures[i];
-            if (candidate != null && internalName.equals(candidate.internalName())) {
-                return candidate;
-            }
-        }
-        return null;
-    }
-
-    // ── 注解渲染 ──
 
     /**
      * 从方法体的IR指令中收集类型引用,用于生成import语句.
@@ -326,11 +320,11 @@ public class AstBuilder {
         java.util.Map<Integer, String> classTypeParamAnns = new java.util.HashMap<>();
         List<String> superAnns = new ArrayList<>();
         java.util.Map<Integer, String> interfaceAnnsByIndex = new java.util.HashMap<>();
-        java.util.Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
-                List<String>> superTypeArgAnns = new java.util.LinkedHashMap<>();
+        java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+                java.util.List<String>> superTypeArgAnns = new java.util.LinkedHashMap<>();
         java.util.Map<Integer,
-                java.util.Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
-                        List<String>>> interfaceTypeArgAnnsByIndex =
+                java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+                        java.util.List<String>>> interfaceTypeArgAnnsByIndex =
                 new java.util.HashMap<>();
         for (var ta : classFile.typeAnnotations()) {
             if (ta.targetType() == 0x00 && ta.targetInfo().length > 0
@@ -361,8 +355,8 @@ public class AstBuilder {
                 // 按完整路径缓存.其他 kind 的路径维持现状丢弃.
                 String rendered = renderAnnotation(ta.annotation());
                 collectAnnotationImports(ta.annotation(), imports, simpleName);
-                java.util.Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
-                        List<String>> target;
+                java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+                        java.util.List<String>> target;
                 if (ta.targetInfo().length == 0 || ta.targetInfo()[0] == 65535) {
                     target = superTypeArgAnns;
                 } else if (ta.targetInfo()[0] < classFile.interfaceInternalNames().size()) {
@@ -371,7 +365,7 @@ public class AstBuilder {
                 } else {
                     continue;
                 }
-                target.computeIfAbsent(ta.typePath(), k -> new ArrayList<>())
+                target.computeIfAbsent(ta.typePath(), k -> new java.util.ArrayList<>())
                         .add(rendered);
             }
         }
@@ -414,7 +408,7 @@ public class AstBuilder {
             // $assertionsDisabled是JVM合成的断言标志字段,给它一个默认值false,
             // 因为其静态初始化器赋值已被移除(JVM内部机制)
             if (init == null && "$assertionsDisabled".equals(field.name())) {
-                init = new LitExpr(false, JavaType.BOOLEAN);
+                init = new com.bingbaihanji.bdec.ast.expr.LitExpr(false, JavaType.BOOLEAN);
             }
             // 字段上的注解(RuntimeVisibleAnnotations).record 组件字段以 Record
             // 属性组件的注解为准(权威源);其余字段用 backing 字段注解.
@@ -431,7 +425,7 @@ public class AstBuilder {
             }
             // 字段类型上的 JSR-308 类型注解(RuntimeVisibleTypeAnnotations).
             // stripDeclarationDupes:剔除 javac 对"声明目标+TYPE_USE"双发射的类型副本
-            java.util.Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+            java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
                     List<String>> fieldTypeAnns = buildTypeAnnotationMap(
                     stripDeclarationDupes(field.typeAnnotations(),
                             com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry.TARGET_FIELD,
@@ -578,14 +572,14 @@ public class AstBuilder {
             // JSR-308 类型注解(RuntimeVisibleTypeAnnotations):
             // 返回类型(0x14),形式参数类型(0x16,按参数下标对齐),throws 类型(0x17)
             var typeAnns = method.typeAnnotations();
-            java.util.Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+            java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
                     List<String>> retTypeAnns = buildTypeAnnotationMap(
                     stripDeclarationDupes(typeAnns,
                             com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry.TARGET_METHOD_RETURN,
                             -1, method.annotations(), elementRootPath(returnType)),
                     com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry.TARGET_METHOD_RETURN,
                     -1, imports, simpleName);
-            List<java.util.Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+            java.util.List<java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
                     List<String>>> paramTypeAnns = new ArrayList<>();
             for (int pi = 0; pi < paramTypes.length; pi++) {
                 // 参数声明注解按尾部对齐(枚举构造器前导合成参数,内部类 this$0),
@@ -606,15 +600,15 @@ public class AstBuilder {
                         com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry.TARGET_FORMAL_PARAMETER,
                         pi, imports, simpleName));
             }
-            List<java.util.Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+            java.util.List<java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
                     List<String>>> throwsTypeAnns = new ArrayList<>();
             for (int ti = 0; ti < throwsTypes.size(); ti++) {
                 throwsTypeAnns.add(buildTypeAnnotationMap(typeAnns,
                         com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry.TARGET_THROWS,
                         ti, imports, simpleName));
             }
-            TypeAnnotationSet tas =
-                    new TypeAnnotationSet(
+            com.bingbaihanji.bdec.ast.TypeAnnotationSet tas =
+                    new com.bingbaihanji.bdec.ast.TypeAnnotationSet(
                             retTypeAnns, List.copyOf(paramTypeAnns), List.copyOf(throwsTypeAnns));
 
             // 类型参数声明注解(0x01)在签名替换完成后预置
@@ -709,8 +703,8 @@ public class AstBuilder {
                 && (!isInterfaceType || isJavaLangObject(superAndInterfaces[0])) ? 1 : 0;
         for (String ifName : classFile.interfaceInternalNames()) {
             String ifAnn = interfaceAnnsByIndex.get(rawInterfaceIdx);
-            java.util.Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
-                    List<String>> ifTypeArgAnns =
+            java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+                    java.util.List<String>> ifTypeArgAnns =
                     interfaceTypeArgAnnsByIndex.get(rawInterfaceIdx);
             rawInterfaceIdx++;
             if (isAnnotationType && "java/lang/annotation/Annotation".equals(ifName)) {
@@ -773,22 +767,46 @@ public class AstBuilder {
         // ExpressionEmitter.typeName() 能将其解析为文件内的简单名称.
         // 先于 import 过滤构建,以便剔除本编译单元自身嵌套类的 import.
         java.util.Map<String, String> innerNames = new java.util.HashMap<>();
+        java.util.Set<String> conflictingNestedFqns = new java.util.HashSet<>();
+        // 统计可友好命名的嵌套类型的简单名出现次数:多个不同嵌套类共享同一简单名
+        // (如 DrawingSettingsDialog$SettingsResult 与 LineStyleSettingsDialog$SettingsResult)
+        // 时不能都映射为简单名,否则渲染冲突 import/歧义引用;非本编译单元自身的
+        // 冲突项退化为 Outer.Inner 限定短名.
+        java.util.Map<String, Integer> friendlyCount = new java.util.HashMap<>();
         for (var ice : classFile.innerClasses()) {
             if (ice.innerClass() == null) {
                 continue;
             }
             String rawSimple = simpleName(ice.innerClass());
+            if (ice.simpleName() != null && !ice.simpleName().isEmpty()
+                    && !rawSimple.equals(ice.simpleName())) {
+                friendlyCount.merge(ice.simpleName(), 1, Integer::sum);
+            }
+        }
+        for (var ice : classFile.innerClasses()) {
+            if (ice.innerClass() == null) {
+                continue;
+            }
+            String outer = ice.outerClass();
+            boolean ownNested = (outer != null && outer.equals(classFile.internalName()))
+                    || ice.innerClass().startsWith(classFile.internalName() + "$");
+            String rawSimple = simpleName(ice.innerClass());
             if (ice.simpleName() != null && !ice.simpleName().isEmpty()) {
                 // 命名内部类(成员/局部):使用友好名称
                 if (!rawSimple.equals(ice.simpleName())) {
-                    innerNames.put(rawSimple, ice.simpleName());
+                    boolean conflict = friendlyCount.getOrDefault(ice.simpleName(), 0) > 1;
+                    if (!conflict || ownNested) {
+                        innerNames.put(rawSimple, ice.simpleName());
+                    } else {
+                        conflictingNestedFqns.add(ice.innerClass().replace('/', '.').replace('$', '.'));
+                    }
                 }
-            } else if (ClassNames.isAnonymousClassName(rawSimple)) {
+            } else if (ownNested && ClassNames.isAnonymousClassName(rawSimple)) {
                 // 匿名类:键和值均为字节码名称,确保简单名称引用
                 innerNames.put(rawSimple, rawSimple);
             }
         }
-        Set<String> innerFriendly = new java.util.HashSet<>(innerNames.values());
+        java.util.Set<String> innerFriendly = new java.util.HashSet<>(innerNames.values());
 
         // 构建import列表(过滤java.lang.*,同包类型和自身嵌套类)
         List<String> importList = new ArrayList<>();
@@ -807,6 +825,10 @@ public class AstBuilder {
             if (impPkg.equals(pkg)) {
                 continue; // 同包类型无需导入
             }
+            // 简单名冲突的嵌套类型已在渲染层退化为 Outer.Inner,移除其歧义 import.
+            if (conflictingNestedFqns.contains(imp)) {
+                continue;
+            }
             // 剔除本编译单元自身嵌套类的 import(如 InnerAccess.Inner——
             // Inner 是 InnerAccess 的成员,同文件内声明,无需也无法导入)
             int lastDot = imp.lastIndexOf('.');
@@ -820,6 +842,8 @@ public class AstBuilder {
 
         return new CompilationUnit(pkg, importList, List.of(td), innerNames);
     }
+
+    // ── 注解渲染 ──
 
     /**
      * 构建方法的参数名列表.
@@ -865,6 +889,26 @@ public class AstBuilder {
         return idx > 0 ? internalName.substring(0, idx).replace('/', '.') : "";
     }
 
+    // 判断签名类型是否为隐式父类 java/lang/Object
+    private static boolean isJavaLangObject(JavaType type) {
+        return type != null && "java/lang/Object".equals(type.internalName());
+    }
+
+    // 在类签名的接口区段按内部名称定位接口类型,保留其泛型实参
+    private static JavaType findSignatureInterface(JavaType[] signatures, int from,
+                                                   String internalName) {
+        if (signatures == null || internalName == null) {
+            return null;
+        }
+        for (int i = Math.max(from, 0); i < signatures.length; i++) {
+            JavaType candidate = signatures[i];
+            if (candidate != null && internalName.equals(candidate.internalName())) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
     /**
      * 解析字段的常量初始值,将其包装为字面量表达式.
      *
@@ -878,6 +922,11 @@ public class AstBuilder {
         }
         if (cv instanceof String s) {
             return new LitExpr(s, JavaType.classType("java/lang/String"));
+        }
+        if (cv instanceof Number n && field.type() != null
+                && field.type().kind() == com.bingbaihanji.bdec.type.TypeKind.BOOLEAN) {
+            // boolean 常量在 class 文件中以 Integer 0/1 存储(ConstantValue 属性)
+            return new LitExpr(n.intValue() != 0, JavaType.BOOLEAN);
         }
         if (cv instanceof Number || cv instanceof Boolean || cv instanceof Character) {
             return new LitExpr(cv, field.type());
@@ -893,14 +942,14 @@ public class AstBuilder {
      * @param targetIdx  带下标目标的索引(参数下标,throws 下标),无下标目标传 -1
      * @return 类型路径 → 渲染后注解行列表的映射
      */
-    private java.util.Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+    private java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
             List<String>> buildTypeAnnotationMap(
-            List<com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry> entries,
-            int targetType, int targetIdx, Set<String> imports, String simpleName) {
+            java.util.List<com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry> entries,
+            int targetType, int targetIdx, java.util.Set<String> imports, String simpleName) {
         if (entries == null || entries.isEmpty()) {
             return java.util.Map.of();
         }
-        java.util.Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+        java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
                 List<String>> map = new java.util.LinkedHashMap<>();
         for (var e : entries) {
             if (e.targetType() != targetType) {
@@ -931,14 +980,14 @@ public class AstBuilder {
     /** 收集注解引用的类型以生成 import */
     private void collectAnnotationImports(
             com.bingbaihanji.bdec.bytecode.model.AnnotationEntry ann,
-            Set<String> imports, String simpleName) {
+            java.util.Set<String> imports, String simpleName) {
         TypeReferenceUtil.collectImport(JavaType.classType(ann.typeName()), imports, simpleName);
         for (var pair : ann.pairs()) {
             collectAnnotationValueImports(pair.value(), imports, simpleName);
         }
     }
 
-    private void collectAnnotationValueImports(Object v, Set<String> imports,
+    private void collectAnnotationValueImports(Object v, java.util.Set<String> imports,
                                                String simpleName) {
         switch (v) {
             case com.bingbaihanji.bdec.bytecode.model.AnnotationEntry.EnumValue ev ->
@@ -947,7 +996,7 @@ public class AstBuilder {
                     TypeReferenceUtil.collectImport(JavaType.classType(cv.internalName()), imports, simpleName);
             case com.bingbaihanji.bdec.bytecode.model.AnnotationEntry nested ->
                     collectAnnotationImports(nested, imports, simpleName);
-            case List<?> list -> list.forEach(
+            case java.util.List<?> list -> list.forEach(
                     e -> collectAnnotationValueImports(e, imports, simpleName));
             default -> {
             }

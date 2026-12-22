@@ -200,18 +200,8 @@ public final class BranchAnalyzer {
      */
     private boolean branchJoins(BasicBlock start, BasicBlock joinTarget,
                                 BasicBlock stop, ControlFlowGraph graph) {
-        if (start == joinTarget || joinTarget == null || start == stop) {
-            return false;
-        }
-        Set<BasicBlock> region = collectBranch(start, stop, graph);
-        for (BasicBlock rb : region) {
-            for (var e : graph.outgoingOf(rb)) {
-                if (e.kind() != EdgeKind.EXCEPTION && e.target() == joinTarget) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        // 与 IfTranslator.detectIfHeader 共用同一判定,避免两份实现漂移.
+        return IfTranslator.branchJoins(start, joinTarget, stop, graph);
     }
 
     /**

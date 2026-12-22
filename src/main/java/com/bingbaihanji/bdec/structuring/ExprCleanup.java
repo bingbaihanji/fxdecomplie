@@ -33,7 +33,7 @@ public final class ExprCleanup {
      * 按类型路径分组为渲染行映射.
      * 注解类型名取简单名(与声明点同包/已导入假设一致).
      */
-    public static java.util.Map<List<TypePathElement>,
+    public static java.util.Map<java.util.List<TypePathElement>,
             List<String>> renderVarTypeAnnotations(Variable v) {
         if (v.typeAnnotations() == null || v.typeAnnotations().isEmpty()) {
             return java.util.Map.of();
@@ -84,6 +84,24 @@ public final class ExprCleanup {
         }
         // 注意:不含 VarExpr——引用 int 变量的复制会误标为 boolean.
         return false;
+    }
+
+    /** 将布尔上下文中的整型 0/1 字面量(含三元分支)转换为布尔字面量. */
+    public static Expression coerceBooleanLiterals(Expression e) {
+        if (e instanceof LitExpr lit && lit.value() instanceof Integer i) {
+            if (i == 0 || i == 1) {
+                return new LitExpr(i != 0, JavaType.BOOLEAN);
+            }
+            return e;
+        }
+        if (e instanceof CondExpr c) {
+            Expression t = coerceBooleanLiterals(c.trueExpr());
+            Expression f = coerceBooleanLiterals(c.falseExpr());
+            if (t != c.trueExpr() || f != c.falseExpr()) {
+                return new CondExpr(c.condition(), t, f);
+            }
+        }
+        return e;
     }
 
     /** 检测复合赋值:x = x OP y → x OP= y,返回 OP 或 null. */
@@ -259,7 +277,7 @@ public final class ExprCleanup {
     }
 
     /** 两个类型是否完全相同(逐层比较 kind/internalName/泛型实参). */
-    private static boolean sameType(JavaType a, JavaType b) {
+    static boolean sameType(JavaType a, JavaType b) {
         if (a == null || b == null || a.kind() != b.kind()) {
             return false;
         }

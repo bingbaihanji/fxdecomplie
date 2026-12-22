@@ -18,6 +18,7 @@ import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
 import com.bingbaihanji.bdec.ast.stmt.IfStatement;
 import com.bingbaihanji.bdec.ast.stmt.MethodDeclaration;
 import com.bingbaihanji.bdec.ast.stmt.Statement;
+import com.bingbaihanji.bdec.ast.stmt.VariableDeclaration;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -81,6 +82,37 @@ public class PatternMatchRewriter implements RewriteRule {
                     rewriteStatement(i.thenBranch()),
                     i.elseBranch() != null ? rewriteStatement(i.elseBranch()) : null);
         }
+        if (s instanceof com.bingbaihanji.bdec.ast.stmt.LoopStatement l) {
+            return withLoopBody(l, rewriteStatement(l.body()));
+        }
+        if (s instanceof com.bingbaihanji.bdec.ast.stmt.TryStatement t) {
+            List<com.bingbaihanji.bdec.ast.stmt.TryStatement.CatchClause> catches = new ArrayList<>();
+            for (var cc : t.catchClauses()) {
+                catches.add(new com.bingbaihanji.bdec.ast.stmt.TryStatement.CatchClause(
+                        cc.exceptionType(), cc.varName(), rewriteStatement(cc.body())));
+            }
+            return new com.bingbaihanji.bdec.ast.stmt.TryStatement(
+                    rewriteStatement(t.tryBody()), catches,
+                    t.finallyBody() != null ? rewriteStatement(t.finallyBody()) : null,
+                    t.resources());
+        }
+        if (s instanceof com.bingbaihanji.bdec.ast.stmt.SwitchStatement sw) {
+            List<com.bingbaihanji.bdec.ast.stmt.SwitchStatement.CaseGroup> cases = new ArrayList<>();
+            for (var cg : sw.cases()) {
+                List<Statement> body = new ArrayList<>();
+                for (Statement cs : cg.body()) {
+                    body.add(rewriteStatement(cs));
+                }
+                cases.add(new com.bingbaihanji.bdec.ast.stmt.SwitchStatement.CaseGroup(
+                        cg.labels(), body, cg.isDefault()));
+            }
+            return new com.bingbaihanji.bdec.ast.stmt.SwitchStatement(
+                    sw.discriminant(), cases, sw.isExpression());
+        }
+        if (s instanceof com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement sync) {
+            return new com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement(
+                    sync.monitorObject(), rewriteStatement(sync.body()));
+        }
         return s;
     }
 
@@ -98,6 +130,13 @@ public class PatternMatchRewriter implements RewriteRule {
             Statement s = stmts.get(i);
             if (!(s instanceof IfStatement ifStmt)) {
                 continue;
+            }
+
+            // 守卫模式: if (!(obj instanceof T)) { continue/break; } 后接 T v = (T) obj; 及剩余语句
+            // (javac 将 if (obj instanceof T v) { ... } 编译为条件跳过守卫)
+            Statement guardResult = tryGuardPattern(stmts, i, ifStmt);
+            if (guardResult != null) {
+                return guardResult;
             }
 
             // 去否定:!(o instanceof T) 形式,模式变量绑定在 else 分支
@@ -132,6 +171,12 @@ public class PatternMatchRewriter implements RewriteRule {
             if (varName != null) {
                 newBind = new ArrayList<>(bindStmts);
                 newBind.remove(0);
+                // 分支仅剩声明(如三元/值合并产生的模式强转声明),移除后为空——
+                // 不能改写成空体 if(obj instanceof T v){}(v 作用域丢失且空 if 会被清理),
+                // 保留原 if-else 交由 SourceCleanup 提升变量声明.
+                if (newBind.isEmpty()) {
+                    continue;
+                }
             } else {
                 // 模式 B:强制转型被内联到表达式(如 return (Type) obj;),
                 // 变量声明已被 SSA 复制传播消除 → 引入新模式变量并替换内联强转
@@ -163,6 +208,94 @@ public class PatternMatchRewriter implements RewriteRule {
             return new BlockStatement(stmts);
         }
         return bs;
+    }
+
+    /**
+     * 处理守卫形态:
+     * <pre>
+     *   if (!(obj instanceof T)) { continue; }   // 或 break
+     *   T v = (T) obj;
+     *   ...rest...
+     * </pre>
+     * → {@code if (obj instanceof T v) { ...rest... }}.
+     */
+    private Statement tryGuardPattern(List<Statement> stmts, int i, IfStatement ifStmt) {
+        if (!(ifStmt.condition() instanceof UnExpr not)
+                || not.operator() != UnaryOperator.NOT) {
+            return null;
+        }
+        InstanceofMatch match = extractInstanceof(not.operand());
+        if (match == null) {
+            return null;
+        }
+        List<Statement> guardStmts = getBodyStatements(ifStmt.thenBranch());
+        if (guardStmts.size() != 1) {
+            return null;
+        }
+        Statement guard = guardStmts.get(0);
+        boolean isSkipGuard = guard instanceof com.bingbaihanji.bdec.ast.stmt.BreakStatement
+                || guard instanceof com.bingbaihanji.bdec.ast.stmt.ContinueStatement;
+        if (!isSkipGuard) {
+            return null;
+        }
+        if (i + 1 >= stmts.size()) {
+            return null;
+        }
+        // 找到 T v = (T) obj 声明(允许紧邻语句前有嵌套块包装)
+        String varName = null;
+        int declIdx = -1;
+        List<Statement> rest = new ArrayList<>();
+        for (int k = i + 1; k < stmts.size(); k++) {
+            Statement st = stmts.get(k);
+            if (declIdx < 0) {
+                String name = extractVarDeclUnwrapped(st, match.typeName, match.testExpr);
+                if (name != null) {
+                    varName = name;
+                    declIdx = k;
+                    continue;
+                }
+            }
+            rest.add(st);
+        }
+        if (varName == null) {
+            varName = freshPatternName(match.typeName);
+            InlineCastReplacer replacer = new InlineCastReplacer(
+                    match.typeName, match.testExpr, varName);
+            List<Statement> replaced = new ArrayList<>();
+            for (Statement st : rest) {
+                replaced.add(replacer.transformStmt(st));
+            }
+            if (!replacer.replaced) {
+                return null;
+            }
+            rest = replaced;
+        }
+        Expression newCond = new BinExpr(BinaryOperator.INSTANCEOF,
+                match.testExpr, new VarExpr(match.typeName + " " + varName));
+        Statement body = rest.size() == 1 ? rest.get(0) : new BlockStatement(rest);
+        List<Statement> out = new ArrayList<>(stmts.subList(0, i));
+        out.add(new IfStatement(newCond, body, null));
+        return new BlockStatement(out);
+    }
+
+    /** 提取声明:兼容语句本身或单语句块包装(以及空声明块). */
+    private String extractVarDeclUnwrapped(Statement s, String typeName, Expression testedObj) {
+        String direct = extractVarDecl(s, typeName, testedObj);
+        if (direct != null) {
+            return direct;
+        }
+        if (s instanceof BlockStatement bs) {
+            for (Statement c : bs.statements()) {
+                String name = extractVarDecl(c, typeName, testedObj);
+                if (name != null) {
+                    return name;
+                }
+                if (c instanceof VariableDeclaration || c instanceof ExpressionStatement) {
+                    break;
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -204,10 +337,15 @@ public class PatternMatchRewriter implements RewriteRule {
 
     /** 提取语句中的子语句列表(若为块语句则展开,否则包装为单元素列表) */
     private List<Statement> getBodyStatements(Statement s) {
-        if (s instanceof BlockStatement bs) {
+        Statement cur = s;
+        while (cur instanceof BlockStatement bs && bs.statements().size() == 1
+                && bs.statements().getFirst() instanceof BlockStatement) {
+            cur = bs.statements().getFirst();
+        }
+        if (cur instanceof BlockStatement bs) {
             return new ArrayList<>(bs.statements());
         }
-        return new ArrayList<>(List.of(s));
+        return new ArrayList<>(List.of(cur));
     }
 
     /** 为模式变量生成全新名称:类型简单名首字母小写(String → string,

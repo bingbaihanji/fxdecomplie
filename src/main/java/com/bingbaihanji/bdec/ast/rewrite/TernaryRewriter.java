@@ -5,6 +5,8 @@ import com.bingbaihanji.bdec.ast.AstNode;
 import com.bingbaihanji.bdec.ast.CompilationUnit;
 import com.bingbaihanji.bdec.ast.TypeDeclaration;
 import com.bingbaihanji.bdec.ast.expr.AssignExpr;
+import com.bingbaihanji.bdec.ast.expr.BinExpr;
+import com.bingbaihanji.bdec.ast.expr.BinaryOperator;
 import com.bingbaihanji.bdec.ast.expr.CondExpr;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.VarExpr;
@@ -207,10 +209,15 @@ public class TernaryRewriter implements RewriteRule {
                 elseVal = new VarExpr("/*void*/");
             }
 
-            // 规范化:!x ? a : b → x ? b : a
+            // 规范化:!x ? a : b → x ? b : a;a != b ? x : y → a == b ? y : x
             if (cond instanceof com.bingbaihanji.bdec.ast.expr.UnExpr ue
                     && ue.operator() == com.bingbaihanji.bdec.ast.expr.UnaryOperator.NOT) {
                 return new CondExpr(ue.operand(), elseVal, thenVal);
+            }
+            if (cond instanceof BinExpr bin
+                    && bin.operator() == BinaryOperator.NE) {
+                return new CondExpr(new BinExpr(BinaryOperator.EQ, bin.left(), bin.right()),
+                        elseVal, thenVal);
             }
             return new CondExpr(cond, thenVal, elseVal);
         }

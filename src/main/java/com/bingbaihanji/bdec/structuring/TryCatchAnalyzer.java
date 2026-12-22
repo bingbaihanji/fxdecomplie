@@ -42,6 +42,12 @@ public final class TryCatchAnalyzer {
                 continue;
             }
 
+            // 保护范围不包含无法抛异常的收尾指令(如 ireturn):javac 将
+            // try { return 1; } 的 return 指令放在 endPc 处.若紧随其后的块
+            // 是仅从 try 体可达的终止 return 块,应并入 try 体,否则 return
+            // 会被剥离到 try 之外(或空 try 体被丢弃).
+            extendTerminalReturnBlock(graph, range.endPc(), handler, tryBlocks);
+
             // 跳过自引用的异常范围——即处理器位于自身 try 范围内的情形.
             // 这是 synchronized 块 monitorexit 重试机制的 JVM 伪影
             //(例如 try [17,20) → handler 17).
@@ -61,6 +67,40 @@ public final class TryCatchAnalyzer {
         }
 
         return results;
+    }
+
+    /** 将位于 endPc 处、仅从 try 体可达且以 return 结尾的收尾块并入 try 体. */
+    private void extendTerminalReturnBlock(ControlFlowGraph graph, int endPc,
+                                           BasicBlock handler, Set<BasicBlock> tryBlocks) {
+        BasicBlock after = null;
+        for (BasicBlock b : graph.blocks()) {
+            if (b == graph.entryBlock() || b == graph.exitBlock()) {
+                continue;
+            }
+            if (b.startOffset() == endPc) {
+                after = b;
+                break;
+            }
+        }
+        if (after == null || after == handler || tryBlocks.contains(after)
+                || after.instructions().isEmpty()) {
+            return;
+        }
+        boolean endsWithReturn = after.instructions().stream().anyMatch(i -> {
+            int op = i.opcode();
+            return op >= com.bingbaihanji.bdec.bytecode.opcode.Opcode.IRETURN.code()
+                    && op <= com.bingbaihanji.bdec.bytecode.opcode.Opcode.RETURN.code();
+        });
+        if (!endsWithReturn) {
+            return;
+        }
+        for (var e : graph.incomingOf(after)) {
+            if (e.kind() != com.bingbaihanji.bdec.cfg.EdgeKind.EXCEPTION
+                    && !tryBlocks.contains(e.source())) {
+                return; // 有 try 之外的前驱,属于共享后续代码
+            }
+        }
+        tryBlocks.add(after);
     }
 
     /**

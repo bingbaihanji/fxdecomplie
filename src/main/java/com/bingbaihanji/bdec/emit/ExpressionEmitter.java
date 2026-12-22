@@ -158,10 +158,10 @@ public class ExpressionEmitter implements AstVisitor<Void, Void> {
     }
 
     /** 在类型路径末尾追加一个元素(不可变列表). */
-    private static List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> appendPath(
-            List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> path,
+    private static java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> appendPath(
+            java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> path,
             int kind, int index) {
-        List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> next
+        java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> next
                 = new java.util.ArrayList<>(path);
         next.add(new com.bingbaihanji.bdec.bytecode.model.TypePathElement(kind, index));
         return next;
@@ -253,20 +253,20 @@ public class ExpressionEmitter implements AstVisitor<Void, Void> {
      * @return 含类型注解的类型名
      */
     String typeNameAnnotated(JavaType type,
-                             java.util.Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
-                                     List<String>> anns) {
+                             java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+                                     java.util.List<String>> anns) {
         if (anns == null || anns.isEmpty()) {
             return typeName(type);
         }
-        return renderAnnotatedType(type, List.of(), anns);
+        return renderAnnotatedType(type, java.util.List.of(), anns);
     }
 
     /** 递归渲染类型树,沿途在对应路径处插入注解. */
     private String renderAnnotatedType(
             JavaType type,
-            List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> path,
-            java.util.Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
-                    List<String>> anns) {
+            java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> path,
+            java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+                    java.util.List<String>> anns) {
         // 数组:元素类型递归渲染(路径沿每个维度深入).
         // 各层数组本身的注解输出在对应 "[]" 之前,与 javac 的 type_path 编码一致:
         //   @A String[]  → 元素类型注解,路径 [ARRAY]
@@ -281,16 +281,16 @@ public class ExpressionEmitter implements AstVisitor<Void, Void> {
             int outerDims = (elem != null && elem.kind() == TypeKind.ARRAY)
                     ? Math.max(1, type.arrayDimensions() - elem.arrayDimensions())
                     : type.arrayDimensions();
-            List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> elemPath = path;
+            java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> elemPath = path;
             for (int d = 0; d < type.arrayDimensions(); d++) {
                 elemPath = appendPath(elemPath,
                         com.bingbaihanji.bdec.bytecode.model.TypePathElement.KIND_ARRAY, d);
             }
             sb.append(renderAnnotatedType(elem, elemPath, anns));
-            List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> cur = path;
+            java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> cur = path;
             for (int d = 0; d < outerDims; d++) {
                 boolean annotated = false;
-                for (String a : anns.getOrDefault(cur, List.of())) {
+                for (String a : anns.getOrDefault(cur, java.util.List.of())) {
                     sb.append(' ').append(a);
                     annotated = true;
                 }
@@ -310,11 +310,11 @@ public class ExpressionEmitter implements AstVisitor<Void, Void> {
      */
     private String renderAnnotatedBase(
             JavaType type,
-            List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> path,
-            java.util.Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
-                    List<String>> anns) {
+            java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> path,
+            java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+                    java.util.List<String>> anns) {
         StringBuilder sb = new StringBuilder();
-        for (String a : anns.getOrDefault(path, List.of())) {
+        for (String a : anns.getOrDefault(path, java.util.List.of())) {
             sb.append(a).append(' ');
         }
         sb.append(typeBaseName(type));
@@ -326,7 +326,7 @@ public class ExpressionEmitter implements AstVisitor<Void, Void> {
                 if (i > 0) {
                     sb.append(", ");
                 }
-                List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> argPath
+                java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> argPath
                         = appendPath(path,
                         com.bingbaihanji.bdec.bytecode.model.TypePathElement.KIND_TYPE_ARGUMENT, i);
                 sb.append(renderAnnotatedType(type.typeArguments().get(i), argPath, anns));
@@ -337,11 +337,11 @@ public class ExpressionEmitter implements AstVisitor<Void, Void> {
     }
 
     /** path 处的注解渲染行列表(无则空). */
-    private List<String> annotationsAt(
-            List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> path,
-            java.util.Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
-                    List<String>> anns) {
-        return anns.getOrDefault(path, List.of());
+    private java.util.List<String> annotationsAt(
+            java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> path,
+            java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+                    java.util.List<String>> anns) {
+        return anns.getOrDefault(path, java.util.List.of());
     }
 
     /** 渲染不带泛型参数的基础类型名 */
@@ -474,11 +474,11 @@ public class ExpressionEmitter implements AstVisitor<Void, Void> {
                 w.write(String.valueOf(d));
             }
         } else if (v instanceof Number n && lit.type() != null
-                && (lit.type().kind() == TypeKind.BYTE
-                || lit.type().kind() == TypeKind.SHORT)) {
+                && (lit.type().kind() == com.bingbaihanji.bdec.type.TypeKind.BYTE
+                || lit.type().kind() == com.bingbaihanji.bdec.type.TypeKind.SHORT)) {
             // byte/short 无字面量后缀:常量实参传给 byte/short 参数时
             //(如 calc((byte)10))须显式强转,否则重编译报"有损转换".
-            w.write(lit.type().kind() == TypeKind.BYTE
+            w.write(lit.type().kind() == com.bingbaihanji.bdec.type.TypeKind.BYTE
                     ? "(byte) " : "(short) ");
             w.write(String.valueOf(n));
         } else {
@@ -537,7 +537,25 @@ public class ExpressionEmitter implements AstVisitor<Void, Void> {
         Expression left = bin.left(), right = bin.right();
         emitWithParens(left, bin.precedence());
         w.write(" ").write(opSymbol(op)).write(" ");
-        emitWithParens(right, bin.precedence());
+        // 左结合同优先级右子树:若为不同运算符(如 a + (b - c))或非同运算符
+        // 结合(如 a - (b - c))须补括号,否则改变结合性/语义.
+        if (right instanceof BinExpr rb
+                && rb.precedence() == bin.precedence()
+                && !(isAssociativeOp(op) && rb.operator() == op)) {
+            w.write("(");
+            emit(rb);
+            w.write(")");
+        } else {
+            emitWithParens(right, bin.precedence());
+        }
+    }
+
+    /** 运算符是否满足结合律(允许省略右子树同运算符括号). */
+    private static boolean isAssociativeOp(BinaryOperator op) {
+        return switch (op) {
+            case ADD, MUL, BIT_AND, BIT_OR, BIT_XOR, AND, OR -> true;
+            default -> false;
+        };
     }
 
     /**
@@ -669,16 +687,24 @@ public class ExpressionEmitter implements AstVisitor<Void, Void> {
             w.write(lambda.methodRefName());
             return;
         }
-        // Lambda 表达式体
+        // Lambda 表达式体. Java 要求形参要么全部显式类型、要么全部隐式推断;
+        // 只要存在基本类型/数组形参就统一显式标注类型,否则统一省略(保持简洁).
         w.write("(");
         List<LambdaExpr.Param> params = lambda.parameters();
+        boolean explicitTypes = false;
+        for (LambdaExpr.Param p : params) {
+            if (p.type() != null && p.type().kind() != TypeKind.CLASS
+                    && p.type().kind() != TypeKind.TYPE_VARIABLE) {
+                explicitTypes = true;
+                break;
+            }
+        }
         for (int i = 0; i < params.size(); i++) {
             if (i > 0) {
                 w.write(", ");
             }
             LambdaExpr.Param p = params.get(i);
-            if (p.type() != null && p.type().kind() != TypeKind.CLASS
-                    && p.type().kind() != TypeKind.TYPE_VARIABLE) {
+            if (explicitTypes && p.type() != null) {
                 w.write(typeName(p.type()));
                 w.write(" ");
             }
@@ -779,17 +805,17 @@ public class ExpressionEmitter implements AstVisitor<Void, Void> {
             // JSR-308 注解数组创建:new @A String[3](元素注解,路径 [ARRAY])
             // 或 new String @A [3](数组本身注解,路径为空).
             // 维度连同注解在此发射,直接返回避免走下方 dims 分支重复输出.
-            List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> elemPath
-                    = List.of();
+            java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> elemPath
+                    = java.util.List.of();
             for (int d = 0; d < type.arrayDimensions(); d++) {
                 elemPath = appendPath(elemPath,
                         com.bingbaihanji.bdec.bytecode.model.TypePathElement.KIND_ARRAY, d);
             }
             w.write("new ").write(renderAnnotatedBase(elementOfArray(type), elemPath, anns));
-            List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> cur
-                    = List.of();
+            java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement> cur
+                    = java.util.List.of();
             for (int d = 0; d < n.dimensions().size(); d++) {
-                List<String> dimAnns = annotationsAt(cur, anns);
+                java.util.List<String> dimAnns = annotationsAt(cur, anns);
                 for (String a : dimAnns) {
                     w.write(' ').write(a);
                 }
@@ -803,7 +829,7 @@ public class ExpressionEmitter implements AstVisitor<Void, Void> {
             return;
         } else {
             // JSR-308 注解对象创建:new @A ArrayList<>()(含泛型参数递归)
-            w.write("new ").write(renderAnnotatedBase(type, List.of(), anns));
+            w.write("new ").write(renderAnnotatedBase(type, java.util.List.of(), anns));
         }
         // 菱形推断:类型实参可被构造器实参或目标类型推断时发射 new ArrayList<>(...).
         // 匿名类不可用菱形(Java 语法限制).
@@ -852,7 +878,7 @@ public class ExpressionEmitter implements AstVisitor<Void, Void> {
             w.space().write("{").newLine();
             w.indent();
             for (com.bingbaihanji.bdec.ast.AstNode member : n.anonymousBody()) {
-                if (member instanceof Statement st) {
+                if (member instanceof com.bingbaihanji.bdec.ast.stmt.Statement st) {
                     stmtEmitter.emit(st);
                 }
             }

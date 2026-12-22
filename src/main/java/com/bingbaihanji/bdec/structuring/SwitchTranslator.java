@@ -24,8 +24,10 @@ import com.bingbaihanji.bdec.type.TypeKind;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -152,6 +154,14 @@ public final class SwitchTranslator {
             }
         }
 
+        // 分支内赋值、switch 之后读取的变量(如 String r; switch(x){case... r=...} return r;)
+        // 在 switch 之前声明一次,case 内的赋值转为普通赋值.
+        List<Statement> hoistedDecls = collectSwitchHoistedDeclarations(ops, info, follow, ir);
+        if (!hoistedDecls.isEmpty()) {
+            preSwitch = new ArrayList<>(preSwitch);
+            preSwitch.addAll(hoistedDecls);
+        }
+
         // 消费包含 case 目标块的组
         for (BlockGroup g : allGroups) {
             if (consumed.contains(g)) {
@@ -172,6 +182,7 @@ public final class SwitchTranslator {
         Set<Integer> prevBranchBlocks = ops.currentBranchBlocks();
         try {
             for (var entry : info.caseBodies().entrySet()) {
+                ops.pushDeclaredScope();
                 List<Expression> labels = List.of(
                         new LitExpr(entry.getKey(), JavaType.INT));
                 // 设置 case 体块作为 PHI 解析上下文:
@@ -193,7 +204,8 @@ public final class SwitchTranslator {
                                 new VarExpr(switchResultVar.name()), val)));
                         body.add(new com.bingbaihanji.bdec.ast.stmt.BreakStatement());
                     }
-                } else if (!isTypeSwitch && returnSwitch) {
+                } else if (!isTypeSwitch && returnSwitch
+                        && reachesFollow(entry.getValue(), follow, graph)) {
                     // return 形态:生成 return 值;(方法直接返回 switch 结果)
                     Expression val = ops.resolvePhiAt(follow, ir);
                     if (val != null) {
@@ -203,6 +215,17 @@ public final class SwitchTranslator {
                 if (body.isEmpty() && isTypeSwitch) {
                     body = translateTypeSwitchCase(ops, entry.getValue(), restartBlock,
                             switchKeySlot, nonVoidMethod, ir, graph);
+                    // 分支值指令的结果被汇合点 PHI 消费时不会作为孤立语句发射,
+                    // 按当前 case 的分支上下文从 PHI 解析结果表达式补 return.
+                    if (nonVoidMethod && follow != null
+                            && body.stream().noneMatch(x -> x instanceof com.bingbaihanji.bdec.ast.stmt.ReturnStatement)) {
+                        Expression val = ops.resolvePhiAt(follow, ir);
+                        if (val != null && !StatementUtils.isIgnorableExpr(val)
+                                && !StatementUtils.isVoidExpr(val)) {
+                            body = new ArrayList<>(body);
+                            body.add(new com.bingbaihanji.bdec.ast.stmt.ReturnStatement(val));
+                        }
+                    }
                 }
                 if (body.isEmpty()) {
                     // 结构化翻译 case 区域:保留条件块与区域内分支的 if 结构.
@@ -218,7 +241,7 @@ public final class SwitchTranslator {
                         for (IrInstruction ci : ir.instructionsOf(b)) {
                             if (ci.opcode() == IrOpcode.CONST && !ci.operands().isEmpty()) {
                                 Expression constExpr = ops.valueToExpr(ci.operands().getFirst());
-                                if (constExpr instanceof LitExpr lit
+                                if (constExpr instanceof com.bingbaihanji.bdec.ast.expr.LitExpr lit
                                         && lit.value() instanceof String) {
                                     body.add(new com.bingbaihanji.bdec.ast.stmt.ReturnStatement(lit));
                                 }
@@ -226,8 +249,9 @@ public final class SwitchTranslator {
                         }
                     }
                 }
+                body = new ArrayList<>(body);
                 if (nonVoidMethod) {
-                    body = AstCleanup.wrapOrphansAsReturns(body);
+                    body = AstCleanup.wrapOrphansAsReturns(body, ir.method().returnType());
                 }
                 // 字节码中 case 体以 goto 跳出 switch 时,补 break 语句
                 // 以保持 Java 的"不贯穿"语义(否则 case 会错误地落入下一个 case).
@@ -237,9 +261,12 @@ public final class SwitchTranslator {
                         && !AstCleanup.endsWithTerminator(body)) {
                     body.add(new com.bingbaihanji.bdec.ast.stmt.BreakStatement());
                 }
-                caseGroups.add(new SwitchStatement.CaseGroup(labels, body, false));
+                ops.popDeclaredScope();
+                caseGroups.add(new SwitchStatement.CaseGroup(labels,
+                        scopeCaseBody(body), false));
             }
             if (!info.defaultBody().isEmpty()) {
+                ops.pushDeclaredScope();
                 Set<Integer> defBlockIds = new HashSet<>();
                 for (BasicBlock b : info.defaultBody()) {
                     defBlockIds.add(b.id());
@@ -262,7 +289,8 @@ public final class SwitchTranslator {
                             defBody.add(new com.bingbaihanji.bdec.ast.stmt.BreakStatement());
                         }
                     }
-                } else if (returnSwitch) {
+                } else if (!isTypeSwitch && returnSwitch
+                        && reachesFollow(info.defaultBody(), follow, graph)) {
                     // return 形态 default:直接返回 switch 结果
                     Expression val = ops.resolvePhiAt(follow, ir);
                     if (val != null) {
@@ -270,9 +298,16 @@ public final class SwitchTranslator {
                     }
                 }
                 if (defBody.isEmpty()) {
-                    for (BasicBlock b : info.defaultBody()) {
-                        defBody.addAll(ops.translateBlockGroup(new BlockGroup(b), ir));
+                    // 将 default 体所有块合并为一个组统一翻译,保持跨块
+                    // NEW+<init>+THROW 合并语义(分块翻译会重复发射并丢失 throw).
+                    List<BasicBlock> orderedDef = new ArrayList<>(info.defaultBody());
+                    orderedDef.sort(java.util.Comparator.comparingInt(BasicBlock::startOffset));
+                    BlockGroup defGroup = new BlockGroup(orderedDef.get(0));
+                    for (int k = 1; k < orderedDef.size(); k++) {
+                        defGroup.add(orderedDef.get(k));
                     }
+                    defBody.addAll(ops.translateBlockGroup(defGroup, ir));
+                    defBody = new ArrayList<>(defBody);
                 }
                 if (isTypeSwitch && nonVoidMethod
                         && defBody.stream()
@@ -281,7 +316,7 @@ public final class SwitchTranslator {
                         for (IrInstruction ci : ir.instructionsOf(b)) {
                             if (ci.opcode() == IrOpcode.CONST && !ci.operands().isEmpty()) {
                                 Expression constExpr = ops.valueToExpr(ci.operands().getFirst());
-                                if (constExpr instanceof LitExpr lit
+                                if (constExpr instanceof com.bingbaihanji.bdec.ast.expr.LitExpr lit
                                         && lit.value() instanceof String) {
                                     defBody.add(new com.bingbaihanji.bdec.ast.stmt.ReturnStatement(lit));
                                     break;
@@ -291,14 +326,16 @@ public final class SwitchTranslator {
                     }
                 }
                 if (nonVoidMethod) {
-                    defBody = AstCleanup.wrapOrphansAsReturns(defBody);
+                    defBody = AstCleanup.wrapOrphansAsReturns(defBody, ir.method().returnType());
                 }
                 if (!isTypeSwitch
                         && AstCleanup.caseEndsWithBreak(info.defaultBody(), allCaseBlocks, graph, restartBlock)
                         && !AstCleanup.endsWithTerminator(defBody)) {
                     defBody.add(new com.bingbaihanji.bdec.ast.stmt.BreakStatement());
                 }
-                caseGroups.add(new SwitchStatement.CaseGroup(List.of(), defBody, true));
+                ops.popDeclaredScope();
+                caseGroups.add(new SwitchStatement.CaseGroup(List.of(),
+                        scopeCaseBody(defBody), true));
             }
         } finally {
             ops.setCurrentBranchBlocks(prevBranchBlocks);
@@ -327,6 +364,93 @@ public final class SwitchTranslator {
     }
 
 
+    /** 收集 switch 各 case 内赋值且在 follow 块读取的变量,生成 switch 前声明. */
+    private static List<Statement> collectSwitchHoistedDeclarations(ReducerOps ops,
+                                                                   SwitchInfo info,
+                                                                   BasicBlock follow,
+                                                                   LinearIr ir) {
+        if (follow == null) {
+            return List.of();
+        }
+        Set<BasicBlock> bodyBlocks = new HashSet<>();
+        info.caseBodies().values().forEach(bodyBlocks::addAll);
+        bodyBlocks.addAll(info.defaultBody());
+        Map<String, List<Variable>> storedByName = new java.util.LinkedHashMap<>();
+        for (BasicBlock b : bodyBlocks) {
+            for (IrInstruction insn : ir.instructionsOf(b)) {
+                if (insn.opcode() == IrOpcode.STORE && insn.operands().size() >= 2
+                        && insn.operands().get(0) instanceof Variable v
+                        && !v.isParameter() && !"this".equals(v.name())) {
+                    storedByName.computeIfAbsent(v.name(), k -> new ArrayList<>()).add(v);
+                }
+            }
+        }
+        if (storedByName.isEmpty()) {
+            return List.of();
+        }
+        Map<String, Set<Integer>> readSlotsByName = new HashMap<>();
+        for (IrInstruction insn : ir.instructionsOf(follow)) {
+            if (insn.opcode() == IrOpcode.STORE) {
+                for (int i = 1; i < insn.operands().size(); i++) {
+                    addReadVarSlot(insn.operands().get(i), readSlotsByName);
+                }
+            } else if (insn.opcode() == IrOpcode.INC) {
+                if (!insn.operands().isEmpty()) {
+                    addReadVarSlot(insn.operands().get(0), readSlotsByName);
+                }
+            } else {
+                for (Value op : insn.operands()) {
+                    addReadVarSlot(op, readSlotsByName);
+                }
+            }
+        }
+        List<Statement> decls = new ArrayList<>();
+        for (Map.Entry<String, List<Variable>> e : storedByName.entrySet()) {
+            String name = e.getKey();
+            Set<Integer> readSlots = readSlotsByName.get(name);
+            if (readSlots == null || readSlots.isEmpty()) {
+                continue;
+            }
+            // 按 Variable 槽位身份确认 case 写入与 follow 读取是同一变量,
+            // 避免同名不同槽/类型冲突的变量被错误提升为 switch 前声明.
+            Variable chosen = null;
+            for (Variable v : e.getValue()) {
+                if (readSlots.contains(v.slot())) {
+                    chosen = v;
+                    break;
+                }
+            }
+            if (chosen == null) {
+                continue;
+            }
+            JavaType t = chosen.genericType() != null ? chosen.genericType() : chosen.type();
+            boolean typeCompatible = true;
+            for (Variable other : e.getValue()) {
+                JavaType ot = other.genericType() != null ? other.genericType() : other.type();
+                if (!ExprCleanup.sameType(t, ot)) {
+                    typeCompatible = false;
+                    break;
+                }
+            }
+            if (!typeCompatible) {
+                continue;
+            }
+            if (!ops.tryDeclareVar(name)) {
+                continue;
+            }
+            decls.add(new com.bingbaihanji.bdec.ast.stmt.VariableDeclaration(
+                    ExprCleanup.wildcardBound(t), name, null));
+        }
+        return decls;
+    }
+
+    /** 将值中的变量名 → 槽位集合加入映射(仅直接 Variable 操作数). */
+    private static void addReadVarSlot(Value op, Map<String, Set<Integer>> out) {
+        if (op instanceof Variable v) {
+            out.computeIfAbsent(v.name(), k -> new HashSet<>()).add(v.slot());
+        }
+    }
+
     /**
      * 结构化翻译 switch case 区域:保留区域内条件块的 if 结构.
      *
@@ -353,77 +477,61 @@ public final class SwitchTranslator {
         if (entry == null) {
             return List.of();
         }
-        return translateSwitchCaseBlock(ops, entry, region, ir, graph, visited);
+        com.bingbaihanji.bdec.cfg.PostDominatorTree postDom =
+                com.bingbaihanji.bdec.cfg.PostDominatorTree.compute(graph);
+        return RegionTranslator.translateRegion(ops, entry, region, ir, graph, visited, postDom, null);
     }
 
 
-    /** 递归翻译 case 区域内的单个块. */
-    static List<Statement> translateSwitchCaseBlock(ReducerOps ops, BasicBlock b, Set<BasicBlock> region,
-                                                    LinearIr ir, ControlFlowGraph graph,
-                                                    Set<BasicBlock> visited) {
-        if (!visited.add(b)) {
-            return List.of();
-        }
-        boolean hasCond = ir.instructionsOf(b).stream()
-                .anyMatch(i -> i.opcode() == IrOpcode.CONDITION);
-        if (!hasCond) {
-            return ops.translateBlockGroup(new BlockGroup(b), ir);
-        }
-        // 条件块:条件前的语句 + 基于 CFG 边的 if 结构
-        List<Statement> pre = ops.translateHeaderNonCondition(new BlockGroup(b), ir);
-        Expression cond = AstCleanup.simplifyCondition(ops.extractConditionFromHeader(b, ir));
-        BasicBlock trueSucc = null;
-        BasicBlock falseSucc = null;
-        for (var e : graph.outgoingOf(b)) {
-            if (e.kind() == EdgeKind.EXCEPTION) {
-                continue;
-            }
-            if (region.contains(e.target())) {
-                if (e.kind() == EdgeKind.TRUE_BRANCH) {
-                    trueSucc = e.target();
-                } else if (e.kind() == EdgeKind.FALSE_BRANCH) {
-                    falseSucc = e.target();
+
+
+    /** case 体内声明了局部变量时用块作用域包裹,避免同一 switch 块内不同 case
+     *  重复声明同名变量(如 BasicShapeHandler 各 case 的 newLine). */
+    private static List<Statement> scopeCaseBody(List<Statement> body) {
+        for (Statement st : body) {
+            if (st instanceof com.bingbaihanji.bdec.ast.stmt.VariableDeclaration) {
+                BlockStatement block = new BlockStatement(new ArrayList<>(body));
+                if (!body.isEmpty()) {
+                    block.setSourceOffset(body.get(0).sourceOffset());
                 }
+                return List.of(block);
             }
         }
-        List<Statement> result = new ArrayList<>(pre);
-        if (cond == null) {
-            return result;
-        }
-        if (trueSucc != null && falseSucc != null) {
-            // 两分支都在区域内:if (cond) { TRUE 分支 } else { FALSE 分支 }
-            Statement thenB = StatementUtils.blockOf(
-                    translateSwitchCaseBlock(ops, trueSucc, region, ir, graph, visited));
-            Statement elseB = StatementUtils.blockOf(
-                    translateSwitchCaseBlock(ops, falseSucc, region, ir, graph, visited));
-            result.add(new IfStatement(cond, thenB, elseB));
-        } else if (trueSucc != null) {
-            // 仅"跳转满足"分支在区域内
-            result.add(new IfStatement(cond,
-                    StatementUtils.blockOf(
-                            translateSwitchCaseBlock(ops, trueSucc, region, ir, graph, visited)),
-                    null));
-        } else if (falseSucc != null) {
-            // 仅"直落"分支在区域内:if (!cond) { ... }
-            result.add(new IfStatement(AstCleanup.negateCond(cond),
-                    StatementUtils.blockOf(
-                            translateSwitchCaseBlock(ops, falseSucc, region, ir, graph, visited)),
-                    null));
-        }
-        return result;
+        return body;
     }
 
+    /** 指定块集合中是否有块是 follow 的前驱(否则该分支不走汇合 PHI, 如 throw/return). */
+    private static boolean reachesFollow(Set<BasicBlock> blocks, BasicBlock follow,
+                                         ControlFlowGraph graph) {
+        if (follow == null) {
+            return false;
+        }
+        for (BasicBlock pred : graph.predecessorsOf(follow)) {
+            if (blocks.contains(pred)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /** 递归翻译 case 区域内的单个块. */
     static BasicBlock detectSwitchFollow(SwitchInfo info, ControlFlowGraph graph) {
         Set<BasicBlock> allBody = new HashSet<>();
         info.caseBodies().values().forEach(allBody::addAll);
         allBody.addAll(info.defaultBody());
+        com.bingbaihanji.bdec.cfg.DominatorTree dom =
+                com.bingbaihanji.bdec.cfg.DominatorTree.compute(graph);
+        BasicBlock header = info.header();
         BasicBlock common = null;
         for (BasicBlock b : allBody) {
             for (var e : graph.outgoingOf(b)) {
                 BasicBlock t = e.target();
                 if (t == graph.exitBlock() || allBody.contains(t)) {
+                    continue;
+                }
+                // typeSwitch 守卫失败会跳回重启块(switch 之前的循环头),
+                // 该类目标不被 switch 头支配,不属于 switch 的汇合点,忽略.
+                if (!dom.dominates(header, t)) {
                     continue;
                 }
                 if (common == null) {
@@ -581,7 +689,7 @@ public final class SwitchTranslator {
                 for (IrInstruction ci : ir.instructionsOf(b)) {
                     if (ci.opcode() == IrOpcode.CONST && !ci.operands().isEmpty()) {
                         Expression constExpr = ops.valueToExpr(ci.operands().getFirst());
-                        if (constExpr instanceof LitExpr lit
+                        if (constExpr instanceof com.bingbaihanji.bdec.ast.expr.LitExpr lit
                                 && lit.value() instanceof String
                                 && bs.stream()
                                 .noneMatch(x -> x instanceof com.bingbaihanji.bdec.ast.stmt.ReturnStatement)) {
@@ -637,7 +745,7 @@ public final class SwitchTranslator {
                 for (IrInstruction ci : ir.instructionsOf(b)) {
                     if (ci.opcode() == IrOpcode.CONST && !ci.operands().isEmpty()) {
                         Expression constExpr = ops.valueToExpr(ci.operands().getFirst());
-                        if (constExpr instanceof LitExpr lit
+                        if (constExpr instanceof com.bingbaihanji.bdec.ast.expr.LitExpr lit
                                 && lit.value() instanceof String) {
                             bs.add(new com.bingbaihanji.bdec.ast.stmt.ReturnStatement(lit));
                         }

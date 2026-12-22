@@ -198,10 +198,9 @@ public class MethodRefRewriter implements RewriteRule {
             return new VarExpr(name); // 已是格式化后的结果
         }
 
-        // 模式三:来自 indy 的一般方法引用模式
-        // methodName$hash 或 lambda$method$N → 提取
-        if (name.contains("$") && args.size() >= 1) {
-            // 尝试格式化为 Class::method
+        // 模式三:仅处理合成 lambda 方法名(lambda$method$N),
+        // 不能把普通含 $ 的调用(如内部类构造器名 Outer$Inner(...))误转成方法引用.
+        if (name.startsWith("lambda$") && args.size() >= 1) {
             String clean = name.replace("lambda$", "").replace("$", "::");
             if (clean.contains("::")) {
                 return new VarExpr(clean);

@@ -166,9 +166,12 @@ public abstract class AstTransformer implements AstVisitor<AstNode, Void> {
 
     protected Expression transformNew(NewExpr e) {
         List<Expression> args = transformExprList(e.constructorArgs());
-        if (args != e.constructorArgs()) {
-            return new NewExpr(e.instantiatedType(), e.dimensions(), args,
-                    e.anonymousBody(), e.arrayInitializer(), e.typeAnnotations());
+        List<Expression> inits = transformExprList(e.arrayInitializer());
+        List<Expression> dims = transformExprList(e.dimensions());
+        if (args != e.constructorArgs() || inits != e.arrayInitializer()
+                || dims != e.dimensions()) {
+            return new NewExpr(e.instantiatedType(), dims, args,
+                    e.anonymousBody(), inits, e.typeAnnotations());
         }
         return e;
     }
@@ -205,23 +208,25 @@ public abstract class AstTransformer implements AstVisitor<AstNode, Void> {
     }
 
     protected Statement transformLoop(LoopStatement s) {
+        Expression cond = s.condition() != null ? transformExpr(s.condition()) : null;
+        Expression init = s.initExpr() != null ? transformExpr(s.initExpr()) : null;
+        Expression incr = s.incrExpr() != null ? transformExpr(s.incrExpr()) : null;
+        Expression forEachVar = s.forEachVar() != null ? transformExpr(s.forEachVar()) : null;
         Statement body = transformStmt(s.body());
-        if (body == s.body()) {
+        if (cond == s.condition() && init == s.initExpr() && incr == s.incrExpr()
+                && forEachVar == s.forEachVar() && body == s.body()) {
             return s;
         }
-        // 体变化时须按循环种类重建,保留各自的结构字段:
-        // for-each 的迭代变量与元素类型;for 的 init/incr;while/do-while 的 condition.
-        // 此前统一用 3 参构造器重建,for-each 的 forEachVar/forEachVarType 被丢弃,
-        // 发射器走 "Object element" 兜底(变量名丢失 + 类型擦成 Object).
+        // 重建时保留各自的结构字段:for-each 的迭代变量与元素类型;
+        // for 的 init/incr;while/do-while 的 condition.
         if (s.loopKind() == LoopStatement.LoopKind.FOR_EACH) {
-            return new LoopStatement(s.loopKind(), s.forEachVar(), s.condition(),
+            return new LoopStatement(s.loopKind(), forEachVar, cond,
                     body, s.forEachVarType());
         }
-        if (s.initExpr() != null || s.incrExpr() != null) {
-            return new LoopStatement(s.loopKind(), s.initExpr(), s.condition(),
-                    s.incrExpr(), body);
+        if (init != null || incr != null) {
+            return new LoopStatement(s.loopKind(), init, cond, incr, body);
         }
-        return new LoopStatement(s.loopKind(), s.condition(), body);
+        return new LoopStatement(s.loopKind(), cond, body);
     }
 
     protected Statement transformSwitch(SwitchStatement s) {

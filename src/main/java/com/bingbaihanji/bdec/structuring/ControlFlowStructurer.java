@@ -230,7 +230,7 @@ public class ControlFlowStructurer {
      * translateGroup 输出,其余 → {@code goto 目标}.</p>
      */
     private BlockStatement flatIrreducibleFallback(LinearIr ir, ControlFlowGraph graph) {
-        Map<Integer, String> labelName = new HashMap<>();
+        Map<Integer, String> labelName = new java.util.HashMap<>();
         for (BasicBlock b : graph.blocks()) {
             if (b != graph.entryBlock() && b != graph.exitBlock()) {
                 labelName.put(b.id(), "lbl" + b.id());

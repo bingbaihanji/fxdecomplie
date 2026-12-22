@@ -55,6 +55,12 @@ public class RecordPatternRewriter extends AstTransformer implements RewriteRule
     /** 本次 rewrite() 中由模式变量类型渲染收集的 import. */
     private Set<String> collectedImports = new HashSet<>();
 
+    /** 当前反编译上下文(用于校验类型是否为 record). */
+    private DecompileContext currentContext;
+
+    /** 本编译单元中声明的 record 简单名集合. */
+    private Set<String> unitRecordNames = new HashSet<>();
+
     private static String simplifyTypeName(String internalName) {
         if (internalName == null) {
             return null;
@@ -78,6 +84,9 @@ public class RecordPatternRewriter extends AstTransformer implements RewriteRule
         this.currentPackage = unit.packageName() != null ? unit.packageName() : "";
         this.innerClassNames = unit.innerClassNames();
         this.collectedImports = new HashSet<>();
+        this.currentContext = context;
+        this.unitRecordNames = new HashSet<>();
+        collectRecordNames(unit.types());
         List<TypeDeclaration> types = new ArrayList<>();
         for (TypeDeclaration td : unit.types()) {
             types.add(rewriteType(td));
@@ -86,6 +95,54 @@ public class RecordPatternRewriter extends AstTransformer implements RewriteRule
                 com.bingbaihanji.bdec.util.TypeText.mergeImports(
                         unit.imports(), collectedImports),
                 types, unit.innerClassNames());
+    }
+
+    /** 递归收集本编译单元中 record 类型的简单名. */
+    private void collectRecordNames(List<TypeDeclaration> types) {
+        if (types == null) {
+            return;
+        }
+        for (TypeDeclaration td : types) {
+            boolean isRecord = "record".equals(td.kindName())
+                    || (td.recordComponents() != null && !td.recordComponents().isEmpty());
+            if (isRecord && td.simpleName() != null) {
+                unitRecordNames.add(td.simpleName());
+            }
+            List<TypeDeclaration> nested = new ArrayList<>();
+            for (AstNode m : td.children()) {
+                if (m instanceof TypeDeclaration nt) {
+                    nested.add(nt);
+                }
+            }
+            collectRecordNames(nested);
+        }
+    }
+
+    /** 校验被匹配的类型是否为 record(嵌套非 record 类不可用解构模式). */
+    private boolean isRecordType(com.bingbaihanji.bdec.type.JavaType type) {
+        if (type == null || type.internalName() == null) {
+            return false;
+        }
+        String internal = type.internalName();
+        String simple = simplifyTypeName(internal);
+        if (simple != null && unitRecordNames.contains(simple)) {
+            return true;
+        }
+        if (currentContext != null) {
+            byte[] bytes = currentContext.loadClassBytes(internal);
+            if (bytes != null) {
+                try {
+                    var cf = new com.bingbaihanji.bdec.bytecode.parser.ClassFileReader()
+                            .read(internal, bytes);
+                    return "java/lang/Record".equals(cf.superInternalName())
+                            || !cf.recordComponents().isEmpty();
+                } catch (Exception ignored) {
+                    // 解析失败按未知处理
+                }
+            }
+        }
+        // 无字节码可校验时(单类上下文/无加载器)保持原匹配行为.
+        return true;
     }
 
     // ── 主检测逻辑 ──
@@ -450,6 +507,9 @@ public class RecordPatternRewriter extends AstTransformer implements RewriteRule
 
         String castType = simplifyTypeName(cast.targetType().internalName());
         if (!recordTypeName.equals(castType)) {
+            return null;
+        }
+        if (!isRecordType(cast.targetType())) {
             return null;
         }
 

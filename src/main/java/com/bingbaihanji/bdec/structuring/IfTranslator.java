@@ -26,9 +26,12 @@ import com.bingbaihanji.bdec.type.TypeKind;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -56,6 +59,14 @@ public final class IfTranslator {
     static Statement translateIf(ReducerOps ops, IfInfo ifInfo, BlockGroup group, LinearIr ir,
                                  List<BlockGroup> groups, Set<BlockGroup> consumed,
                                  ControlFlowGraph graph, PostDominatorTree postDom) {
+        return translateIf(ops, ifInfo, group, ir, groups, consumed, graph, postDom, true);
+    }
+
+    /** 翻译 if 结构; topLevel=false 表示位于分支体内(不消费方法级 follow 的 return). */
+    static Statement translateIf(ReducerOps ops, IfInfo ifInfo, BlockGroup group, LinearIr ir,
+                                 List<BlockGroup> groups, Set<BlockGroup> consumed,
+                                 ControlFlowGraph graph, PostDominatorTree postDom,
+                                 boolean topLevel) {
         // 优先从组内提取条件;回退方案依次尝试 IfInfo 头部块及全部组
         Expression rawCond = ops.extractCondition(group, ir);
         if (rawCond == null) {
@@ -70,6 +81,15 @@ public final class IfTranslator {
         // 当包含 if-header 的组中也包含在条件之前执行的代码时
         //(例如在最终三元条件之前的位操作),这些代码必须出现在 IfStatement 之前.
         List<Statement> preIfStmts = ops.translateHeaderNonCondition(group, ir);
+
+        // 分支内赋值、合并后读取的变量(如 String key; if(...) key=...; else key=...; return key;)
+        // 必须在 if 之前声明一次,否则各分支的声明互相遮蔽,合并后的读取引用未声明变量.
+        List<Statement> hoisted = hoistBranchVariables(ops, ifInfo, ir);
+        if (!hoisted.isEmpty()) {
+            List<Statement> combined = new ArrayList<>(preIfStmts);
+            combined.addAll(hoisted);
+            preIfStmts = combined;
+        }
 
         // 布尔短路折叠:return a && b / return a || b(javac 编译为共享假/真目标的
         // 嵌套条件,直接翻译成嵌套 if 会丢失假路径的 return,布尔方法缺 return
@@ -121,7 +141,8 @@ public final class IfTranslator {
         // 汇入尾部 return 的 PHI),如 lambda 谓词
         // "if (len<=3) { } else { } return phi" 实为
         // return !(len<=3).按 TRUE 分支的 PHI 值决定取反.
-        if (StatementUtils.isEmptyBlock(thenBody) && (elseBody == null || StatementUtils.isEmptyBlock(elseBody))
+        if (topLevel
+                && StatementUtils.isEmptyBlock(thenBody) && (elseBody == null || StatementUtils.isEmptyBlock(elseBody))
                 && ir.method().returnType() != null
                 && ir.method().returnType().kind() == TypeKind.BOOLEAN
                 && cond != null) {
@@ -148,7 +169,16 @@ public final class IfTranslator {
                         consumed.add(fg);
                     }
                 }
-                return new com.bingbaihanji.bdec.ast.stmt.ReturnStatement(retCond);
+                com.bingbaihanji.bdec.ast.stmt.ReturnStatement ret =
+                        new com.bingbaihanji.bdec.ast.stmt.ReturnStatement(retCond);
+                // 保留头组中条件之前的语句(如 new Alert(...)/setTitle 等
+                // 构造与配置调用)——此前直接返回会丢失这些语句导致引用未声明变量.
+                if (!preIfStmts.isEmpty()) {
+                    List<Statement> combined = new ArrayList<>(preIfStmts);
+                    combined.add(ret);
+                    return new BlockStatement(combined);
+                }
+                return ret;
             }
         }
 
@@ -156,12 +186,15 @@ public final class IfTranslator {
         // 实为 "return cond ? trueVal : falseVal".例:"return b ? 1 : 2" 被
         // javac 编译为单一 ireturn(goto 汇合),PHI 在 return 块合并两分支值.
         // 布尔 return 已由上方布尔折叠处理,此处覆盖非布尔及复杂表达式情形.
-        if (!ifInfo.negateCondition()
-                && isTernaryShaped(thenBody)
-                && isTernaryShaped(elseBody)
+        if (topLevel
+                && !ifInfo.negateCondition()
                 && cond != null
                 && !ifInfo.elseBlocks().isEmpty()
-                && isTailReturnPhi(ifInfo.follow(), ir)) {
+                && isTailReturnPhi(ifInfo.follow(), ir)
+                && ((isTernaryShaped(thenBody) && isTernaryShaped(elseBody))
+                    || (isBoolRet
+                        && isPureValueBranch(ifInfo.thenBlocks(), ir)
+                        && isPureValueBranch(ifInfo.elseBlocks(), ir)))) {
             BasicBlock ifFollow = ifInfo.follow();
             Expression trueVal = resolveBranchValue(ops, ifFollow, ir, ifInfo.thenBlocks(), graph);
             Expression falseVal = resolveBranchValue(ops, ifFollow, ir, ifInfo.elseBlocks(), graph);
@@ -178,6 +211,12 @@ public final class IfTranslator {
                     retCond = new CondExpr(ue.operand(), falseVal, trueVal);
                 } else {
                     retCond = new CondExpr(cond, trueVal, falseVal);
+                }
+                // 布尔返回:0/1 字面量转为布尔并将 cond ? true : (cond2 ? ...)
+                // 简化为短路或/与链(如 return a || b || c).
+                if (isBoolRet) {
+                    retCond = simplifyBoolCondExpr(
+                            ExprCleanup.coerceBooleanLiterals(retCond));
                 }
                 // 泛型返回强转:类型变量返回值在分支合并后是擦除的 Object/null
                 //(如 return index<0 ? null : array[...] 对 V get()),
@@ -200,8 +239,7 @@ public final class IfTranslator {
         // 实为 "Type y = cond ? trueVal : falseVal".例:"int y = b ? 1 : 2"
         // 被 javac 编译为单一 istore(goto 汇合),PHI 在 store 块合并两分支值.
         // 此处仅注册 PHI 折叠结果并抑制空 if,声明语句由 follow 组后续翻译生成.
-        if (!ifInfo.negateCondition()
-                && isTernaryShaped(thenBody)
+        if (isTernaryShaped(thenBody)
                 && isTernaryShaped(elseBody)
                 && cond != null
                 && !ifInfo.elseBlocks().isEmpty()) {
@@ -213,17 +251,31 @@ public final class IfTranslator {
                 Expression falseVal = resolveBranchValue(ops, ifFollow, ir, ifInfo.elseBlocks(), graph);
                 if (trueVal != null && falseVal != null) {
                     IrInstruction phi = ref.instruction();
+                    // thenBlocks 来自 false 分支时需要先对条件取反
+                    Expression branchCond = cond;
+                    if (ifInfo.negateCondition()) {
+                        branchCond = AstCleanup.simplifyCondition(
+                                AstCleanup.negateCond(branchCond));
+                    }
                     // 规范化:!x ? a : b → x ? b : a(与 TernaryRewriter 一致)
-                    Expression ternary = (cond instanceof UnExpr ue
+                    Expression ternary = (branchCond instanceof UnExpr ue
                             && ue.operator() == UnaryOperator.NOT)
                             ? new CondExpr(ue.operand(), falseVal, trueVal)
-                            : new CondExpr(cond, trueVal, falseVal);
+                            : new CondExpr(branchCond, trueVal, falseVal);
                     ops.registerPhiReplacement(phi.id(), ternary);
                     // 抑制空 if,声明由 follow 组生成;但头组的非条件语句
                     //(条件之前的局部声明)必须保留,否则引用未声明变量.
                     return preIfStmts.isEmpty() ? null : new BlockStatement(preIfStmts);
                 }
             }
+        }
+
+        // 嵌套 if 的两个分支均不产生语句(值经 PHI 汇入外层表达式):
+        // 不输出空 if,交由父级 resolveBranchValue 按 CFG 递归还原为三元表达式.
+        if (!topLevel
+                && StatementUtils.isEmptyBlock(thenBody)
+                && (elseBody == null || StatementUtils.isEmptyBlock(elseBody))) {
+            return preIfStmts.isEmpty() ? null : new BlockStatement(preIfStmts);
         }
 
         // 当 then 体来自 false 分支(trueTarget==follow)时,
@@ -242,7 +294,7 @@ public final class IfTranslator {
         // 例:if (x >= 0) { ...大块... } else { throw } → if (x < 0) { throw } ...大块...
         if (elseBody != null && AstCleanup.isSimpleTerminal(elseBody)
                 && !AstCleanup.isSimpleTerminal(thenBody)
-                && AstCleanup.countStatements(thenBody) > AstCleanup.countStatements(elseBody) * 2
+                && AstCleanup.countStatements(thenBody) >= AstCleanup.countStatements(elseBody)
                 && cond != null) {
             Statement smallIf = new IfStatement(AstCleanup.negateCond(cond), elseBody, null);
             List<Statement> combined = new ArrayList<>(preIfStmts);
@@ -445,11 +497,29 @@ public final class IfTranslator {
     }
 
     /** 检查分支区域(从 start 到 stop 的可达块)中是否存在指向 joinTarget 的边,
-     *  即该分支最终汇入另一个分支的目标块. */
+     *  即该分支最终汇入另一个分支的目标块(短路 && 链:内层条件失败跳过到下一
+     *  条件的入口).若 joinTarget 只是直通 stop 的跳板(如短路 || 链共享的
+     *  const true 块),则它不是真正的收敛点,保持 follow=stop,交由三元/布尔
+     *  折叠还原完整表达式. */
     static boolean branchJoins(BasicBlock start, BasicBlock joinTarget,
                                BasicBlock stop, ControlFlowGraph graph) {
         if (start == joinTarget || joinTarget == null || start == stop) {
             return false;
+        }
+        int outCount = 0;
+        BasicBlock onlySucc = null;
+        EdgeKind onlyKind = null;
+        for (var e : graph.outgoingOf(joinTarget)) {
+            if (e.kind() == EdgeKind.EXCEPTION) {
+                continue;
+            }
+            outCount++;
+            onlySucc = e.target();
+            onlyKind = e.kind();
+        }
+        if (outCount == 1 && onlySucc == stop
+                && (onlyKind == EdgeKind.GOTO || onlyKind == EdgeKind.FALL_THROUGH)) {
+            return false; // 直通 follow 的跳板/值块(如 || 链共享 const true 块),不是真正的汇入点
         }
         Set<BasicBlock> region = collectReachableBlocks(start, stop, graph);
         for (BasicBlock rb : region) {
@@ -506,17 +576,22 @@ public final class IfTranslator {
         for (BasicBlock gb : group.blocks()) {
             LoopInfo lpInfo = ops.loopAnnotation(gb);
             if (lpInfo != null) {
-                // 未折叠的循环(体内含 continue/break 内部分支):
-                // 递归结构化循环体(与 reduce() 主循环一致)
-                if (group.blocks().size() == 1 && group.first() == lpInfo.header()) {
-                    Statement body = LoopTranslator.translateLoopBodyStructured(ops, lpInfo, allGroups, ir,
-                            consumed, graph, postDom);
-                    if (body != null && !StatementUtils.isEmptyBlock(body)) {
-                        return LoopTranslator.wrapLoopStatement(ops, lpInfo, body, ops.extractCondition(group, ir));
+                ops.pushDeclaredScope();
+                try {
+                    // 未折叠的循环(体内含 continue/break 内部分支):
+                    // 递归结构化循环体(与 reduce() 主循环一致)
+                    if (group.blocks().size() == 1 && group.first() == lpInfo.header()) {
+                        Statement body = LoopTranslator.translateLoopBodyStructured(ops, lpInfo, allGroups, ir,
+                                consumed, graph, postDom);
+                        if (body != null && !StatementUtils.isEmptyBlock(body)) {
+                            return LoopTranslator.wrapLoopStatement(ops, lpInfo, body, ops.extractCondition(group, ir));
+                        }
                     }
+                    Statement body = ops.translateGroup(group, ir);
+                    return LoopTranslator.wrapLoopStatement(ops, lpInfo, body, ops.extractCondition(group, ir));
+                } finally {
+                    ops.popDeclaredScope();
                 }
-                Statement body = ops.translateGroup(group, ir);
-                return LoopTranslator.wrapLoopStatement(ops, lpInfo, body, ops.extractCondition(group, ir));
             }
         }
         // synchronized 块:MONITOR_ENTER 带 SYNCHRONIZED_BLOCK 标记的组
@@ -534,89 +609,11 @@ public final class IfTranslator {
             }
             return SynchronizedTranslator.wrapSynchronized(StatementUtils.blockOf(full), group, ir);
         }
-        // 尝试检测此组是否为嵌套 if-header
+        // 尝试检测此组是否为嵌套 if-header——复用统一的 translateIf 逻辑,
+        // 避免两套实现漂移(三元折叠/条件赋值折叠/声明提升只在一处维护).
         IfInfo nestedIf = detectIfHeader(group, graph, ir, postDom);
         if (nestedIf != null) {
-            Expression cond = AstCleanup.simplifyCondition(ops.extractCondition(group, ir));
-
-            // 翻译头部中的前导条件语句
-            List<Statement> preIfStmts = ops.translateHeaderNonCondition(group, ir);
-
-            // 布尔短路折叠:嵌套 if 同样可能是共享目标菱形(javac 把
-            // "return !(a && b)" 编译为 "C1.false→F, C1.true→C2; C2.true→T,
-            // C2.false→F" 的共享假目标嵌套 if,见 filter 谓词
-            // !(value instanceof String && isEmpty())).顶层 reduce 已折叠,
-            // 但分支体内的嵌套 if 此前被翻译成缺少尾部 return 的嵌套 if,
-            // 布尔方法无法编译.此处与 translateIf 一致地用未取反的原始条件
-            // 调用折叠(取反在后续 negateCondition 分支处理).
-            Statement shortCircuit = foldBooleanShortCircuit(ops, nestedIf, ir, graph,
-                    allGroups, consumed, cond, preIfStmts);
-            if (shortCircuit != null) {
-                return shortCircuit;
-            }
-
-            // then 体来自 false 分支时条件需取反(与 reduce() 主循环一致)
-            if (nestedIf.negateCondition() && cond != null) {
-                cond = new UnExpr(UnaryOperator.NOT, cond);
-                cond = AstCleanup.simplifyCondition(cond);
-            }
-
-            Statement thenBody = translateBranchBody(ops, nestedIf.thenBlocks(), allGroups,
-                    ir, consumed, graph, postDom);
-            Statement elseBody = null;
-            if (!nestedIf.elseBlocks().isEmpty()) {
-                elseBody = translateBranchBody(ops, nestedIf.elseBlocks(), allGroups,
-                        ir, consumed, graph, postDom);
-            }
-            if (StatementUtils.isEmptyBlock(elseBody)) {
-                elseBody = null;
-            }
-
-            // 后处理分支体
-            boolean thenHasReturn = ReturnNormalizer.hasReturnStmt(thenBody);
-            boolean elseHasReturn = ReturnNormalizer.hasReturnStmt(elseBody);
-            boolean isBoolRet = ir.method().returnType() != null
-                    && ir.method().returnType().kind() == TypeKind.BOOLEAN;
-            boolean isVoidRet = ir.method().returnType() != null
-                    && ir.method().returnType().kind() == TypeKind.VOID;
-            if (thenHasReturn != elseHasReturn) {
-                if (thenHasReturn) {
-                    thenBody = ReturnNormalizer.stripOrphanExprs(thenBody);
-                    if (elseBody != null) {
-                        elseBody = ReturnNormalizer.wrapAsReturn(elseBody, isBoolRet, isVoidRet);
-                    }
-                } else {
-                    if (thenBody != null) {
-                        thenBody = ReturnNormalizer.wrapAsReturn(thenBody, isBoolRet, isVoidRet);
-                    }
-                    elseBody = ReturnNormalizer.stripOrphanExprs(elseBody);
-                }
-            }
-
-            // if 结构规范化(与 reduce() 主循环一致):
-            // then 大块 + else 简单终止 → if (!cond) { 小 } 后接大块
-            if (elseBody != null && AstCleanup.isSimpleTerminal(elseBody)
-                    && !AstCleanup.isSimpleTerminal(thenBody)
-                    && AstCleanup.countStatements(thenBody) > AstCleanup.countStatements(elseBody) * 2
-                    && cond != null) {
-                Statement smallIf = new IfStatement(AstCleanup.negateCond(cond), elseBody, null);
-                List<Statement> combined = new ArrayList<>(preIfStmts);
-                combined.add(smallIf);
-                combined.add(thenBody);
-                return new BlockStatement(combined);
-            }
-
-            Statement ifStmt = new IfStatement(
-                    cond != null ? cond : new com.bingbaihanji.bdec.ast.expr.LitExpr(true, JavaType.BOOLEAN),
-                    thenBody != null ? thenBody : new BlockStatement(List.of()),
-                    elseBody);
-
-            if (!preIfStmts.isEmpty()) {
-                List<Statement> combined = new ArrayList<>(preIfStmts);
-                combined.add(ifStmt);
-                return new BlockStatement(combined);
-            }
-            return ifStmt;
+            return translateIf(ops, nestedIf, group, ir, allGroups, consumed, graph, postDom, false);
         }
 
         // 非嵌套 if-header——按普通方式翻译
@@ -732,6 +729,189 @@ public final class IfTranslator {
             ops.setCurrentBranchBlocks(prevBranchBlocks);
             ops.popDeclaredScope(); // 弹出分支作用域
         }
+    }
+
+    /** 收集分支内赋值、在分支外被读取的局部变量,提升为 if 前的无初值声明. */
+    private static List<Statement> hoistBranchVariables(ReducerOps ops, IfInfo ifInfo,
+                                                        LinearIr ir) {
+        Set<BasicBlock> branchBlocks = new HashSet<>();
+        branchBlocks.addAll(ifInfo.thenBlocks());
+        branchBlocks.addAll(ifInfo.elseBlocks());
+        if (branchBlocks.isEmpty()) {
+            return List.of();
+        }
+        Map<String, List<Variable>> storedByName = new LinkedHashMap<>();
+        for (BasicBlock b : branchBlocks) {
+            for (IrInstruction insn : ir.instructionsOf(b)) {
+                if (insn.opcode() == IrOpcode.STORE && insn.operands().size() >= 2
+                        && insn.operands().get(0) instanceof Variable v
+                        && !v.isParameter() && !"this".equals(v.name())) {
+                    storedByName.computeIfAbsent(v.name(), k -> new ArrayList<>()).add(v);
+                }
+            }
+        }
+        if (storedByName.isEmpty()) {
+            return List.of();
+        }
+        Map<String, Set<Integer>> readSlotsByName = new HashMap<>();
+        BasicBlock follow = ifInfo.follow();
+        if (follow != null) {
+            for (IrInstruction insn : ir.instructionsOf(follow)) {
+                if (insn.opcode() == IrOpcode.STORE) {
+                    for (int i = 1; i < insn.operands().size(); i++) {
+                        addReadVarSlot(insn.operands().get(i), readSlotsByName);
+                    }
+                } else if (insn.opcode() == IrOpcode.INC) {
+                    if (!insn.operands().isEmpty()) {
+                        addReadVarSlot(insn.operands().get(0), readSlotsByName);
+                    }
+                } else {
+                    for (Value op : insn.operands()) {
+                        addReadVarSlot(op, readSlotsByName);
+                    }
+                }
+            }
+        }
+        List<Statement> decls = new ArrayList<>();
+        for (Map.Entry<String, List<Variable>> e : storedByName.entrySet()) {
+            String name = e.getKey();
+            Set<Integer> readSlots = readSlotsByName.get(name);
+            if (readSlots == null || readSlots.isEmpty()) {
+                continue;
+            }
+            // 按 Variable 槽位身份匹配分支写入与汇合点读取,避免无 LVT 同槽
+            // 版本复用或同名不同槽的两个变量被误当成同一源码变量提升.
+            Variable chosen = null;
+            for (Variable v : e.getValue()) {
+                if (readSlots.contains(v.slot())) {
+                    chosen = v;
+                    break;
+                }
+            }
+            if (chosen == null) {
+                continue;
+            }
+            JavaType t = chosen.genericType() != null ? chosen.genericType() : chosen.type();
+            boolean typeCompatible = true;
+            for (Variable other : e.getValue()) {
+                JavaType ot = other.genericType() != null ? other.genericType() : other.type();
+                if (!ExprCleanup.sameType(t, ot)) {
+                    typeCompatible = false;
+                    break;
+                }
+            }
+            if (!typeCompatible) {
+                continue;
+            }
+            if (!ops.tryDeclareVar(name)) {
+                continue; // 已在外层声明
+            }
+            decls.add(new com.bingbaihanji.bdec.ast.stmt.VariableDeclaration(
+                    ExprCleanup.wildcardBound(t), name, null));
+        }
+        return decls;
+    }
+
+    /** 将值中的变量名 → 槽位集合加入映射(仅直接 Variable 操作数). */
+    private static void addReadVarSlot(Value op, Map<String, Set<Integer>> out) {
+        if (op instanceof Variable v) {
+            out.computeIfAbsent(v.name(), k -> new HashSet<>()).add(v.slot());
+        }
+    }
+
+    /** 分支区域内是否只有值计算指令(无 STORE/RETURN/void 调用等语句根). */
+    private static boolean isPureValueBranch(Set<BasicBlock> blocks, LinearIr ir) {
+        for (BasicBlock b : blocks) {
+            for (IrInstruction insn : ir.instructionsOf(b)) {
+                if (StatementUtils.isStatementRoot(insn)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /** 布尔条件表达式化简:cond ? true : e → cond || e;cond ? false : e → !cond && e;
+     *  cond ? e : false → cond && e;cond ? e : true → !cond || e,并做常量折叠. */
+    private static Expression simplifyBoolCondExpr(Expression e) {
+        if (e instanceof CondExpr c) {
+            Expression cond = simplifyBoolCondExpr(c.condition());
+            Expression t = simplifyBoolCondExpr(c.trueExpr());
+            Expression f = simplifyBoolCondExpr(c.falseExpr());
+            Boolean tb = boolLiteralValue(t);
+            Boolean fb = boolLiteralValue(f);
+            if (tb != null) {
+                return tb ? simplifyOr(cond, f) : simplifyAnd(AstCleanup.negateCond(cond), f);
+            }
+            if (fb != null) {
+                return !fb ? simplifyAnd(cond, t) : simplifyOr(AstCleanup.negateCond(cond), t);
+            }
+            return new CondExpr(cond, t, f);
+        }
+        if (e instanceof BinExpr b) {
+            Expression l = simplifyBoolCondExpr(b.left());
+            Expression r = simplifyBoolCondExpr(b.right());
+            if (b.operator() == BinaryOperator.OR) {
+                return simplifyOr(l, r);
+            }
+            if (b.operator() == BinaryOperator.AND) {
+                return simplifyAnd(l, r);
+            }
+            if (l != b.left() || r != b.right()) {
+                return new BinExpr(b.operator(), l, r);
+            }
+            return e;
+        }
+        if (e instanceof UnExpr u && u.operator() == UnaryOperator.NOT) {
+            Expression o = simplifyBoolCondExpr(u.operand());
+            if (o instanceof UnExpr inner && inner.operator() == UnaryOperator.NOT) {
+                return inner.operand();
+            }
+            if (o != u.operand()) {
+                return new UnExpr(UnaryOperator.NOT, o);
+            }
+        }
+        return e;
+    }
+
+    /** a || b 的常量折叠. */
+    private static Expression simplifyOr(Expression a, Expression b) {
+        Boolean av = boolLiteralValue(a);
+        Boolean bv = boolLiteralValue(b);
+        if (Boolean.TRUE.equals(av) || Boolean.TRUE.equals(bv)) {
+            return new com.bingbaihanji.bdec.ast.expr.LitExpr(true, JavaType.BOOLEAN);
+        }
+        if (Boolean.FALSE.equals(av)) {
+            return b;
+        }
+        if (Boolean.FALSE.equals(bv)) {
+            return a;
+        }
+        return new BinExpr(BinaryOperator.OR, a, b);
+    }
+
+    /** a && b 的常量折叠. */
+    private static Expression simplifyAnd(Expression a, Expression b) {
+        Boolean av = boolLiteralValue(a);
+        Boolean bv = boolLiteralValue(b);
+        if (Boolean.FALSE.equals(av) || Boolean.FALSE.equals(bv)) {
+            return new com.bingbaihanji.bdec.ast.expr.LitExpr(false, JavaType.BOOLEAN);
+        }
+        if (Boolean.TRUE.equals(av)) {
+            return b;
+        }
+        if (Boolean.TRUE.equals(bv)) {
+            return a;
+        }
+        return new BinExpr(BinaryOperator.AND, a, b);
+    }
+
+    private static Boolean boolLiteralValue(Expression e) {
+        if (e instanceof com.bingbaihanji.bdec.ast.expr.LitExpr lit
+                && lit.value() instanceof Boolean b) {
+            return b;
+        }
+        return null;
     }
 
     /** 判断 follow 块是否为"尾部 return 的 PHI 汇合":块内 RETURN 的操作数是 PHI.

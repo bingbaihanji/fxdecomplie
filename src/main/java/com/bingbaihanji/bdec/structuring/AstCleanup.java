@@ -13,8 +13,10 @@ import com.bingbaihanji.bdec.ast.stmt.IfStatement;
 import com.bingbaihanji.bdec.ast.stmt.LoopStatement;
 import com.bingbaihanji.bdec.ast.stmt.ReturnStatement;
 import com.bingbaihanji.bdec.ast.stmt.Statement;
+import com.bingbaihanji.bdec.ast.stmt.SwitchStatement;
 import com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement;
 import com.bingbaihanji.bdec.ast.stmt.TryStatement;
+import com.bingbaihanji.bdec.ast.stmt.VariableDeclaration;
 import com.bingbaihanji.bdec.cfg.BasicBlock;
 import com.bingbaihanji.bdec.cfg.ControlFlowGraph;
 import com.bingbaihanji.bdec.cfg.EdgeKind;
@@ -41,7 +43,7 @@ final class AstCleanup {
 
     /** 语句是否为简单终止语句(单条 throw/return 或仅含一条的块) */
     static boolean isSimpleTerminal(Statement s) {
-        if (s instanceof ReturnStatement
+        if (s instanceof com.bingbaihanji.bdec.ast.stmt.ReturnStatement
                 || s instanceof com.bingbaihanji.bdec.ast.stmt.ThrowStatement) {
             return true;
         }
@@ -69,7 +71,7 @@ final class AstCleanup {
     /** 条件取反并简化 */
     static Expression negateCond(Expression cond) {
         if (cond == null) {
-            return new LitExpr(true, JavaType.BOOLEAN);
+            return new com.bingbaihanji.bdec.ast.expr.LitExpr(true, JavaType.BOOLEAN);
         }
         return simplifyCondition(new UnExpr(UnaryOperator.NOT, cond));
     }
@@ -101,7 +103,7 @@ final class AstCleanup {
             return false;
         }
         Statement last = body.getLast();
-        if (last instanceof ReturnStatement
+        if (last instanceof com.bingbaihanji.bdec.ast.stmt.ReturnStatement
                 || last instanceof com.bingbaihanji.bdec.ast.stmt.ThrowStatement
                 || last instanceof com.bingbaihanji.bdec.ast.stmt.BreakStatement
                 || last.kind() == com.bingbaihanji.bdec.ast.AstKind.CONTINUE) {
@@ -119,7 +121,7 @@ final class AstCleanup {
         if (s == null) {
             return false;
         }
-        if (s instanceof ReturnStatement
+        if (s instanceof com.bingbaihanji.bdec.ast.stmt.ReturnStatement
                 || s instanceof com.bingbaihanji.bdec.ast.stmt.ThrowStatement
                 || s instanceof com.bingbaihanji.bdec.ast.stmt.BreakStatement
                 || s.kind() == com.bingbaihanji.bdec.ast.AstKind.CONTINUE) {
@@ -139,6 +141,12 @@ final class AstCleanup {
      *  字符串拼接等表达式作为孤立语句在 switch case 中是无效 Java.
      *  包装后,其后的语句均不可达,全部截断. */
     static List<Statement> wrapOrphansAsReturns(List<Statement> body) {
+        return wrapOrphansAsReturns(body, null);
+    }
+
+    /** 同 {@link #wrapOrphansAsReturns(List)},但用方法返回类型过滤结果类型不匹配的
+     *  被丢弃调用(如 void 上下文中的 StringBuilder.append 被 pop,不能当作 switch 返回值). */
+    static List<Statement> wrapOrphansAsReturns(List<Statement> body, JavaType returnType) {
         List<Statement> result = new ArrayList<>(body);
         for (int i = result.size() - 1; i >= 0; i--) {
             Statement s = result.get(i);
@@ -146,7 +154,8 @@ final class AstCleanup {
                     && es.expression() != null
                     && !StatementUtils.isIgnorableExpr(es.expression())
                     && !StatementUtils.isVoidExpr(es.expression())
-                    && !StatementUtils.isAssignExpr(es.expression())) {
+                    && !StatementUtils.isAssignExpr(es.expression())
+                    && isCompatibleReturnValue(es.expression(), returnType)) {
                 result.set(i, new ReturnStatement(es.expression()));
                 // 截断其后的所有语句(return 后不可达)
                 if (i + 1 < result.size()) {
@@ -156,6 +165,47 @@ final class AstCleanup {
             }
         }
         return result;
+    }
+
+    private static boolean isCompatibleReturnValue(Expression e, JavaType returnType) {
+        if (returnType == null || returnType.kind() == com.bingbaihanji.bdec.type.TypeKind.TYPE_VARIABLE) {
+            return true;
+        }
+        if ("java/lang/Object".equals(returnType.internalName())) {
+            return true;
+        }
+        JavaType et = knownExprType(e);
+        if (et == null) {
+            return true; // 类型未知(变量/字段等):保守保留原有包装行为
+        }
+        if (returnType.kind() == com.bingbaihanji.bdec.type.TypeKind.BOOLEAN
+                && et.kind() == com.bingbaihanji.bdec.type.TypeKind.INT) {
+            return true; // 布尔方法中的 0/1 常量稍后转换
+        }
+        if (returnType.internalName() == null || et.internalName() == null) {
+            return returnType.kind() == et.kind();
+        }
+        return returnType.internalName().equals(et.internalName());
+    }
+
+    private static JavaType knownExprType(Expression e) {
+        if (e instanceof com.bingbaihanji.bdec.ast.expr.InvocationExpr inv) {
+            return inv.returnType();
+        }
+        if (e instanceof com.bingbaihanji.bdec.ast.expr.NewExpr ne) {
+            return ne.instantiatedType();
+        }
+        if (e instanceof com.bingbaihanji.bdec.ast.expr.CastExpr ce) {
+            return ce.targetType();
+        }
+        if (e instanceof LitExpr lit) {
+            return lit.type();
+        }
+        if (e instanceof com.bingbaihanji.bdec.ast.expr.CondExpr c) {
+            JavaType t = knownExprType(c.trueExpr());
+            return t != null ? t : knownExprType(c.falseExpr());
+        }
+        return null;
     }
 
     /**
@@ -216,9 +266,13 @@ final class AstCleanup {
                     continue;
                 }
                 // 剥离仅为 varN 的 ExpressionStatement(未消费的加载)
-                if (s instanceof ExpressionStatement es
+                if (s instanceof com.bingbaihanji.bdec.ast.stmt.ExpressionStatement es
                         && es.expression() instanceof VarExpr v
                         && v.name().equals(monObj)) {
+                    continue;
+                }
+                // 剥离 DUP+ASTORE 临时副本的重赋值(如 var6 = this;)
+                if (isTypicalSyncTempAssign(s, monObj)) {
                     continue;
                 }
                 // 剥离处理器伪影:while(true){Throwable varN; throw varN;}
@@ -268,7 +322,7 @@ final class AstCleanup {
                     }
                 }
                 // 剥离不可达代码之后的 "return;"(synchronized 体清理)
-                if (s instanceof ReturnStatement r
+                if (s instanceof com.bingbaihanji.bdec.ast.stmt.ReturnStatement r
                         && r.value() == null) {
                     continue;
                 }
@@ -288,6 +342,21 @@ final class AstCleanup {
     }
 
     /** 检查变量声明是否类似于 synchronized 临时副本 */
+    /** 是否为 synchronized 临时副本的重赋值语句(如 var6 = this;). */
+    static boolean isTypicalSyncTempAssign(Statement s, String monObj) {
+        if (!(s instanceof com.bingbaihanji.bdec.ast.stmt.ExpressionStatement es)
+                || !(es.expression() instanceof com.bingbaihanji.bdec.ast.expr.AssignExpr a)
+                || !(a.target() instanceof VarExpr tv)
+                || !(a.value() instanceof VarExpr val)) {
+            return false;
+        }
+        if (!"this".equals(val.name())) {
+            return false;
+        }
+        return (monObj != null && monObj.equals(tv.name()))
+                || (tv.name().startsWith("var") && tv.name().length() <= 5);
+    }
+
     static boolean isTypicalSyncTemp(com.bingbaihanji.bdec.ast.stmt.VariableDeclaration vd) {
         String name = vd.name();
         return (name.startsWith("var") && name.length() <= 5)
@@ -295,8 +364,8 @@ final class AstCleanup {
     }
 
     /** Recursively remove catch-duplicate statements from a block. */
-    static boolean stripFromBlock(List<Statement> stmts, int idx,
-                                  Set<String> catchTexts) {
+    static boolean stripFromBlock(java.util.List<Statement> stmts, int idx,
+                                  java.util.Set<String> catchTexts) {
         if (idx >= stmts.size()) {
             return false;
         }
@@ -311,7 +380,7 @@ final class AstCleanup {
         }
         // Recurse into nested blocks: check their first statement
         if (s instanceof BlockStatement bs) {
-            List<Statement> inner = new ArrayList<>(bs.statements());
+            java.util.List<Statement> inner = new java.util.ArrayList<>(bs.statements());
             boolean changed = false;
             for (int k = 0; k < inner.size(); k++) {
                 changed |= stripFromBlock(inner, k, catchTexts);
@@ -329,7 +398,7 @@ final class AstCleanup {
      * the parent method body, recursively checking nested blocks.
      */
     static BlockStatement stripLeakedCatchStmts(BlockStatement root) {
-        List<Statement> stmts = new ArrayList<>(root.statements());
+        java.util.List<Statement> stmts = new java.util.ArrayList<>(root.statements());
         boolean changed = false;
         // First, recursively process nested blocks
         for (int i = 0; i < stmts.size(); i++) {
@@ -341,7 +410,7 @@ final class AstCleanup {
         // Then strip duplicates at this level
         for (int i = 0; i < stmts.size(); i++) {
             if (stmts.get(i) instanceof TryStatement ts && ts.catchClauses() != null) {
-                Set<String> catchTexts = new java.util.HashSet<>();
+                java.util.Set<String> catchTexts = new java.util.HashSet<>();
                 for (var cc : ts.catchClauses()) {
                     if (cc.body() instanceof BlockStatement cb) {
                         for (Statement cs : cb.statements()) {
@@ -375,9 +444,14 @@ final class AstCleanup {
                     i--; // 重新检查此索引处的新元素
                 }
                 // 剥离 ExpressionStatement "varN"(未消费的加载)
-                if (i >= 0 && stmts.get(i) instanceof ExpressionStatement es
+                if (i >= 0 && stmts.get(i) instanceof com.bingbaihanji.bdec.ast.stmt.ExpressionStatement es
                         && es.expression() instanceof VarExpr v
                         && v.name().startsWith("var")) {
+                    stmts.remove(i);
+                    i--;
+                }
+                // 剥离 varN = this(同步临时副本的重赋值)
+                if (i >= 0 && isTypicalSyncTempAssign(stmts.get(i), null)) {
                     stmts.remove(i);
                     i--;
                 }
@@ -451,24 +525,308 @@ final class AstCleanup {
                         bodyStripped != null ? bodyStripped : new BlockStatement(List.of()));
             }
 
-            // 递归处理 TryStatement 的 try 体和 catch 体.
-            // finally 体本身不剥离——patterns 就是 finally 体的语句,
-            // 剥离会导致 finallyBody 整体被匹配为 null,输出空 try.
+            // 不递归剥离嵌套 TryStatement 的 try/catch 体:
+            // 用户源码 try-with-resources 外层的 finally 内常有独立的
+            // try { delete } catch(...){...}; 其 try 体与 finally 清理语句
+            // 文本相同但不是去糖化副本,剥离会把用户 try 体清空导致编译失败.
             case TryStatement t -> {
-                Statement tryStripped = stripMatchingFinally(t.tryBody(), patterns);
-                List<TryStatement.CatchClause> cc = new ArrayList<>();
-                for (var c : t.catchClauses()) {
-                    Statement bodyStripped = stripMatchingFinally(c.body(), patterns);
-                    cc.add(new TryStatement.CatchClause(
-                            c.exceptionType(), c.varName(),
-                            bodyStripped != null ? bodyStripped : new BlockStatement(List.of())));
-                }
-                return new TryStatement(
-                        tryStripped != null ? tryStripped : new BlockStatement(List.of()),
-                        cc, t.finallyBody());
+                return t;
             }
             default -> {
             }
+        }
+        return s;
+    }
+
+    /** 递归收集语句树中所有局部变量声明名(含分支/循环/try 内部). */
+    static void collectDeclaredNames(Statement s, Set<String> out) {
+        if (s == null || out == null) {
+            return;
+        }
+        switch (s) {
+            case VariableDeclaration vd -> out.add(vd.name());
+            case BlockStatement bs -> {
+                for (Statement c : bs.statements()) {
+                    collectDeclaredNames(c, out);
+                }
+            }
+            case IfStatement i -> {
+                collectDeclaredNames(i.thenBranch(), out);
+                collectDeclaredNames(i.elseBranch(), out);
+            }
+            case LoopStatement l -> collectDeclaredNames(l.body(), out);
+            case TryStatement t -> {
+                collectDeclaredNames(t.tryBody(), out);
+                for (var cc : t.catchClauses()) {
+                    collectDeclaredNames(cc.body(), out);
+                }
+                collectDeclaredNames(t.finallyBody(), out);
+            }
+            case SynchronizedStatement sy -> collectDeclaredNames(sy.body(), out);
+            case SwitchStatement sw -> {
+                for (var cg : sw.cases()) {
+                    for (Statement c : cg.body()) {
+                        collectDeclaredNames(c, out);
+                    }
+                }
+            }
+            default -> {
+            }
+        }
+    }
+
+    /** 语句偏移是否落在给定闭区间集合内(偏移未知 -1 永不命中). */
+    private static boolean offsetInRanges(int offset, List<int[]> ranges) {
+        if (offset < 0 || ranges == null) {
+            return false;
+        }
+        for (int[] r : ranges) {
+            if (offset >= r[0] && offset <= r[1]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 递归移除编译器/结构化阶段合成的 void {@code return;}(sourceOffset 为 -1).
+     *
+     * <p>若 void 方法 if 的一个分支显式 return,IfTranslator 的返回归一化会给
+     * 另一分支追加合成 {@code return;},这会跳过 if 之后的代码(语义偏差).
+     * 真实字节码 RETURN 均带有效偏移,仅移除无偏移合成项.</p>
+     */
+    static Statement stripSyntheticVoidReturns(Statement s) {
+        if (s == null) {
+            return null;
+        }
+        if (s instanceof ReturnStatement rs && rs.value() == null && rs.sourceOffset() < 0) {
+            return null;
+        }
+        if (s instanceof BlockStatement bs) {
+            List<Statement> out = new ArrayList<>();
+            boolean changed = false;
+            for (Statement c : bs.statements()) {
+                Statement r = stripSyntheticVoidReturns(c);
+                if (r != c) {
+                    changed = true;
+                }
+                if (r != null) {
+                    out.add(r);
+                }
+            }
+            if (!changed) {
+                return s;
+            }
+            return out.isEmpty() ? new BlockStatement(List.of()) : new BlockStatement(out);
+        }
+        if (s instanceof IfStatement i) {
+            Statement then = stripSyntheticVoidReturns(i.thenBranch());
+            Statement els = i.elseBranch() != null
+                    ? stripSyntheticVoidReturns(i.elseBranch()) : null;
+            if (then == i.thenBranch() && els == i.elseBranch()) {
+                return s;
+            }
+            return Statement.inheritSourceOffset(i, new IfStatement(i.condition(),
+                    then != null ? then : new BlockStatement(List.of()), els));
+        }
+        if (s instanceof LoopStatement l) {
+            Statement body = stripSyntheticVoidReturns(l.body());
+            if (body == l.body()) {
+                return s;
+            }
+            return Statement.inheritSourceOffset(l, new LoopStatement(l.loopKind(),
+                    l.initExpr(), l.condition(), l.incrExpr(), body != null ? body : new BlockStatement(List.of()),
+                    l.forEachVar(), l.forEachVarType()));
+        }
+        if (s instanceof TryStatement t) {
+            Statement tb = stripSyntheticVoidReturns(t.tryBody());
+            boolean changed = tb != t.tryBody();
+            List<TryStatement.CatchClause> cc = new ArrayList<>();
+            for (var c : t.catchClauses()) {
+                Statement cb = stripSyntheticVoidReturns(c.body());
+                if (cb != c.body()) {
+                    changed = true;
+                }
+                cc.add(cb == c.body() ? c : new TryStatement.CatchClause(
+                        c.exceptionType(), c.varName(),
+                        cb != null ? cb : new BlockStatement(List.of())));
+            }
+            Statement fin = t.finallyBody() != null
+                    ? stripSyntheticVoidReturns(t.finallyBody()) : null;
+            if (fin != t.finallyBody()) {
+                changed = true;
+            }
+            if (!changed) {
+                return s;
+            }
+            return Statement.inheritSourceOffset(t, new TryStatement(
+                    tb != null ? tb : new BlockStatement(List.of()), cc, fin, t.resources()));
+        }
+        if (s instanceof SynchronizedStatement sy) {
+            Statement body = stripSyntheticVoidReturns(sy.body());
+            if (body == sy.body()) {
+                return s;
+            }
+            return Statement.inheritSourceOffset(sy, new SynchronizedStatement(
+                    sy.monitorObject(), body != null ? body : new BlockStatement(List.of())));
+        }
+        if (s instanceof SwitchStatement sw) {
+            List<SwitchStatement.CaseGroup> cases = new ArrayList<>();
+            boolean changed = false;
+            for (var cg : sw.cases()) {
+                List<Statement> body = new ArrayList<>();
+                for (Statement c : cg.body()) {
+                    Statement r = stripSyntheticVoidReturns(c);
+                    if (r != c) {
+                        changed = true;
+                    }
+                    if (r != null) {
+                        body.add(r);
+                    }
+                }
+                cases.add(new SwitchStatement.CaseGroup(cg.labels(), body, cg.isDefault()));
+            }
+            if (!changed) {
+                return s;
+            }
+            return Statement.inheritSourceOffset(sw, new SwitchStatement(
+                    sw.discriminant(), cases, sw.isExpression()));
+        }
+        return s;
+    }
+
+    /** 语句是否为空块或 null. */
+    private static boolean isEmptyBlockStmt(Statement s) {
+        return s == null || (s instanceof BlockStatement bs && bs.statements().isEmpty());
+    }
+
+    /**
+     * 按字节码偏移区间剥离 try 体中与 finally 正常路径副本对应的语句.
+     *
+     * <p>与 {@link #stripDuplicatedFinally} 的结构化比较相比,基于 IR 计算出的
+     * 指令偏移区间可以精确命中循环副本、临时数组声明、不同临时变量名的赋值等
+     * 结构比较难以识别的重复代码;return/throw 语句永不剥离,保证控制流保留.</p>
+     */
+    static Statement stripByOffsetRanges(Statement s, List<int[]> ranges) {
+        if (s == null || ranges == null || ranges.isEmpty()) {
+            return s;
+        }
+        if (!(s instanceof ReturnStatement) && !(s instanceof com.bingbaihanji.bdec.ast.stmt.ThrowStatement)
+                && offsetInRanges(s.sourceOffset(), ranges)) {
+            return null;
+        }
+        if (s instanceof BlockStatement bs) {
+            List<Statement> out = new ArrayList<>();
+            boolean changed = false;
+            for (Statement c : bs.statements()) {
+                Statement r = stripByOffsetRanges(c, ranges);
+                if (r != c) {
+                    changed = true;
+                }
+                if (r != null) {
+                    out.add(r);
+                }
+            }
+            if (!changed) {
+                return s;
+            }
+            return out.isEmpty() ? null : new BlockStatement(out);
+        }
+        if (s instanceof IfStatement i) {
+            Statement then = stripByOffsetRanges(i.thenBranch(), ranges);
+            Statement els = i.elseBranch() != null
+                    ? stripByOffsetRanges(i.elseBranch(), ranges) : null;
+            if (then == i.thenBranch() && els == i.elseBranch()) {
+                return s;
+            }
+            if (isEmptyBlockStmt(then) && isEmptyBlockStmt(els)) {
+                return null;
+            }
+            return Statement.inheritSourceOffset(i, new IfStatement(i.condition(),
+                    then != null ? then : new BlockStatement(List.of()), els));
+        }
+        if (s instanceof LoopStatement l) {
+            Statement body = stripByOffsetRanges(l.body(), ranges);
+            if (body == l.body()) {
+                return s;
+            }
+            if (isEmptyBlockStmt(body)) {
+                return null;
+            }
+            if (l.loopKind() == LoopStatement.LoopKind.FOR_EACH) {
+                return Statement.inheritSourceOffset(l, new LoopStatement(l.loopKind(),
+                        l.forEachVar(), l.condition(), body, l.forEachVarType()));
+            }
+            if (l.initExpr() != null || l.incrExpr() != null) {
+                return Statement.inheritSourceOffset(l, new LoopStatement(l.loopKind(),
+                        l.initExpr(), l.condition(), l.incrExpr(), body));
+            }
+            return Statement.inheritSourceOffset(l, new LoopStatement(l.loopKind(),
+                    l.condition(), body));
+        }
+        if (s instanceof TryStatement t) {
+            Statement tb = stripByOffsetRanges(t.tryBody(), ranges);
+            boolean changed = tb != t.tryBody();
+            List<TryStatement.CatchClause> cc = new ArrayList<>();
+            for (var c : t.catchClauses()) {
+                Statement cb = stripByOffsetRanges(c.body(), ranges);
+                if (cb != c.body()) {
+                    changed = true;
+                }
+                cc.add(cb == c.body() ? c : new TryStatement.CatchClause(
+                        c.exceptionType(), c.varName(),
+                        cb != null ? cb : new BlockStatement(List.of())));
+            }
+            Statement fin = t.finallyBody() != null
+                    ? stripByOffsetRanges(t.finallyBody(), ranges) : null;
+            if (fin != t.finallyBody()) {
+                changed = true;
+            }
+            if (!changed) {
+                return s;
+            }
+            if (isEmptyBlockStmt(tb) && fin == null && t.resources().isEmpty()
+                    && (!cc.isEmpty() || t.catchClauses().isEmpty())) {
+                // 剥离 finally 副本后 try 体为空:源码层面不可能抛异常,
+                // catch 子句不可达(如 TWR 返回路径 close 被剥离后的空 try-catch),
+                // 整体移除避免留下空 try 与重复 catch.
+                return null;
+            }
+            return Statement.inheritSourceOffset(t, new TryStatement(
+                    tb != null ? tb : new BlockStatement(List.of()), cc, fin, t.resources()));
+        }
+        if (s instanceof SynchronizedStatement sy) {
+            Statement body = stripByOffsetRanges(sy.body(), ranges);
+            if (body == sy.body()) {
+                return s;
+            }
+            if (isEmptyBlockStmt(body)) {
+                return null;
+            }
+            return Statement.inheritSourceOffset(sy, new SynchronizedStatement(
+                    sy.monitorObject(), body));
+        }
+        if (s instanceof SwitchStatement sw) {
+            List<SwitchStatement.CaseGroup> cases = new ArrayList<>();
+            boolean changed = false;
+            for (var cg : sw.cases()) {
+                List<Statement> body = new ArrayList<>();
+                for (Statement c : cg.body()) {
+                    Statement r = stripByOffsetRanges(c, ranges);
+                    if (r != c) {
+                        changed = true;
+                    }
+                    if (r != null) {
+                        body.add(r);
+                    }
+                }
+                cases.add(new SwitchStatement.CaseGroup(cg.labels(), body, cg.isDefault()));
+            }
+            if (!changed) {
+                return s;
+            }
+            return Statement.inheritSourceOffset(sw, new SwitchStatement(
+                    sw.discriminant(), cases, sw.isExpression()));
         }
         return s;
     }

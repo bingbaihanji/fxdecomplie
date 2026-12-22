@@ -235,15 +235,10 @@ public record MethodModel(
         if (windowBest != null) {
             return windowBest;
         }
-        LocalVariableEntry best = null;
-        for (LocalVariableEntry entry : localVarEntries) {
-            if (entry.slot() == slot && entry.startPc() <= pc
-                    && filter.test(entry)
-                    && (best == null || entry.startPc() > best.startPc())) {
-                best = entry;
-            }
-        }
-        return best;
+        // 不再回退到 startPc<=pc 的已结束条目:槽位复用后该条目属于前一个
+        // 已结束作用域的变量(如 for-each 迭代器槽位复用前一个 element 槽位),
+        // 误用会产生同名变量冲突或错误命名.无精确/窗口匹配时交由调用方使用通用名.
+        return null;
     }
 
     /**

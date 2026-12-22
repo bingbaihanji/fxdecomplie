@@ -126,10 +126,16 @@ public final class ExpressionTranslator {
         if (name != null && !name.startsWith("var")) {
             return new VarExpr(name);
         }
-        if (var.version() > 0) {
-            return new VarExpr("var" + var.slot());
+        // 无 LVT 的槽位复用冲突由 VariableFactory 赋予唯一合成名 varN_ver,
+        // 不能丢弃该名称退回同槽旧名(否则两个不同变量被当成同一个).
+        String defaultName = "var" + var.slot();
+        if (name != null && name.startsWith("var") && !name.equals(defaultName)) {
+            return new VarExpr(name);
         }
-        return new VarExpr(name != null ? name : "var" + var.slot());
+        if (var.version() > 0) {
+            return new VarExpr(defaultName);
+        }
+        return new VarExpr(name != null ? name : defaultName);
     }
 
     // ── 名称工具 ──

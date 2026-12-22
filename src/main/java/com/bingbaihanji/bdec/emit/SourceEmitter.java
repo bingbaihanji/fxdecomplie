@@ -186,7 +186,7 @@ public class SourceEmitter {
     }
 
     /** 发射 exports/opens 子句的 to 目标模块列表(空列表表示无限制). */
-    private void emitToModules(List<String> toModules, IndentWriter w) {
+    private void emitToModules(java.util.List<String> toModules, IndentWriter w) {
         if (!toModules.isEmpty()) {
             w.space().token("to").space().write(String.join(", ", toModules));
         }
@@ -238,7 +238,7 @@ public class SourceEmitter {
         // 如 "implements @A Runnable, Serializable")
         if (!type.interfaceNames().isEmpty()) {
             w.space().token(type.isInterface() ? "extends" : "implements").space();
-            List<String> ifAnns = type.interfaceAnnotations();
+            java.util.List<String> ifAnns = type.interfaceAnnotations();
             for (int i = 0; i < type.interfaceNames().size(); i++) {
                 if (i > 0) {
                     w.write(", ");

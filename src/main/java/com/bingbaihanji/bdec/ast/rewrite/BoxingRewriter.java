@@ -189,7 +189,15 @@ public class BoxingRewriter implements RewriteRule {
         if (name == null || !UNBOX_METHODS.containsKey(name)) {
             return false;
         }
-        return inv.target() != null && inv.arguments().isEmpty();
+        if (inv.target() == null || !inv.arguments().isEmpty()) {
+            return false;
+        }
+        // (Number) 显式标记表示 Number 上的真实数值转换,不是编译器插入的拆箱.
+        if (inv.target() instanceof CastExpr cast && cast.targetType() != null
+                && "java/lang/Number".equals(cast.targetType().internalName())) {
+            return false;
+        }
+        return true;
     }
 
     /** 检查是否为装箱方法调用(如 Integer.valueOf(x)),静态调用且恰好一个参数 */

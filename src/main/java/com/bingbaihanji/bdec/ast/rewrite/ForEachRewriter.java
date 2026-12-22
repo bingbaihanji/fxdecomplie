@@ -87,8 +87,7 @@ public class ForEachRewriter implements RewriteRule {
             return detectForEach(new BlockStatement(rewritten));
         }
         if (s instanceof LoopStatement ls) {
-            return new LoopStatement(ls.loopKind(), ls.initExpr(),
-                    ls.condition(), ls.incrExpr(), rewriteBlock(ls.body()));
+            return withLoopBody(ls, rewriteBlock(ls.body()));
         }
         if (s instanceof IfStatement i) {
             return new IfStatement(i.condition(),
@@ -169,17 +168,23 @@ public class ForEachRewriter implements RewriteRule {
      */
     private LoopStatement buildForEach(ForEachCandidate result) {
         String elemName = ((VarExpr) result.elementVar).name();
-        com.bingbaihanji.bdec.type.JavaType elemType = findCastType(result.body, elemName);
-        if (elemType == null) {
-            elemType = result.elementType;
-        }
-        if (System.getenv("BDEC_DEBUG_TMP") != null) {
-            System.err.println("[FEDBG] elemName=" + elemName + " elemType=" + elemType);
+        com.bingbaihanji.bdec.type.JavaType elemType = result.elementType;
+        boolean useBodyCast = false;
+        // 仅当声明类型被擦除为 Object(泛型 for-each 的字节码形态)时,
+        // 才尝试从循环体内的强转恢复具体元素类型; 否则(如 WorldObject obj)
+        // 循环体内可能含 instanceof 守卫 + 条件强转, 不能据此收窄循环变量类型,
+        // 也不能剥离这些条件强转.
+        if (elemType == null || isObjectType(elemType)) {
+            com.bingbaihanji.bdec.type.JavaType castType = findCastType(result.body, elemName);
+            if (castType != null && castType != UNCAST_MARKER) {
+                elemType = castType;
+                useBodyCast = true;
+            }
         }
         if (elemType != null) {
             return new LoopStatement(LoopStatement.LoopKind.FOR_EACH,
                     result.elementVar, result.iterableExpr,
-                    stripCasts(result.body, elemName), elemType);
+                    useBodyCast ? stripCasts(result.body, elemName) : result.body, elemType);
         }
         return new LoopStatement(LoopStatement.LoopKind.FOR_EACH,
                 result.elementVar, result.iterableExpr, result.body);
@@ -315,10 +320,10 @@ public class ForEachRewriter implements RewriteRule {
         if (st instanceof ExpressionStatement es) {
             return findCastTypeInExpr(es.expression(), elemName);
         }
-        if (st instanceof ReturnStatement rs && rs.value() != null) {
+        if (st instanceof com.bingbaihanji.bdec.ast.stmt.ReturnStatement rs && rs.value() != null) {
             return findCastTypeInExpr(rs.value(), elemName);
         }
-        if (st instanceof VariableDeclaration vd && vd.initializer() != null) {
+        if (st instanceof com.bingbaihanji.bdec.ast.stmt.VariableDeclaration vd && vd.initializer() != null) {
             return findCastTypeInExpr(vd.initializer(), elemName);
         }
         return null;
@@ -328,16 +333,16 @@ public class ForEachRewriter implements RewriteRule {
         if (e == null) {
             return null;
         }
-        if (e instanceof CastExpr cast
-                && cast.operand() instanceof VarExpr v
+        if (e instanceof com.bingbaihanji.bdec.ast.expr.CastExpr cast
+                && cast.operand() instanceof com.bingbaihanji.bdec.ast.expr.VarExpr v
                 && elemName.equals(v.name())) {
             return cast.targetType();
         }
-        if (e instanceof VarExpr v
+        if (e instanceof com.bingbaihanji.bdec.ast.expr.VarExpr v
                 && elemName.equals(v.name())) {
             return UNCAST_MARKER;
         }
-        if (e instanceof BinExpr b) {
+        if (e instanceof com.bingbaihanji.bdec.ast.expr.BinExpr b) {
             com.bingbaihanji.bdec.type.JavaType l = findCastTypeInExpr(b.left(), elemName);
             if (l == UNCAST_MARKER) {
                 return UNCAST_MARKER;
@@ -351,7 +356,7 @@ public class ForEachRewriter implements RewriteRule {
             }
             return l != null ? l : r;
         }
-        if (e instanceof InvocationExpr inv) {
+        if (e instanceof com.bingbaihanji.bdec.ast.expr.InvocationExpr inv) {
             com.bingbaihanji.bdec.type.JavaType acc = null;
             if (inv.target() != null) {
                 acc = findCastTypeInExpr(inv.target(), elemName);
@@ -388,16 +393,16 @@ public class ForEachRewriter implements RewriteRule {
         if (s instanceof ExpressionStatement es) {
             return new ExpressionStatement(stripCastsInExpr(es.expression(), elemName));
         }
-        if (s instanceof ReturnStatement rs && rs.value() != null) {
-            return new ReturnStatement(
+        if (s instanceof com.bingbaihanji.bdec.ast.stmt.ReturnStatement rs && rs.value() != null) {
+            return new com.bingbaihanji.bdec.ast.stmt.ReturnStatement(
                     stripCastsInExpr(rs.value(), elemName));
         }
-        if (s instanceof VariableDeclaration vd && vd.initializer() != null) {
-            return new VariableDeclaration(vd.type(), vd.name(),
+        if (s instanceof com.bingbaihanji.bdec.ast.stmt.VariableDeclaration vd && vd.initializer() != null) {
+            return new com.bingbaihanji.bdec.ast.stmt.VariableDeclaration(vd.type(), vd.name(),
                     stripCastsInExpr(vd.initializer(), elemName));
         }
-        if (s instanceof IfStatement i) {
-            return new IfStatement(
+        if (s instanceof com.bingbaihanji.bdec.ast.stmt.IfStatement i) {
+            return new com.bingbaihanji.bdec.ast.stmt.IfStatement(
                     stripCastsInExpr(i.condition(), elemName),
                     stripCasts(i.thenBranch(), elemName),
                     i.elseBranch() != null ? stripCasts(i.elseBranch(), elemName) : null);
@@ -409,22 +414,22 @@ public class ForEachRewriter implements RewriteRule {
         if (e == null) {
             return null;
         }
-        if (e instanceof CastExpr cast
-                && cast.operand() instanceof VarExpr v
+        if (e instanceof com.bingbaihanji.bdec.ast.expr.CastExpr cast
+                && cast.operand() instanceof com.bingbaihanji.bdec.ast.expr.VarExpr v
                 && elemName.equals(v.name())) {
             return v;
         }
-        if (e instanceof BinExpr b) {
-            return new BinExpr(b.operator(),
+        if (e instanceof com.bingbaihanji.bdec.ast.expr.BinExpr b) {
+            return new com.bingbaihanji.bdec.ast.expr.BinExpr(b.operator(),
                     stripCastsInExpr(b.left(), elemName),
                     stripCastsInExpr(b.right(), elemName));
         }
-        if (e instanceof InvocationExpr inv) {
+        if (e instanceof com.bingbaihanji.bdec.ast.expr.InvocationExpr inv) {
             List<Expression> args = new ArrayList<>();
             for (Expression a : inv.arguments()) {
                 args.add(stripCastsInExpr(a, elemName));
             }
-            return new InvocationExpr(
+            return new com.bingbaihanji.bdec.ast.expr.InvocationExpr(
                     inv.target() != null ? stripCastsInExpr(inv.target(), elemName) : null,
                     inv.methodName(), args, inv.returnType());
         }
@@ -503,6 +508,11 @@ public class ForEachRewriter implements RewriteRule {
             return null;
         }
 
+        // 循环体若除 next() 外还直接使用迭代器(如 iterator.remove()),
+        // 不能还原为增强 for-each——remove 无法用 for-each 表达.
+        if (usesIteratorOtherwise(loop.body(), candidate.iterVar)) {
+            return null;
+        }
         // 检查循环体首条语句:E element = iter.next()
         List<Statement> bodyStmts = getBodyStatements(loop.body());
         if (bodyStmts.isEmpty()) {
@@ -577,6 +587,26 @@ public class ForEachRewriter implements RewriteRule {
 
         return new ForEachCandidate(candidate.iterVar, candidate.iterableExpr,
                 elementVar, newBody, elementType);
+    }
+
+    /** 循环体是否以非 next() 方式使用迭代器变量(如 iterator.remove()). */
+    private static boolean usesIteratorOtherwise(
+            com.bingbaihanji.bdec.ast.AstNode node, String iterVar) {
+        if (node == null) {
+            return false;
+        }
+        if (node instanceof InvocationExpr inv
+                && inv.target() instanceof VarExpr v
+                && iterVar.equals(v.name())
+                && !"next".equals(inv.methodName())) {
+            return true;
+        }
+        for (com.bingbaihanji.bdec.ast.AstNode c : node.children()) {
+            if (usesIteratorOtherwise(c, iterVar)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -692,9 +722,7 @@ public class ForEachRewriter implements RewriteRule {
                     ? replaceNextInExpr(rs.value(), iterVar, replacement) : null);
         }
         if (s instanceof LoopStatement ls) {
-            return new LoopStatement(ls.loopKind(), ls.initExpr(),
-                    ls.condition(), ls.incrExpr(),
-                    replaceNextCalls(ls.body(), iterVar, replacement));
+            return withLoopBody(ls, replaceNextCalls(ls.body(), iterVar, replacement));
         }
         if (s instanceof IfStatement i) {
             return new IfStatement(

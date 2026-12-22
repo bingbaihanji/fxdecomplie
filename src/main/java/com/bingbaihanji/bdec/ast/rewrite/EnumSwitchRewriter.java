@@ -1,6 +1,9 @@
 package com.bingbaihanji.bdec.ast.rewrite;
 
 import com.bingbaihanji.bdec.DecompileContext;
+import com.bingbaihanji.bdec.bytecode.model.ClassFileModel;
+import com.bingbaihanji.bdec.bytecode.model.Instruction;
+import com.bingbaihanji.bdec.bytecode.model.MethodModel;
 import com.bingbaihanji.bdec.ast.AstNode;
 import com.bingbaihanji.bdec.ast.CompilationUnit;
 import com.bingbaihanji.bdec.ast.TypeDeclaration;
@@ -8,6 +11,8 @@ import com.bingbaihanji.bdec.ast.expr.ArrayAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.FieldAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.InvocationExpr;
+import com.bingbaihanji.bdec.ast.expr.LitExpr;
+import com.bingbaihanji.bdec.ast.expr.VarExpr;
 import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
 import com.bingbaihanji.bdec.ast.stmt.FieldDeclaration;
 import com.bingbaihanji.bdec.ast.stmt.IfStatement;
@@ -17,10 +22,14 @@ import com.bingbaihanji.bdec.ast.stmt.Statement;
 import com.bingbaihanji.bdec.ast.stmt.SwitchStatement;
 import com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement;
 import com.bingbaihanji.bdec.ast.stmt.TryStatement;
+import com.bingbaihanji.bdec.bytecode.model.constantpool.ConstantPoolEntry;
+import com.bingbaihanji.bdec.bytecode.parser.ClassFileReader;
+import com.bingbaihanji.bdec.bytecode.parser.ConstantPoolParser;
 
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -75,7 +84,7 @@ public class EnumSwitchRewriter implements RewriteRule {
         // 阶段二:重写每个类型——查找并重写枚举 switch 判别式,移除合成 SwitchMap 类型
         List<TypeDeclaration> newTypes = new ArrayList<>();
         for (TypeDeclaration td : unit.types()) {
-            TypeDeclaration rewritten = rewriteType(td, switchMapFieldNames);
+            TypeDeclaration rewritten = rewriteType(td, switchMapFieldNames, context);
             if (rewritten != null) {
                 newTypes.add(rewritten);
             }
@@ -114,7 +123,7 @@ public class EnumSwitchRewriter implements RewriteRule {
      *   <li>否则递归重写方法(转换枚举 switch)和嵌套类型.</li>
      * </ul>
      */
-    private TypeDeclaration rewriteType(TypeDeclaration td, Set<String> switchMapFieldNames) {
+    private TypeDeclaration rewriteType(TypeDeclaration td, Set<String> switchMapFieldNames, DecompileContext context) {
         if (isSwitchMapType(td, switchMapFieldNames)) {
             return null; // 移除合成 SwitchMap 类型
         }
@@ -122,12 +131,12 @@ public class EnumSwitchRewriter implements RewriteRule {
         List<AstNode> newMembers = new ArrayList<>();
         for (AstNode member : td.children()) {
             if (member instanceof TypeDeclaration nested) {
-                TypeDeclaration rewritten = rewriteType(nested, switchMapFieldNames);
+                TypeDeclaration rewritten = rewriteType(nested, switchMapFieldNames, context);
                 if (rewritten != null) {
                     newMembers.add(rewritten);
                 }
             } else if (member instanceof MethodDeclaration md) {
-                newMembers.add(rewriteMethod(md, switchMapFieldNames));
+                newMembers.add(rewriteMethod(md, switchMapFieldNames, context));
             } else {
                 newMembers.add(member);
             }
@@ -158,49 +167,49 @@ public class EnumSwitchRewriter implements RewriteRule {
     }
 
     /** 重写方法声明中的方法体 */
-    private MethodDeclaration rewriteMethod(MethodDeclaration md, Set<String> switchMapFieldNames) {
-        Statement newBody = md.body() != null ? rewriteStatement(md.body(), switchMapFieldNames) : null;
+    private MethodDeclaration rewriteMethod(MethodDeclaration md, Set<String> switchMapFieldNames, DecompileContext context) {
+        Statement newBody = md.body() != null ? rewriteStatement(md.body(), switchMapFieldNames, context) : null;
         return withBody(md, newBody);
     }
 
     /** 递归重写各种语句类型 */
-    private Statement rewriteStatement(Statement s, Set<String> switchMapFieldNames) {
+    private Statement rewriteStatement(Statement s, Set<String> switchMapFieldNames, DecompileContext context) {
         if (s instanceof BlockStatement bs) {
             List<Statement> newStmts = new ArrayList<>();
             for (Statement st : bs.statements()) {
-                newStmts.add(rewriteStatement(st, switchMapFieldNames));
+                newStmts.add(rewriteStatement(st, switchMapFieldNames, context));
             }
             return new BlockStatement(newStmts);
         }
         if (s instanceof IfStatement i) {
             return new IfStatement(i.condition(),
-                    rewriteStatement(i.thenBranch(), switchMapFieldNames),
+                    rewriteStatement(i.thenBranch(), switchMapFieldNames, context),
                     i.elseBranch() != null
-                            ? rewriteStatement(i.elseBranch(), switchMapFieldNames) : null);
+                            ? rewriteStatement(i.elseBranch(), switchMapFieldNames, context) : null);
         }
         if (s instanceof LoopStatement l) {
-            return withLoopBody(l, rewriteStatement(l.body(), switchMapFieldNames));
+            return withLoopBody(l, rewriteStatement(l.body(), switchMapFieldNames, context));
         }
         if (s instanceof TryStatement t) {
             List<TryStatement.CatchClause> newCatches = new ArrayList<>();
             for (TryStatement.CatchClause cc : t.catchClauses()) {
                 newCatches.add(new TryStatement.CatchClause(
                         cc.exceptionType(), cc.varName(),
-                        rewriteStatement(cc.body(), switchMapFieldNames)));
+                        rewriteStatement(cc.body(), switchMapFieldNames, context)));
             }
             return new TryStatement(
-                    rewriteStatement(t.tryBody(), switchMapFieldNames),
+                    rewriteStatement(t.tryBody(), switchMapFieldNames, context),
                     newCatches,
                     t.finallyBody() != null
-                            ? rewriteStatement(t.finallyBody(), switchMapFieldNames) : null,
+                            ? rewriteStatement(t.finallyBody(), switchMapFieldNames, context) : null,
                     t.resources());
         }
         if (s instanceof SynchronizedStatement sync) {
             return new SynchronizedStatement(sync.monitorObject(),
-                    rewriteStatement(sync.body(), switchMapFieldNames));
+                    rewriteStatement(sync.body(), switchMapFieldNames, context));
         }
         if (s instanceof SwitchStatement sw) {
-            return rewriteSwitch(sw, switchMapFieldNames);
+            return rewriteSwitch(sw, switchMapFieldNames, context);
         }
         return s;
     }
@@ -209,21 +218,212 @@ public class EnumSwitchRewriter implements RewriteRule {
      * 检查 switch 判别式是否使用了 SwitchMap 模式,若是则重写;
      * 同时递归处理各 case 分支体.
      */
-    private SwitchStatement rewriteSwitch(SwitchStatement sw, Set<String> switchMapFieldNames) {
+    private SwitchStatement rewriteSwitch(SwitchStatement sw, Set<String> switchMapFieldNames,
+                                          DecompileContext context) {
         // 尝试检测并重写枚举 switch 判别式
         Expression newDiscriminant = tryRewriteDiscriminant(sw.discriminant(), switchMapFieldNames);
+        Map<Integer, String> labelMap = newDiscriminant != sw.discriminant()
+                ? buildLabelMap(sw.discriminant(), context) : Map.of();
 
         // 递归处理 case 分支体
         List<SwitchStatement.CaseGroup> newCases = new ArrayList<>();
         for (SwitchStatement.CaseGroup cg : sw.cases()) {
             List<Statement> newBody = new ArrayList<>();
             for (Statement cs : cg.body()) {
-                newBody.add(rewriteStatement(cs, switchMapFieldNames));
+                newBody.add(rewriteStatement(cs, switchMapFieldNames, context));
             }
-            newCases.add(new SwitchStatement.CaseGroup(cg.labels(), newBody, cg.isDefault()));
+            List<Expression> newLabels = new ArrayList<>();
+            for (Expression label : cg.labels()) {
+                if (label instanceof LitExpr lit && lit.value() instanceof Integer key
+                        && labelMap.containsKey(key)) {
+                    newLabels.add(new VarExpr(labelMap.get(key)));
+                } else {
+                    newLabels.add(label);
+                }
+            }
+            newCases.add(new SwitchStatement.CaseGroup(newLabels, newBody, cg.isDefault()));
         }
 
         return new SwitchStatement(newDiscriminant, newCases, sw.isExpression());
+    }
+
+    /** 从 SwitchMap 持有类的 &lt;clinit&gt; 解析 整数键 → 枚举常量名 映射. */
+    private Map<Integer, String> buildLabelMap(Expression originalDiscriminant,
+                                               DecompileContext context) {
+        Map<Integer, String> map = new java.util.LinkedHashMap<>();
+        if (!(originalDiscriminant instanceof ArrayAccessExpr aa)) {
+            return map;
+        }
+        String fieldName = extractFieldName(aa.array());
+        if (fieldName == null || !isSwitchMapFieldName(fieldName) || context == null
+                || context.classFile() == null) {
+            return map;
+        }
+        String enumInternal = resolveEnumInternalName(fieldName, context);
+        String outer = context.classFile().internalName();
+        // 优先从持有 SwitchMap 字段的合成内部类 <clinit> 解析精确映射
+        for (var ice : context.classFile().innerClasses()) {
+            String inner = ice.innerClass();
+            if (inner == null || !inner.startsWith(outer + "$")) {
+                continue;
+            }
+            byte[] bytes = context.loadClassBytes(inner);
+            if (bytes == null) {
+                continue;
+            }
+            try {
+                ClassFileModel cf = new ClassFileReader().read(inner, bytes);
+                boolean hasField = cf.fields().stream().anyMatch(f -> fieldName.equals(f.name()));
+                if (!hasField) {
+                    continue;
+                }
+                if (enumInternal != null) {
+                    parseSwitchMapClinit(cf, enumInternal, fieldName, map);
+                }
+                if (!map.isEmpty()) {
+                    return map;
+                }
+                // 外部枚举(如 javafx.scene.input.KeyCode)无法通过加载器取得字节码,
+                // 直接从持有类 <clinit> 的 getstatic 字段引用解析枚举常量名.
+                parseSwitchMapClinitByOwner(cf, fieldName, map);
+                if (!map.isEmpty()) {
+                    return map;
+                }
+            } catch (Exception ignored) {
+                // 继续尝试其他内部类
+            }
+        }
+        // 兜底:枚举常量声明顺序映射 1..N
+        byte[] enumBytes = context.loadClassBytes(enumInternal);
+        if (enumBytes != null) {
+            try {
+                ClassFileModel ecf = new ClassFileReader().read(enumInternal, enumBytes);
+                int idx = 1;
+                for (var f : ecf.fields()) {
+                    if ((f.accessFlags() & com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_ENUM) != 0) {
+                        map.put(idx++, f.name());
+                    }
+                }
+            } catch (Exception ignored) {
+                // 忽略
+            }
+        }
+        return map;
+    }
+
+    /** 由 $SwitchMap$&lt;内部名&gt; 字段名解析枚举类内部名. */
+    private String resolveEnumInternalName(String fieldName, DecompileContext context) {
+        String raw = fieldName.substring("$SwitchMap$".length());
+        String[] parts = raw.split("\\$");
+        for (int k = parts.length; k >= 1; k--) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < parts.length; i++) {
+                if (i > 0) {
+                    sb.append(i < k ? '/' : '$');
+                }
+                sb.append(parts[i]);
+            }
+            String cand = sb.toString();
+            if (context.loadClassBytes(cand) != null) {
+                return cand;
+            }
+        }
+        return null;
+    }
+
+    /** 解析 SwitchMap 持有类 <clinit>:不依赖目标枚举可加载,直接按 getstatic
+     *  的非持有类静态字段引用收集 键 → 枚举常量名 映射. */
+    private void parseSwitchMapClinitByOwner(ClassFileModel cf, String switchMapField,
+                                             Map<Integer, String> map) {
+        MethodModel clinit = null;
+        for (MethodModel m : cf.methods()) {
+            if ("<clinit>".equals(m.name())) {
+                clinit = m;
+                break;
+            }
+        }
+        if (clinit == null || clinit.instructions() == null) {
+            return;
+        }
+        ConstantPoolEntry[] pool = cf.constantPool();
+        String lastEnumConst = null;
+        Integer pendingInt = null;
+        for (Instruction insn : clinit.instructions()) {
+            int op = insn.opcode();
+            if (op == 0xb2 && !insn.rawOperands().isEmpty()) { // getstatic
+                int idx = insn.rawOperands().get(0);
+                if (idx > 0 && idx < pool.length && pool[idx] instanceof ConstantPoolEntry.CpFieldRef fr) {
+                    String cls = ConstantPoolParser.className(pool, fr.classIndex());
+                    if (!cf.internalName().equals(cls)) {
+                        if (pool[fr.nameAndTypeIndex()] instanceof ConstantPoolEntry.CpNameAndType nt) {
+                            String name = ConstantPoolParser.utf8(pool, nt.nameIndex());
+                            if (!switchMapField.equals(name)) {
+                                lastEnumConst = name;
+                            }
+                        }
+                    }
+                }
+            } else if (op >= 2 && op <= 8) {
+                pendingInt = op - 3;
+            } else if (op == 16 && !insn.rawOperands().isEmpty()) {
+                pendingInt = (int) (byte) insn.rawOperands().get(0).intValue();
+            } else if (op == 17 && !insn.rawOperands().isEmpty()) {
+                pendingInt = (int) (short) insn.rawOperands().get(0).intValue();
+            } else if (op == 0x4f) { // iastore
+                if (pendingInt != null && lastEnumConst != null) {
+                    map.put(pendingInt, lastEnumConst);
+                }
+                pendingInt = null;
+                lastEnumConst = null;
+            }
+        }
+    }
+
+    /** 解析 SwitchMap 类 <clinit>:getstatic Enum.CONST ... iconst_N/bipush ... iastore. */
+    private void parseSwitchMapClinit(ClassFileModel cf, String enumInternal,
+                                      String switchMapField, Map<Integer, String> map) {
+        MethodModel clinit = null;
+        for (MethodModel m : cf.methods()) {
+            if ("<clinit>".equals(m.name())) {
+                clinit = m;
+                break;
+            }
+        }
+        if (clinit == null || clinit.instructions() == null) {
+            return;
+        }
+        ConstantPoolEntry[] pool = cf.constantPool();
+        String lastEnumConst = null;
+        Integer pendingInt = null;
+        for (Instruction insn : clinit.instructions()) {
+            int op = insn.opcode();
+            if (op == 0xb2 && !insn.rawOperands().isEmpty()) { // getstatic
+                int idx = insn.rawOperands().get(0);
+                if (idx > 0 && idx < pool.length && pool[idx] instanceof ConstantPoolEntry.CpFieldRef fr) {
+                    String cls = ConstantPoolParser.className(pool, fr.classIndex());
+                    if (enumInternal != null && enumInternal.equals(cls)) {
+                        if (pool[fr.nameAndTypeIndex()] instanceof ConstantPoolEntry.CpNameAndType nt) {
+                            String name = ConstantPoolParser.utf8(pool, nt.nameIndex());
+                            if (!switchMapField.equals(name)) {
+                                lastEnumConst = name;
+                            }
+                        }
+                    }
+                }
+            } else if (op >= 2 && op <= 8) { // iconst_m1..iconst_5
+                pendingInt = op - 3;
+            } else if (op == 16 && !insn.rawOperands().isEmpty()) { // bipush
+                pendingInt = (int) (byte) insn.rawOperands().get(0).intValue();
+            } else if (op == 17 && !insn.rawOperands().isEmpty()) { // sipush
+                pendingInt = (int) (short) insn.rawOperands().get(0).intValue();
+            } else if (op == 0x4f) { // iastore
+                if (pendingInt != null && lastEnumConst != null) {
+                    map.put(pendingInt, lastEnumConst);
+                }
+                pendingInt = null;
+                lastEnumConst = null;
+            }
+        }
     }
 
     /**

@@ -331,10 +331,11 @@ public class AnonymousClassRewriter implements RewriteRule {
 
         @Override
         protected Expression transformInvocation(InvocationExpr e) {
-            // this$0.method(...) → method(...)(隐式外围方法调用)
+            // this$0.method(...) → method(...)(隐式外围方法调用);
+            // 实参仍需递归重写(如捕获变量 val$x → x).
             if (e.target() instanceof VarExpr tv && tv.name().startsWith("this$")) {
-                return new InvocationExpr(null, e.methodName(), e.arguments(),
-                        e.returnType());
+                return new InvocationExpr(null, e.methodName(),
+                        transformExprList(e.arguments()), e.returnType());
             }
             return super.transformInvocation(e);
         }

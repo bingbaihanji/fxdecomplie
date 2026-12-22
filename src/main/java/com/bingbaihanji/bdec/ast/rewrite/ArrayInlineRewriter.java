@@ -88,8 +88,8 @@ public class ArrayInlineRewriter implements RewriteRule {
                                 && aa.array() instanceof VarExpr av
                                 && varName.equals(av.name())
                                 && aa.index() instanceof LitExpr il
-                                && il.value() instanceof Integer idx
-                                && idx == elems.size()) {
+                                && il.value() instanceof Number idx
+                                && idx.intValue() == elems.size()) {
                             elems.add(a.value());
                             j++;
                         } else {

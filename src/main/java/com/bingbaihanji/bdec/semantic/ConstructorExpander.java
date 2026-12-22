@@ -73,20 +73,23 @@ public final class ConstructorExpander {
                 continue;
             }
 
-            if (targetClass.equals(thisClassName)) {
+            // 仅当接收者是当前实例 this 时才是 this()/super() 委托;
+            // new VBox(12) 这类对父类对象的构造调用接收者是 NEW 指令,
+            // 必须保留 CONSTRUCTOR_DELEGATION 以便合并为 new 表达式.
+            boolean receiverIsThis = !insn.operands().isEmpty()
+                    && insn.operands().getFirst() instanceof Variable rv
+                    && rv.slot() == 0 && "this".equals(rv.name());
+            if (receiverIsThis && targetClass.equals(thisClassName)) {
                 // 识别为 this(...) 调用
                 insn.addAnnotation(SemanticAnnotation.of(SemanticTag.THIS_CONSTRUCTOR));
                 changed = true;
-            } else {
-                // 检查是否为父类构造函数调用 super(...)
-                String superName = classFile.superInternalName();
-                if (targetClass.equals(superName)) {
-                    insn.addAnnotation(SemanticAnnotation.of(SemanticTag.SUPER_CONSTRUCTOR));
-                }
-                // 如果既不是本类也不是父类,则是对其他对象的构造函数调用,
-                // 保留 CONSTRUCTOR_DELEGATION 标记不变
+            } else if (receiverIsThis
+                    && targetClass.equals(classFile.superInternalName())) {
+                // 父类构造函数调用 super(...)
+                insn.addAnnotation(SemanticAnnotation.of(SemanticTag.SUPER_CONSTRUCTOR));
                 changed = true;
             }
+            // 其他对象构造调用保留 CONSTRUCTOR_DELEGATION 标记不变
         }
         return changed;
     }

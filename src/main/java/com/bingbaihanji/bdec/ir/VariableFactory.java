@@ -48,8 +48,8 @@ final class VariableFactory {
         // 复用同一槽位),其类型会把 {@code Object s = o} 误收窄成 {@code String s = o}.
         LocalVariableEntry lvtEntry = lookupVarEntry(method, slot, offset);
         LocalVariableEntry typeEntry = lookupTypeEntry(method, slot, offset);
-        Variable v = new Variable(slot, maxVersion + 1,
-                lookupDeclaredType(typeEntry, type), isParam, slot);
+        JavaType declType = lookupDeclaredType(typeEntry, type);
+        Variable v = new Variable(slot, maxVersion + 1, declType, isParam, slot);
         // 向前传播局部变量表名称以便新版本保留原始参数名.
         // 但是跳过实例方法中的槽位0:'this'仅版本0有效;
         // 对槽位0的写入是一个重用该槽位的不同变量.
@@ -61,6 +61,21 @@ final class VariableFactory {
             // slot 0 的保护仅适用于实例方法的 this 槽——
             // 静态方法的 slot 0 是普通局部变量(如 CycleTest.main 的 k)
             v.setName(lvtName);
+        } else if (lvtName == null && maxVersion > 0) {
+            // 无 LVT 名称的槽位复用:若新写入类型与同槽前一版本不兼容,
+            // 说明是源码中不同作用域的两个变量(如 for 迭代器临时变量后
+            // 复用同槽位存返回值)。下游多处按 name 追踪声明/提升/赋值,
+            // 同名不同型会被误合并——此处分配唯一合成名(varN_version),
+            // 使 ExprTranslator 能分别声明两段作用域变量.
+            Variable prev = null;
+            for (Variable other : variables) {
+                if (other.slot() == slot && (prev == null || other.version() > prev.version())) {
+                    prev = other;
+                }
+            }
+            if (prev != null && syntheticTypeConflict(prev.type(), declType)) {
+                v.setName("var" + slot + "_" + v.version());
+            }
         }
         // 泛型局部变量类型(LVTT):如 List<String> items
         // 按已解析的变量名对齐,防止槽位复用误取前一个变量的签名
@@ -136,14 +151,8 @@ final class VariableFactory {
         if (windowBest != null) {
             return windowBest;
         }
-        LocalVariableEntry best = null;
-        for (LocalVariableEntry entry : method.localVarEntries()) {
-            if (entry.slot() == slot && entry.startPc() <= pc
-                    && (best == null || entry.startPc() > best.startPc())) {
-                best = entry;
-            }
-        }
-        return best;
+        // 不再回退到已结束作用域的条目(槽位复用场景下会误用前一个变量的名字).
+        return null;
     }
 
     /**
@@ -213,6 +222,34 @@ final class VariableFactory {
         return t.kind() == com.bingbaihanji.bdec.type.TypeKind.CLASS
                 && "java/lang/Object".equals(t.internalName());
     }
+
+    /** 无 LVT 合成变量复用同槽位时,新旧类型是否明显不兼容(视为不同变量). */
+    private static boolean syntheticTypeConflict(JavaType a, JavaType b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        if (a.kind() != b.kind()) {
+            return true;
+        }
+        if (a.kind() == com.bingbaihanji.bdec.type.TypeKind.ARRAY) {
+            return !java.util.Objects.equals(a.descriptor(), b.descriptor());
+        }
+        if (a.kind() == com.bingbaihanji.bdec.type.TypeKind.CLASS) {
+            String ai = a.internalName();
+            String bi = b.internalName();
+            if (ai == null || bi == null || ai.equals(bi)) {
+                return false;
+            }
+            // Object/接口等宽化赋值常见于同一源码变量重新赋值,保守不拆名
+            if ("java/lang/Object".equals(ai) || "java/lang/Object".equals(bi)) {
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /** 是否为裸 {@code java.lang.Object}(类型擦除的记号). */
 
     /**
      * 供 {@link IrBuilder#handleStore} 使用:按偏移量解析槽位在 LVT 中声明的类型,

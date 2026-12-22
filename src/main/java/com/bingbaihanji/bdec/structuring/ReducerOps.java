@@ -72,6 +72,9 @@ public interface ReducerOps {
     /** 当前 reduce() 调用的 try-catch 注解列表(供分支体翻译使用). */
     List<TryCatchInfo> tryCatchAnnotations();
 
+    /** 当前方法异常处理器块集合(供循环/分支体翻译跳过纯处理器组,避免 catch 体重复). */
+    Set<BasicBlock> handlerBlocks();
+
     /** 当前 PHI 解析的分支块上下文(块 id 集合). */
     Set<Integer> currentBranchBlocks();
 

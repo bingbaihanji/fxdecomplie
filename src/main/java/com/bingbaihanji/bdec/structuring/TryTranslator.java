@@ -1,8 +1,10 @@
 package com.bingbaihanji.bdec.structuring;
 
+import com.bingbaihanji.bdec.ast.expr.AssignExpr;
 import com.bingbaihanji.bdec.ast.expr.VarExpr;
 import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
 import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
+import com.bingbaihanji.bdec.ast.stmt.VariableDeclaration;
 import com.bingbaihanji.bdec.ast.stmt.Statement;
 import com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement;
 import com.bingbaihanji.bdec.ast.stmt.ThrowStatement;
@@ -17,11 +19,11 @@ import com.bingbaihanji.bdec.ir.Value;
 import com.bingbaihanji.bdec.ir.Variable;
 import com.bingbaihanji.bdec.type.JavaType;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -79,6 +81,9 @@ public final class TryTranslator {
         }
 
         List<Statement> out = new ArrayList<>(stmts);
+        // 与 out 同步维护的组索引(插入提升声明/移除被吸收语句时同步更新,
+        // 避免后续 tci 的语句区间映射错位).
+        List<Integer> outGroupIdx = new ArrayList<>(stmtGroupIdx);
 
         // 按处理器合并 tci:javac 为 finally 复制会将 try 区域按分支拆分
         // 为多个异常范围(同一处理器),分别包装会产生嵌套 try-finally
@@ -106,6 +111,7 @@ public final class TryTranslator {
 
         // 对每个 try-catch 注解,找出所有基本块均在 try 范围内的连续组
         for (TryCatchInfo tci : mergedTcis) {
+            List<IrInstruction> handlerInsns = TryRegionAnalyzer.handlerInstructions(tci, ir);
 
             // 跳过去糖化产生的内部机制处理器(try-with-resources 的
             // close 清理链):整个 try-handler 对嵌套在另一个 try 区域内
@@ -118,8 +124,11 @@ public final class TryTranslator {
             // 特定 catchType 的<真实 catch>不能跳过——其 handler 在 finally 保护区,
             // tryBlocks 为子集时,若跳过会导致 catch 子句丢失(如
             // try{...}catch(ISE){...}finally{...} 的 ISE catch 被误当内部机制丢弃).
-            if (tci.catchType() == null
-                    || "java/lang/Throwable".equals(tci.catchType())) {
+            // 真实 finally/资源关闭处理器(isFinallyHandler)即使嵌套在外层 try 保护区
+            // 内也必须保留(否则 TWR 异常路径 close 丢失、finally 副本重复).
+            if ((tci.catchType() == null
+                    || "java/lang/Throwable".equals(tci.catchType()))
+                    && !TryRegionAnalyzer.isFinallyHandler(tci, handlerInsns)) {
                 for (var other : mergedTcis) {
                     if (other == tci) {
                         continue;
@@ -167,8 +176,8 @@ public final class TryTranslator {
             // 将 try 组集合映射到语句区间
             int firstStmt = -1;
             int lastStmt = -1;
-            for (int i = 0; i < stmtGroupIdx.size() && i < out.size(); i++) {
-                int gi = stmtGroupIdx.get(i);
+            for (int i = 0; i < outGroupIdx.size() && i < out.size(); i++) {
+                int gi = outGroupIdx.get(i);
                 if (tryGroupSet.contains(gi)) {
                     if (firstStmt < 0) {
                         firstStmt = i;
@@ -180,94 +189,12 @@ public final class TryTranslator {
                 continue;
             }
 
-
             // 对于 finally 模式(catch-all 处理器),将 try 体扩展到
-            // 包含 try 范围之后的正常退出块.
-            // 正常退出块(位于 endPc 处)包含:
-            //   [finally 体副本] [返回值]
-            // 我们希望生成:try { return value; } finally { ... }
-            // 正常退出路径中重复的 finally 代码将被剥离.
-            // 例外:若处理器块包含 NEW 指令(如 MatchException 处理器),
-            // 则不是 finally 模式,而是普通 catch 子句.
-            boolean isFinally = (tci.catchType() == null
-                    || "java/lang/Throwable".equals(tci.catchType()))
-                    && !StatementUtils.handlerBlockContainsNew(tci.handlerBlock(), ir);
-
-            // 收集正常退出块(finally 模式):从 try 区域沿非异常边 BFS,
-            // 仅纳入所有非异常前驱都在区域内的块(纯正常退出链).
-            // 例如 try { ... } finally { f() } 的正常路径复制块
-            // (位于 endPc 处的 finally 体副本),遇到汇合点
-            //(有区域外前驱的块)即停止.
-            Set<BasicBlock> exitBlocks = new java.util.LinkedHashSet<>();
-            if (isFinally) {
-                ControlFlowGraph graph = ir.controlFlowGraph();
-                Set<BasicBlock> region = new HashSet<>(tci.tryBlocks());
-                Deque<BasicBlock> queue = new ArrayDeque<>(tci.tryBlocks());
-                Set<BasicBlock> regionVisited = new HashSet<>(tci.tryBlocks());
-                while (!queue.isEmpty()) {
-                    BasicBlock curr = queue.poll();
-                    for (var e : graph.outgoingOf(curr)) {
-                        if (e.kind() == EdgeKind.EXCEPTION) {
-                            continue;
-                        }
-                        BasicBlock t = e.target();
-                        if (t == graph.exitBlock() || !regionVisited.add(t)) {
-                            continue;
-                        }
-                        if (region.contains(t)) {
-                            continue;
-                        }
-                        boolean allInRegion = true;
-                        for (var pe : graph.incomingOf(t)) {
-                            if (pe.kind() != EdgeKind.EXCEPTION
-                                    && !region.contains(pe.source())) {
-                                allInRegion = false;
-                                break;
-                            }
-                        }
-                        if (allInRegion) {
-                            region.add(t);
-                            exitBlocks.add(t);
-                            queue.add(t);
-                        }
-                    }
-                }
-            }
-            // 过滤退出块:仅纳入 finally 副本块 + 尾部返回块(tail return),
-            // 排除 try 之后的后续代码.
-            // 正常退出路径 = [finally 副本] [tail return 或 后续代码].
-            // try { return X; } finally {...} 的 return X 值在 try 区准备(存临时变量),
-            // 属于 try 体,应拉入;而 try {...} finally {...} return X; 的 return X
-            // 值在退出块计算(getfield 等),属 try 之后的代码,不应拉入 try 体.
-            Set<BasicBlock> pullInExitBlocks = new java.util.LinkedHashSet<>();
-            // 预收集 handler 区的指令操作码序列,用于识别 finally 副本块:
-            // finally 副本在正常退出路径与 handler 中都会执行,操作码序列相同.
-            Set<List<IrOpcode>> handlerOpcodeSeq =
-                    collectHandlerOpcodeSequences(tci.handlerBlock(), ir, ir.controlFlowGraph());
-            for (BasicBlock b : exitBlocks) {
-                boolean hasReturn = false;
-                for (IrInstruction insn : ir.instructionsOf(b)) {
-                    if (insn.opcode() == IrOpcode.RETURN) {
-                        hasReturn = true;
-                        break;
-                    }
-                }
-                if (hasReturn) {
-                    if (isTailReturn(b, ir, tci.tryBlocks())) {
-                        pullInExitBlocks.add(b);
-                    }
-                    break; // 返回块及其后不再拉入 try 体
-                }
-                // 仅拉入 finally 副本块(操作码序列与 handler 区一致).
-                // 非 finally 副本的退出块(如 return 值计算块:concat/字段加载)属
-                // try 之后代码——若误拉入会把 return 一起带进 try 体(语义错误,
-                // 如 try-with-resources 的 return 被拉到资源 close 之前求值).
-                if (!isFinallyCopy(b, handlerOpcodeSeq, ir)) {
-                    break;
-                }
-                pullInExitBlocks.add(b); // finally 副本块(无 return),继续
-            }
-            exitBlocks = pullInExitBlocks;
+            // 包含 try 范围之后的正常退出块(finally 副本与尾部 return).
+            boolean isFinally = TryRegionAnalyzer.isFinallyHandler(tci, handlerInsns);
+            Set<BasicBlock> exitBlocks = isFinally
+                    ? TryRegionAnalyzer.finallyExitBlocks(tci, ir)
+                    : new java.util.LinkedHashSet<>();
 
             Set<Integer> exitGroupSet = new java.util.LinkedHashSet<>();
             if (!exitBlocks.isEmpty()) {
@@ -285,8 +212,8 @@ public final class TryTranslator {
                 }
             }
             int lastStmtEnd = lastStmt;
-            for (int i = lastStmt + 1; i < stmtGroupIdx.size() && i < out.size(); i++) {
-                int gi = stmtGroupIdx.get(i);
+            for (int i = lastStmt + 1; i < outGroupIdx.size() && i < out.size(); i++) {
+                int gi = outGroupIdx.get(i);
                 if (exitGroupSet.contains(gi)) {
                     lastStmtEnd = i;
                 }
@@ -300,14 +227,12 @@ public final class TryTranslator {
             }
 
             if (!tryBodyStmts.isEmpty()) {
-                Statement tryBody = tryBodyStmts.size() == 1
-                        ? tryBodyStmts.get(0)
-                        : new BlockStatement(tryBodyStmts);
+                Statement previewBody = StatementUtils.blockOf(tryBodyStmts);
 
                 // 跳过 synchronized 块的 try-catch 包装——
                 // 异常处理器是 JVM 伪影(monitorexit 重试),
                 // 而非真正的 Java 源码 catch/finally.
-                if (AstCleanup.containsSynchronizedStatement(tryBody)) {
+                if (AstCleanup.containsSynchronizedStatement(previewBody)) {
                     continue;
                 }
 
@@ -322,23 +247,172 @@ public final class TryTranslator {
                 if (SynchronizedTranslator.isSynchronizedHandler(tci, ir)) {
                     String monObj = SynchronizedTranslator.extractMonitorObject(tci, ir);
                     SynchronizedStatement syncStmt = new SynchronizedStatement(
-                            new VarExpr(monObj), tryBody);
+                            new VarExpr(monObj), previewBody);
                     // 从方法体中剥离 synchronized 前导代码(DUP/ASTORE)
                     syncStmt = AstCleanup.stripSyncPreamble(syncStmt);
+                    int firstGi = outGroupIdx.get(firstStmt);
                     out.set(firstStmt, syncStmt);
+                    outGroupIdx.set(firstStmt, firstGi);
+                    for (int i = lastStmt; i > firstStmt; i--) {
+                        if (i < out.size()) {
+                            out.remove(i);
+                            outGroupIdx.remove(i);
+                        }
+                    }
                 } else {
-                    out.set(firstStmt, buildTryCatch(ops, tci, tryBody, ir));
-                }
-                // 移除已被吸收的语句
-                for (int i = lastStmt; i > firstStmt; i--) {
-                    if (i < out.size()) {
-                        out.remove(i);
+                    // try 内首次声明、try 外仍被读取的变量(如
+                    // CliArgs cli; try { cli = parse(); } catch ...; use(cli);)
+                    // 必须在 try 前声明一次,并将 try 内声明降为赋值.
+                    List<Statement> hoistedDecls =
+                            hoistTryDeclarations(tci, exitBlocks, tryBodyStmts, ir);
+                    Statement tryBody = StatementUtils.blockOf(tryBodyStmts);
+                    Statement built = buildTryCatch(ops, tci, tryBody, ir, exitBlocks);
+
+                    int firstGi = outGroupIdx.get(firstStmt);
+                    int tryIdx = firstStmt + hoistedDecls.size();
+                    for (int k = 0; k < hoistedDecls.size(); k++) {
+                        out.add(firstStmt + k, hoistedDecls.get(k));
+                        outGroupIdx.add(firstStmt + k, firstGi);
+                    }
+                    out.set(tryIdx, built);
+                    outGroupIdx.set(tryIdx, firstGi);
+                    // 移除已被吸收的语句
+                    int shiftedLast = lastStmt + hoistedDecls.size();
+                    for (int i = shiftedLast; i > tryIdx; i--) {
+                        if (i < out.size()) {
+                            out.remove(i);
+                            outGroupIdx.remove(i);
+                        }
                     }
                 }
             }
         }
 
         return out;
+    }
+
+    /**
+     * 收集 try 区域内 STORE、try 区域外以同一变量(slot+version)读取的局部变量,
+     * 将其在 try 体内的首次声明提升为 try 前的无初值声明,并把声明降为赋值.
+     *
+     * <p>与 IfTranslator.hoistBranchVariables 同思路:按 IR Variable 身份而非
+     * 纯名字匹配,避免合成临时变量/同槽复用被误提升造成语义变化.</p>
+     *
+     * @return 需插入 try 语句之前的声明列表(按声明出现顺序)
+     */
+    private static List<Statement> hoistTryDeclarations(TryCatchInfo tci,
+                                                        Set<BasicBlock> exitBlocks,
+                                                        List<Statement> tryBodyStmts,
+                                                        LinearIr ir) {
+        if (tryBodyStmts.isEmpty()) {
+            return List.of();
+        }
+        Set<BasicBlock> region = new HashSet<>(tci.tryBlocks());
+        region.addAll(exitBlocks);
+        Map<String, List<Variable>> storedByName = new LinkedHashMap<>();
+        for (BasicBlock b : region) {
+            for (IrInstruction insn : ir.instructionsOf(b)) {
+                if (insn.opcode() == IrOpcode.STORE && insn.operands().size() >= 2
+                        && insn.operands().get(0) instanceof Variable v
+                        && !v.isParameter() && !"this".equals(v.name())
+                        && v.slot() >= 0) {
+                    storedByName.computeIfAbsent(v.name(), k -> new ArrayList<>()).add(v);
+                }
+            }
+        }
+        if (storedByName.isEmpty()) {
+            return List.of();
+        }
+        Set<Variable> readOutside = new HashSet<>();
+        for (BasicBlock b : ir.controlFlowGraph().blocks()) {
+            if (region.contains(b) || b == ir.controlFlowGraph().entryBlock()
+                    || b == ir.controlFlowGraph().exitBlock()) {
+                continue;
+            }
+            for (IrInstruction insn : ir.instructionsOf(b)) {
+                if (insn.opcode() == IrOpcode.STORE) {
+                    for (int i = 1; i < insn.operands().size(); i++) {
+                        addReadVar(insn.operands().get(i), readOutside);
+                    }
+                } else if (insn.opcode() == IrOpcode.INC) {
+                    if (!insn.operands().isEmpty()) {
+                        addReadVar(insn.operands().get(0), readOutside);
+                    }
+                } else {
+                    for (Value op : insn.operands()) {
+                        addReadVar(op, readOutside);
+                    }
+                }
+            }
+        }
+        if (readOutside.isEmpty()) {
+            return List.of();
+        }
+        Map<String, JavaType> candidates = new LinkedHashMap<>();
+        for (Map.Entry<String, List<Variable>> e : storedByName.entrySet()) {
+            Variable chosen = null;
+            for (Variable v : e.getValue()) {
+                if (readOutside.contains(v)) {
+                    chosen = v;
+                    break;
+                }
+            }
+            if (chosen == null) {
+                continue;
+            }
+            JavaType t = chosen.genericType() != null ? chosen.genericType() : chosen.type();
+            boolean typeCompatible = true;
+            for (Variable other : e.getValue()) {
+                JavaType ot = other.genericType() != null ? other.genericType() : other.type();
+                if (!ExprCleanup.sameType(t, ot)) {
+                    typeCompatible = false;
+                    break;
+                }
+            }
+            if (typeCompatible) {
+                candidates.put(e.getKey(), t);
+            }
+        }
+        if (candidates.isEmpty()) {
+            return List.of();
+        }
+        List<Statement> hoisted = new ArrayList<>();
+        demoteTryDeclarations(tryBodyStmts, candidates, hoisted);
+        return hoisted;
+    }
+
+    private static void addReadVar(Value op, Set<Variable> out) {
+        if (op instanceof Variable v) {
+            out.add(v);
+        }
+    }
+
+    /** 将 tryBodyStmts 中命中候选名的声明降为赋值并记录提升声明. */
+    private static void demoteTryDeclarations(List<Statement> stmts,
+                                              Map<String, JavaType> candidates,
+                                              List<Statement> hoisted) {
+        for (int i = 0; i < stmts.size(); i++) {
+            Statement s = stmts.get(i);
+            if (s instanceof VariableDeclaration vd && candidates.containsKey(vd.name())) {
+                candidates.remove(vd.name());
+                hoisted.add(new VariableDeclaration(vd.type(), vd.name(), null,
+                        vd.typeAnnotations()));
+                if (vd.initializer() != null) {
+                    stmts.set(i, Statement.inheritSourceOffset(vd, new ExpressionStatement(
+                            new AssignExpr(new VarExpr(vd.name()), vd.initializer()))));
+                } else {
+                    stmts.remove(i);
+                    i--;
+                }
+            } else if (s instanceof BlockStatement bs) {
+                List<Statement> inner = new ArrayList<>(bs.statements());
+                int before = candidates.size();
+                demoteTryDeclarations(inner, candidates, hoisted);
+                if (candidates.size() != before) {
+                    stmts.set(i, Statement.inheritSourceOffset(bs, new BlockStatement(inner)));
+                }
+            }
+        }
     }
 
     /**
@@ -371,9 +445,15 @@ public final class TryTranslator {
                         || branchBlocks.containsAll(other.tryBlocks())) {
                     continue;
                 }
-                boolean otherIsHandlerOnly = other.tryBlocks().stream()
-                        .anyMatch(b -> ir.controlFlowGraph().incomingOf(b).stream()
-                                .anyMatch(e -> e.kind() == EdgeKind.EXCEPTION));
+                // 同一分支内被 javac 按分支拆分的多个范围:保留并在
+                // wrapTryStatements 中按 handler 合并,不能误判为分支外共享.
+                boolean touchesBranch = other.tryBlocks().stream()
+                        .anyMatch(branchBlocks::contains);
+                if (touchesBranch) {
+                    continue;
+                }
+                boolean otherIsHandlerOnly =
+                        isHandlerDerivedRegion(other.tryBlocks(), ir.controlFlowGraph());
                 if (!otherIsHandlerOnly) {
                     sharedHandlerOutside = true;
                     break;
@@ -384,6 +464,36 @@ public final class TryTranslator {
             }
         }
         return branchTcis;
+    }
+
+    /** 区域是否完全由异常处理器块(经非异常边可达)组成. */
+    private static boolean isHandlerDerivedRegion(Set<BasicBlock> blocks,
+                                                  com.bingbaihanji.bdec.cfg.ControlFlowGraph graph) {
+        if (blocks == null || blocks.isEmpty()) {
+            return false;
+        }
+        java.util.Deque<BasicBlock> queue = new java.util.ArrayDeque<>();
+        Set<BasicBlock> seen = new HashSet<>();
+        for (BasicBlock b : blocks) {
+            boolean hasExceptionPred = graph.incomingOf(b).stream()
+                    .anyMatch(e -> e.kind() == EdgeKind.EXCEPTION);
+            if (hasExceptionPred && seen.add(b)) {
+                queue.add(b);
+            }
+        }
+        if (seen.isEmpty()) {
+            return false;
+        }
+        while (!queue.isEmpty()) {
+            BasicBlock cur = queue.poll();
+            for (var e : graph.outgoingOf(cur)) {
+                BasicBlock t = e.target();
+                if (blocks.contains(t) && seen.add(t)) {
+                    queue.add(t);
+                }
+            }
+        }
+        return seen.containsAll(blocks);
     }
 
     /**
@@ -398,7 +508,7 @@ public final class TryTranslator {
      * 直接跳过 try-catch 包装,使 INVOKE+STORE 保持在一起.
      */
     static boolean isMatchExceptionHandler(TryCatchInfo info, LinearIr ir) {
-        List<IrInstruction> handlerInsns = collectHandlerInstructions(info, ir);
+        List<IrInstruction> handlerInsns = TryRegionAnalyzer.handlerInstructions(info, ir);
         if (handlerInsns.isEmpty()) {
             return false;
         }
@@ -419,6 +529,55 @@ public final class TryTranslator {
             }
         }
         return hasNew && hasThrow;
+    }
+
+    /** 递归移除合成重抛 {@code throw <catchVar>} 语句. */
+    private static Statement stripSyntheticRethrow(Statement s, String catchVarName) {
+        if (s == null || catchVarName == null) {
+            return s;
+        }
+        if (s instanceof ThrowStatement ts && ts.expression() instanceof VarExpr v
+                && catchVarName.equals(v.name())) {
+            return null;
+        }
+        // 合成重抛 THROW 翻译时可能附带 Throwable varN 声明(ExprTranslator
+        // THROW 兜底),一并移除,避免 finally 中出现同名未使用声明/重复声明.
+        if (s instanceof com.bingbaihanji.bdec.ast.stmt.VariableDeclaration vd
+                && catchVarName.equals(vd.name()) && catchVarName.startsWith("var")) {
+            return null;
+        }
+        if (s instanceof BlockStatement bs) {
+            List<Statement> out = new ArrayList<>();
+            for (Statement c : bs.statements()) {
+                Statement r = stripSyntheticRethrow(c, catchVarName);
+                if (r != null) {
+                    out.add(r);
+                }
+            }
+            return new BlockStatement(out);
+        }
+        if (s instanceof com.bingbaihanji.bdec.ast.stmt.IfStatement i) {
+            Statement then = stripSyntheticRethrow(i.thenBranch(), catchVarName);
+            Statement els = i.elseBranch() != null
+                    ? stripSyntheticRethrow(i.elseBranch(), catchVarName) : null;
+            return new com.bingbaihanji.bdec.ast.stmt.IfStatement(i.condition(),
+                    then != null ? then : new BlockStatement(List.of()), els);
+        }
+        return s;
+    }
+
+    /** 结构化翻译处理器区域(支持 catch 体内 if/else/分支). */
+    static Statement translateHandlerRegion(ReducerOps ops, BasicBlock entry,
+                                            Set<BasicBlock> region, LinearIr ir) {
+        ControlFlowGraph graph = ir.controlFlowGraph();
+        com.bingbaihanji.bdec.cfg.PostDominatorTree postDom =
+                com.bingbaihanji.bdec.cfg.PostDominatorTree.compute(graph);
+        List<Statement> stmts = RegionTranslator.translateRegion(ops, entry,
+                region, ir, graph, new HashSet<>(), postDom, null);
+        if (stmts.isEmpty()) {
+            return new BlockStatement(List.of());
+        }
+        return stmts.size() == 1 ? stmts.get(0) : new BlockStatement(stmts);
     }
 
     /** 构建一个覆盖所有处理器块的 BlockGroup,沿 fallthrough 链从初始处理器块开始追踪 */
@@ -471,48 +630,6 @@ public final class TryTranslator {
         return !insns.isEmpty() && insns.getLast().opcode() == IrOpcode.THROW;
     }
 
-    /** 收集处理器的所有 IR 指令,沿 fallthrough 链追踪.
-     *  当 CFG 因自引用异常边而将处理器块分割时使用此方法. */
-    static List<IrInstruction> collectHandlerInstructions(TryCatchInfo info, LinearIr ir) {
-        List<IrInstruction> result = new ArrayList<>();
-        ControlFlowGraph cfg = ir.controlFlowGraph();
-        BasicBlock current = info.handlerBlock();
-        Set<BasicBlock> visited = new HashSet<>();
-        while (current != null && visited.add(current)) {
-            result.addAll(ir.instructionsOf(current));
-            // 沿单一 fallthrough 后继(如有)继续追踪
-            List<BasicBlock> succs = cfg.successorsOf(current);
-            // 仅过滤非异常边
-            BasicBlock next = null;
-            for (var edge : cfg.outgoingOf(current)) {
-                if (edge.kind() != EdgeKind.EXCEPTION) {
-                    if (next == null) {
-                        next = edge.target();
-                    } else {
-                        next = null; // 多条非异常后继 → 停止
-                        break;
-                    }
-                }
-            }
-            if (next == null || next == cfg.exitBlock()) {
-                break;
-            }
-            // 停止于汇合点(与 buildHandlerBlockGroup 同理);但重抛终点仍是处理器的一部分
-            boolean isJoin = false;
-            for (var pe : cfg.incomingOf(next)) {
-                if (pe.kind() != EdgeKind.EXCEPTION && !visited.contains(pe.source())) {
-                    isJoin = true;
-                    break;
-                }
-            }
-            if (isJoin && !isRethrowTerminal(next, ir)) {
-                break;
-            }
-            current = next;
-        }
-        return result;
-    }
-
     /**
      * 根据 try-catch 信息构建 TryStatement.
      *
@@ -520,43 +637,60 @@ public final class TryTranslator {
      * 且以 THROW 结尾(重新抛出模式)时,提取处理器体中除去 throw 之外的部分作为 finally 块.
      */
     static TryStatement buildTryCatch(ReducerOps ops, TryCatchInfo info, Statement tryBody, LinearIr ir) {
-        boolean isCatchAll = info.catchType() == null
-                || "java/lang/Throwable".equals(info.catchType());
+        return buildTryCatch(ops, info, tryBody, ir, null);
+    }
 
-        // 沿 fallthrough 链收集所有处理器指令.
+    static TryStatement buildTryCatch(ReducerOps ops, TryCatchInfo info, Statement tryBody,
+                                      LinearIr ir, Set<BasicBlock> exitBlocks) {
+        // 沿 handler 区域收集所有处理器指令.
         // CFG 可能因 finally 处理器中的自引用异常边而将处理器块分割,
         // 因此 THROW 可能位于后继块中.
-        List<IrInstruction> handlerInsns = collectHandlerInstructions(info, ir);
+        List<IrInstruction> handlerInsns = TryRegionAnalyzer.handlerInstructions(info, ir);
 
-        // 检查是否为 finally 模式:catch-all + 以 THROW 结尾
-        // 但若处理器创建了新的异常对象(含 NEW 指令),则是 catch 子句
-        //(如 record 模式匹配的 MatchException),而非 finally
-        boolean isFinally = isCatchAll && !handlerInsns.isEmpty()
-                && handlerInsns.getLast().opcode() == IrOpcode.THROW
-                && !StatementUtils.containsNewInstruction(handlerInsns);
+        // 检查是否为 finally 模式:catch-all + 重抛入口异常 + 未创建新异常对象.
+        // 若处理器创建了新的异常对象(含 NEW 指令),则是 catch 子句
+        //(如 record 模式匹配的 MatchException),而非 finally.
+        boolean isFinally = TryRegionAnalyzer.isFinallyHandler(info, handlerInsns);
 
         if (isFinally) {
-            // 提取 finally 体:所有处理器指令去除最后的 THROW.
-            // 构建一个跨越所有处理器块的合成 BlockGroup 用于翻译.
-            Statement finallyBody = ops.translateHandlerWithoutThrow(info, ir, handlerInsns);
-
-            // 从输出语句中过滤掉 THROW
-            if (finallyBody instanceof BlockStatement bs) {
-                List<Statement> stmts = new ArrayList<>();
-                for (Statement s : bs.statements()) {
-                    if (s instanceof ThrowStatement) {
-                        continue;
-                    }
-                    if (s instanceof ExpressionStatement es
-                            && es.expression() instanceof VarExpr v
-                            && "/* throw */".equals(v.name())) {
-                        continue;
-                    }
-                    stmts.add(s);
+            // 结构化翻译整个处理器区域为 finally 体,并剥离合成重抛
+            // throw <catchVar>(javac 在 finally 末尾重抛入口捕获的异常).
+            Set<BasicBlock> finallyRegion = TryRegionAnalyzer.handlerRegion(info, ir);
+            Variable finallyCatchVar = TryRegionAnalyzer.findCatchVar(handlerInsns);
+            String catchVarName = finallyCatchVar != null ? finallyCatchVar.name() : null;
+            // try 体内的局部声明在 finally 块中不可见(Java 块作用域):
+            // 临时屏蔽这些名字,使 finally 中同名局部变量(如 try 正常路径副本
+            // 中的 long cost 与 finally 自己的 long cost)独立声明而非误生成赋值.
+            Set<String> tryDeclaredNames = new HashSet<>();
+            AstCleanup.collectDeclaredNames(tryBody, tryDeclaredNames);
+            Statement finallyBody;
+            if (ops instanceof BlockReducer blockReducer) {
+                blockReducer.beginIsolatedHandlerScope(tryDeclaredNames);
+                try {
+                    finallyBody = translateHandlerRegion(ops, info.handlerBlock(),
+                            finallyRegion, ir);
+                } finally {
+                    blockReducer.endIsolatedHandlerScope();
                 }
-                finallyBody = new BlockStatement(stmts);
+            } else {
+                finallyBody = translateHandlerRegion(ops, info.handlerBlock(),
+                        finallyRegion, ir);
+            }
+            finallyBody = stripSyntheticRethrow(finallyBody, catchVarName);
+            if (finallyBody == null) {
+                finallyBody = new BlockStatement(List.of());
             }
 
+            // 基于 IR 偏移精确剥离 finally 正常退出路径副本(含循环/临时变量),
+            // 再以结构化比较兜底剥离其余重复语句.
+            Set<BasicBlock> effectiveExit = exitBlocks != null
+                    ? exitBlocks : TryRegionAnalyzer.finallyExitBlocks(info, ir);
+            List<int[]> copyRanges = TryRegionAnalyzer.finallyCopyRanges(
+                    info, effectiveExit, ir);
+            if (!copyRanges.isEmpty()) {
+                Statement stripped = AstCleanup.stripByOffsetRanges(tryBody, copyRanges);
+                tryBody = stripped != null ? stripped : new BlockStatement(List.of());
+            }
             // 从 try 体中剥离重复的 finally 体语句.
             // 字节码会重复 finally 代码:一次在正常退出路径中
             //(被分组到 try 体中),一次在处理器中.
@@ -567,6 +701,7 @@ public final class TryTranslator {
             if (tryBody == null) {
                 tryBody = new BlockStatement(List.of());
             }
+            tryBody = AstCleanup.stripSyntheticVoidReturns(tryBody);
 
             return new TryStatement(tryBody, List.of(), finallyBody);
         }
@@ -574,30 +709,44 @@ public final class TryTranslator {
         // 常规 catch 子句
         List<TryStatement.CatchClause> catchClauses = new ArrayList<>();
         String excType = shortCatchType(info.catchType());
-        // 若处理器创建了新的异常对象(如 record 模式匹配的 MatchException),
-        // 则这是编译器生成的基础设施,而非用户代码.
-        // 此时生成最小化的空 catch 体以保持代码可编译,
-        // 而非尝试翻译包含无作用域变量的原始处理器指令.
+        String catchVarName = TryRegionAnalyzer.resolveCatchVarName(handlerInsns);
+        // 仅当处理器创建了 MatchException(record 模式匹配的编译器基础设施)
+        // 才用占位 throw 保持可编译;普通用户 catch 创建其他对象(如 new Alert(...))
+        // 必须走正常翻译,不能误判为合成处理器.
         Statement handlerBody;
-        if (StatementUtils.containsNewInstruction(handlerInsns)) {
+        if (isMatchExceptionHandler(info, ir)) {
             // 编译器生成的 record 模式匹配处理器——用简单的 throw e 保持可编译
             handlerBody = new BlockStatement(List.of(
-                    new ThrowStatement(
-                            new VarExpr("e"))));
+                    new com.bingbaihanji.bdec.ast.stmt.ThrowStatement(
+                            new VarExpr(catchVarName))));
         } else {
-            // 用户编写的 catch 子句——沿处理器链翻译(而非仅翻译首块):
-            // catch 体的语句可能分布在多个块中(如拼接+println 分属两块),
-            // 链遍历在汇合点停止,不会吞入 try 之后的代码.
-            BlockGroup handlerGroup = buildHandlerBlockGroup(info, ir);
-            handlerBody = ops.translateGroup(handlerGroup, ir);
+            // 用户编写的 catch 子句:收集整个处理器区域(含分支/多块 catch 体),
+            // 结构化翻译其中的 if/三元等控制流,不能只沿单一 fallthrough 链
+            // 翻译首块而把分支后续块泄漏到 try 之外.
+            Set<BasicBlock> handlerRegion = TryRegionAnalyzer.handlerRegion(info, ir);
+            Set<String> tryDeclaredNames = new HashSet<>();
+            AstCleanup.collectDeclaredNames(tryBody, tryDeclaredNames);
+            if (ops instanceof BlockReducer blockReducer) {
+                blockReducer.beginIsolatedHandlerScope(tryDeclaredNames);
+                try {
+                    handlerBody = translateHandlerRegion(ops, info.handlerBlock(),
+                            handlerRegion, ir);
+                } finally {
+                    blockReducer.endIsolatedHandlerScope();
+                }
+            } else {
+                handlerBody = translateHandlerRegion(ops, info.handlerBlock(),
+                        handlerRegion, ir);
+            }
             if (handlerBody == null) {
                 handlerBody = new BlockStatement(List.of());
             }
         }
         catchClauses.add(new TryStatement.CatchClause(
                 excType != null ? excType : "Exception",
-                "e",
+                catchVarName,
                 handlerBody));
+        tryBody = AstCleanup.stripSyntheticVoidReturns(tryBody);
         return new TryStatement(tryBody, catchClauses, null);
     }
 
@@ -649,123 +798,6 @@ public final class TryTranslator {
             }
         }
         return sb.toString();
-    }
-
-    /**
-     * 收集 handler 可达块的指令操作码序列(finally 副本识别用).
-     *
-     * <p>javac 将 finally 体复制两份:一份在正常退出路径,一份在异常处理器中.
-     * 两者操作码序列相同(仅字节码偏移不同).正常退出路径中与 handler 区某块
-     * 操作码一致的块即 finally 副本;其余退出块(return 值计算等)是 try 之后
-     * 的代码,不应拉入 try 体.</p>
-     */
-    private static Set<List<IrOpcode>> collectHandlerOpcodeSequences(BasicBlock handler,
-                                                                     LinearIr ir,
-                                                                     ControlFlowGraph graph) {
-        Set<List<IrOpcode>> patterns = new HashSet<>();
-        Set<BasicBlock> visited = new HashSet<>();
-        Deque<BasicBlock> queue = new ArrayDeque<>();
-        queue.add(handler);
-        while (!queue.isEmpty()) {
-            BasicBlock b = queue.poll();
-            if (!visited.add(b)) {
-                continue;
-            }
-            List<IrOpcode> ops = ir.instructionsOf(b).stream()
-                    .map(IrInstruction::opcode).toList();
-            if (!ops.isEmpty()) {
-                patterns.add(ops);
-            }
-            for (var e : graph.outgoingOf(b)) {
-                if (e.kind() != EdgeKind.EXCEPTION && e.target() != graph.exitBlock()) {
-                    queue.add(e.target());
-                }
-            }
-        }
-        return patterns;
-    }
-
-    /** 退出块是否为 finally 副本:其指令操作码序列是某 handler 块序列的连续子序列.
-     *
-     * <p>handler 块常把 finally 副本与异常保存/重抛合并为单个块
-     * (如 {@code astore ex; ...finally体...; aload ex; athrow}),因此不能用
-     * 整块序列相等匹配,须检查连续子序列.非 finally 副本的退出块(return 值
-     * 计算等)在 handler 中无对应代码,子序列不匹配.</p> */
-    private static boolean isFinallyCopy(BasicBlock b, Set<List<IrOpcode>> handlerPatterns,
-                                         LinearIr ir) {
-        List<IrOpcode> ops = ir.instructionsOf(b).stream()
-                .map(IrInstruction::opcode).toList();
-        if (ops.isEmpty()) {
-            return false;
-        }
-        for (List<IrOpcode> hp : handlerPatterns) {
-            if (isContiguousSubsequence(ops, hp)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** needle 是否为 haystack 的连续子序列. */
-    private static boolean isContiguousSubsequence(List<IrOpcode> needle, List<IrOpcode> haystack) {
-        if (needle.size() > haystack.size()) {
-            return false;
-        }
-        outer:
-        for (int i = 0; i + needle.size() <= haystack.size(); i++) {
-            for (int j = 0; j < needle.size(); j++) {
-                if (needle.get(j) != haystack.get(i + j)) {
-                    continue outer;
-                }
-            }
-            return true;
-        }
-        return false;
-    }
-
-    /**
-     * 判断退出块是否为尾部返回(tail return):RETURN 的值是 try 区内
-     * STORE 的临时变量.
-     *
-     * <p>{@code try { return X; } finally {...}} 中,X 在 try 区被求值并存入
-     * 临时变量,退出块的 RETURN 直接返回该临时变量(应保留在 try 体内,
-     * 使 X 在 finally 之前求值).而 {@code try {...} finally {...} return X;}
-     * 中,return X 的值在退出块计算(字段加载/表达式),属 try 之后的代码,
-     * 不应拉入 try 体.</p>
-     */
-    private static boolean isTailReturn(BasicBlock block, LinearIr ir, Set<BasicBlock> tryRegion) {
-        for (IrInstruction insn : ir.instructionsOf(block)) {
-            if (insn.opcode() != IrOpcode.RETURN) {
-                continue;
-            }
-            if (insn.operands().isEmpty()) {
-                return false; // void return,非 tail return
-            }
-            Value v = insn.operands().get(0);
-            if (!(v instanceof Variable var)) {
-                return false; // 返回计算值(字段加载/表达式),非 try 区临时变量
-            }
-            // 该变量是否在 try 区内被 STORE(即 return 值在 try 区准备)
-            for (BasicBlock rb : tryRegion) {
-                for (IrInstruction ri : ir.instructionsOf(rb)) {
-                    if (ri.opcode() == IrOpcode.STORE && storesTo(ri, var)) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-        return false; // 块内无 RETURN
-    }
-
-    /** STORE 指令的目标变量是否为 var(按 slot+version 匹配). */
-    private static boolean storesTo(IrInstruction insn, Variable var) {
-        if (insn.opcode() != IrOpcode.STORE || insn.operands().isEmpty()) {
-            return false;
-        }
-        Value target = insn.operands().get(0);
-        return target instanceof Variable sv
-                && sv.slot() == var.slot() && sv.version() == var.version();
     }
 
 }

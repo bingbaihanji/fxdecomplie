@@ -3,7 +3,6 @@ package com.bingbaihanji.bdec.ir;
 import com.bingbaihanji.bdec.cfg.BasicBlock;
 import com.bingbaihanji.bdec.cfg.ControlFlowGraph;
 import com.bingbaihanji.bdec.cfg.DominatorTree;
-import com.bingbaihanji.bdec.type.JavaType;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -35,129 +34,21 @@ public final class SsaBuilder {
      * @return 转换后的SSA形式
      */
     public SsaForm build(LinearIr ir) {
+        // 说明:IrBuilder 已为每次 STORE 创建递增版本号变量(slot+version),
+        // 并在多前驱汇合点为栈值插入 stack-PHI;局部变量的跨分支读取由
+        // BlockReducer 的声明提升/按名引用处理. 早期在此处按 Cytron 算法
+        // 再插入局部 PHI 时,重命名阶段只按槽位回退到 version 0 变量,
+        // 会覆盖栈 PHI 的操作数(如三元表达式分支值被替换成参数初值).
+        // 因此 SSA 构建阶段保留原始指令,仅计算版本元数据;
+        // 后续 CopyPropagation 与 DeadCodeElimination 在原始 IR 上安全执行.
         ControlFlowGraph cfg = ir.controlFlowGraph();
         DominatorTree dom = DominatorTree.compute(cfg);
         List<IrInstruction> originalInsns = new ArrayList<>(ir.instructions());
-        List<Variable> originalVars = new ArrayList<>(ir.variables());
-
-        // 第一步:收集每个基本块中定义的变量
-        // varDefBlocks: 变量槽位 → 定义该变量的基本块集合
-        // blockDefVars:  基本块 → 该块中定义的变量槽位集合
-        Map<Integer, Set<BasicBlock>> varDefBlocks = new HashMap<>();
-        Map<BasicBlock, Set<Integer>> blockDefVars = new HashMap<>();
-
-        for (IrInstruction insn : originalInsns) {
-            if (insn.opcode() == IrOpcode.STORE && !insn.operands().isEmpty()
-                    && insn.operands().getFirst() instanceof Variable v) {
-                int slot = v.slot();
-                BasicBlock block = findBlock(cfg, insn.blockId());
-                if (block == null) {
-                    continue;
-                }
-                varDefBlocks.computeIfAbsent(slot, k -> new HashSet<>()).add(block);
-                blockDefVars.computeIfAbsent(block, k -> new HashSet<>()).add(slot);
-            }
-        }
-
-        // 没有需要SSA化的变量则直接返回
-        if (varDefBlocks.isEmpty()) {
-            return new SsaForm(cfg, dom, originalInsns, Map.of());
-        }
-
-        // 第二步:计算所有基本块的支配边界
-        Map<BasicBlock, Set<BasicBlock>> df = dom.computeDominanceFrontier();
-
-        // 第三步:在迭代支配边界处插入phi函数节点
-        // 对每个变量,找出所有需要phi的基本块
-        Map<Integer, Set<BasicBlock>> phiBlocks = new HashMap<>();
-        for (Map.Entry<Integer, Set<BasicBlock>> entry : varDefBlocks.entrySet()) {
-            int slot = entry.getKey();
-            Set<BasicBlock> defs = entry.getValue();
-            Set<BasicBlock> phis = computePhiBlocks(defs, df);
-            if (!phis.isEmpty()) {
-                phiBlocks.put(slot, phis);
-            }
-        }
-
-        // 第四步:在指令列表中插入phi指令
-        List<IrInstruction> withPhis = new ArrayList<>(originalInsns);
-        int nextId = originalInsns.stream().mapToInt(IrInstruction::id).max().orElse(0) + 1;
-
-        Map<BasicBlock, List<IrInstruction>> perBlock = new HashMap<>();
-        for (IrInstruction insn : withPhis) {
-            perBlock.computeIfAbsent(findBlock(cfg, insn.blockId()), k -> new ArrayList<>()).add(insn);
-        }
-
-        for (Map.Entry<Integer, Set<BasicBlock>> entry : phiBlocks.entrySet()) {
-            int slot = entry.getKey();
-            for (BasicBlock block : entry.getValue()) {
-                // 找到对应槽位的原始变量
-                Variable origVar = findVarBySlot(originalVars, slot);
-                JavaType type = origVar != null ? origVar.type() : JavaType.INT;
-                // phi的操作数暂时为空——将在重命名阶段填充
-                IrInstruction phi = new IrInstruction(nextId++, IrOpcode.PHI, type,
-                        List.of(), -1, block.id());
-                // 插入到基本块的开头
-                List<IrInstruction> blockInsns = perBlock.computeIfAbsent(block, k -> new ArrayList<>());
-                blockInsns.addFirst(phi);
-            }
-        }
-
-        // 按基本块顺序重建指令列表,phi指令已插入到各块开头
-        List<IrInstruction> allInsns = new ArrayList<>();
-        for (BasicBlock block : orderBlocks(cfg)) {
-            List<IrInstruction> bi = perBlock.get(block);
-            if (bi != null) {
-                allInsns.addAll(bi);
-            }
-        }
-        // 包含可能遗漏的基本块
-        for (Map.Entry<BasicBlock, List<IrInstruction>> entry : perBlock.entrySet()) {
-            if (!allInsns.containsAll(entry.getValue())) {
-                allInsns.addAll(entry.getValue());
-            }
-        }
-
-        // 第五步:从前驱基本块填充phi操作数
-        for (IrInstruction insn : allInsns) {
-            if (insn.opcode() != IrOpcode.PHI) {
-                continue;
-            }
-            int slot = findPhiSlot(insn, originalVars, varDefBlocks);
-            if (slot < 0) {
-                continue;
-            }
-            BasicBlock phiBlock = findBlock(cfg, insn.blockId());
-            if (phiBlock == null) {
-                continue;
-            }
-
-            // 对每个前驱找出到达该块的变量版本
-            List<Value> phiOperands = new ArrayList<>();
-            for (BasicBlock pred : cfg.predecessorsOf(phiBlock)) {
-                Variable reachingVar = findReachingVar(pred, slot, originalVars,
-                        allInsns, perBlock);
-                if (reachingVar != null) {
-                    phiOperands.add(reachingVar);
-                }
-            }
-            // 用填充了操作数的phi指令替换原phi
-            if (!phiOperands.isEmpty()) {
-                int idx = allInsns.indexOf(insn);
-                IrInstruction filled = new IrInstruction(insn.id(), IrOpcode.PHI,
-                        insn.resultType(), phiOperands, insn.sourceOffset(), insn.blockId());
-                allInsns.set(idx, filled);
-            }
-        }
-
-        // 统计最终版本数
         Map<Integer, Integer> varVersionCount = new HashMap<>();
-        for (Variable v : originalVars) {
-            varVersionCount.put(v.slot(),
-                    Math.max(varVersionCount.getOrDefault(v.slot(), 0), v.version()));
+        for (Variable v : ir.variables()) {
+            varVersionCount.merge(v.slot(), v.version(), Math::max);
         }
-
-        return new SsaForm(cfg, dom, allInsns, varVersionCount);
+        return new SsaForm(cfg, dom, originalInsns, varVersionCount);
     }
 
     /**

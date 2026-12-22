@@ -18,6 +18,8 @@ import com.bingbaihanji.bdec.ast.stmt.LoopStatement;
 import com.bingbaihanji.bdec.ast.stmt.MethodDeclaration;
 import com.bingbaihanji.bdec.ast.stmt.Statement;
 import com.bingbaihanji.bdec.ast.stmt.SwitchStatement;
+import com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement;
+import com.bingbaihanji.bdec.ast.stmt.TryStatement;
 import com.bingbaihanji.bdec.ast.stmt.VariableDeclaration;
 import com.bingbaihanji.bdec.type.JavaType;
 
@@ -130,6 +132,34 @@ public class SwitchPatternMatchRewriter implements RewriteRule {
         if (s instanceof LoopStatement l) {
             return withLoopBody(l, rewriteStatement(l.body()));
         }
+        if (s instanceof TryStatement t) {
+            List<TryStatement.CatchClause> newCatches = new ArrayList<>();
+            for (TryStatement.CatchClause cc : t.catchClauses()) {
+                newCatches.add(new TryStatement.CatchClause(
+                        cc.exceptionType(), cc.varName(),
+                        rewriteStatement(cc.body())));
+            }
+            return new TryStatement(
+                    rewriteStatement(t.tryBody()),
+                    newCatches,
+                    t.finallyBody() != null ? rewriteStatement(t.finallyBody()) : null,
+                    t.resources());
+        }
+        if (s instanceof SynchronizedStatement sync) {
+            return new SynchronizedStatement(sync.monitorObject(),
+                    rewriteStatement(sync.body()));
+        }
+        if (s instanceof SwitchStatement sw) {
+            List<SwitchStatement.CaseGroup> newCases = new ArrayList<>();
+            for (SwitchStatement.CaseGroup cg : sw.cases()) {
+                List<Statement> newBody = new ArrayList<>();
+                for (Statement cs : cg.body()) {
+                    newBody.add(rewriteStatement(cs));
+                }
+                newCases.add(new SwitchStatement.CaseGroup(cg.labels(), newBody, cg.isDefault()));
+            }
+            return new SwitchStatement(sw.discriminant(), newCases, sw.isExpression());
+        }
         return s;
     }
 
@@ -140,9 +170,19 @@ public class SwitchPatternMatchRewriter implements RewriteRule {
      * @return 带模式标签的 switch,无法转换时返回 null
      */
     private SwitchStatement buildPatternSwitch(SwitchStatement sw) {
-        List<SwitchStatement.CaseGroup> cases = sw.cases();
-        if (cases.isEmpty()) {
+        // case 体可能带单层 BlockStatement 作用域包装(同 switch 中不同 case
+        // 同名局部变量的作用域隔离),先解包以便按语句形状识别模式 case.
+        List<SwitchStatement.CaseGroup> rawCases = sw.cases();
+        if (rawCases.isEmpty()) {
             return null;
+        }
+        List<SwitchStatement.CaseGroup> cases = new ArrayList<>();
+        for (SwitchStatement.CaseGroup cg : rawCases) {
+            List<Statement> body = cg.body();
+            if (body.size() == 1 && body.getFirst() instanceof BlockStatement bs) {
+                body = bs.statements();
+            }
+            cases.add(new SwitchStatement.CaseGroup(cg.labels(), body, cg.isDefault()));
         }
 
         // 被测表达式:从第一个含强制转型的 case 体中提取

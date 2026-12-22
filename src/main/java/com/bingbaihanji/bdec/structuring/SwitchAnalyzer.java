@@ -134,6 +134,19 @@ public final class SwitchAnalyzer {
                     continue;
                 }
 
+                // 仅收集被 case 入口支配的块:多个 case 共享的汇合块(switch 表达式
+                // 的结果 PHI / return 块)不被任何单个 case 入口支配,不能纳入 case 体,
+                // 否则它们会被误吞导致 follow 丢失.
+                boolean dominated = false;
+                for (BasicBlock entry : entries) {
+                    if (dom.dominates(entry, succ)) {
+                        dominated = true;
+                        break;
+                    }
+                }
+                if (!dominated) {
+                    continue;
+                }
                 body.add(succ);
                 queue.add(succ);
             }

@@ -92,6 +92,11 @@ public final class PostDominatorTree {
             List<ControlFlowEdge> reversed = new ArrayList<>();
             for (BasicBlock b : cfg.blocks()) {
                 for (ControlFlowEdge e : cfg.outgoingOf(b)) {
+                    // 忽略异常边:异常处理器路径不属于正常控制流,计入后支配会
+                    // 破坏 try 体内 if/三元/循环的 follow(立即后支配)计算.
+                    if (e.kind() == EdgeKind.EXCEPTION) {
+                        continue;
+                    }
                     // 创建新边,源和目标互换
                     // 父构造函数会将新边存入映射表,因此outgoingOf/incomingOf返回正确反转的边
                     reversed.add(new ControlFlowEdge(e.target(), e.source(),

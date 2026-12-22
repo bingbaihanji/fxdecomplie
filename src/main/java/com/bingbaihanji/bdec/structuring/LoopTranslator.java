@@ -46,19 +46,19 @@ public final class LoopTranslator {
     }
 
 
-    /** 翻译循环体内的一个区域(从 start 出发,止于 stop/latch 与循环出口) */
+    /** 翻译循环体内的一个区域(兼容单 latch 调用). */
     static List<Statement> translateLoopRegion(ReducerOps ops, BasicBlock start, BasicBlock latch,
                                                Set<BasicBlock> body,
                                                Set<BasicBlock> exitTargets,
                                                List<BlockGroup> allGroups, LinearIr ir,
                                                Set<BlockGroup> consumed,
                                                ControlFlowGraph graph) {
-        return translateLoopRegion(ops, start, latch, body, exitTargets, allGroups, ir,
+        Set<BasicBlock> latches = latch != null ? Set.of(latch) : Set.of();
+        return translateLoopRegion(ops, start, latches, null, body, exitTargets, allGroups, ir,
                 consumed, graph, null);
     }
 
-    /** 翻译循环体内的一个区域(从 start 出发,止于 stop/latch 与循环出口;
-     *  stop 为额外边界,如 skip 分支汇入 true 目标时边界设为该目标). */
+    /** 翻译循环体内的一个区域(兼容单 latch+stop 调用). */
     static List<Statement> translateLoopRegion(ReducerOps ops, BasicBlock start, BasicBlock latch,
                                                Set<BasicBlock> body,
                                                Set<BasicBlock> exitTargets,
@@ -66,6 +66,21 @@ public final class LoopTranslator {
                                                Set<BlockGroup> consumed,
                                                ControlFlowGraph graph,
                                                BasicBlock stop) {
+        Set<BasicBlock> latches = latch != null ? Set.of(latch) : Set.of();
+        return translateLoopRegion(ops, start, latches, null, body, exitTargets, allGroups, ir,
+                consumed, graph, stop);
+    }
+
+    /** 翻译循环体内的一个区域(从 start 出发,止于 latch 集合/循环头/stop 与循环出口) */
+    static List<Statement> translateLoopRegion(ReducerOps ops, BasicBlock start,
+                                               Set<BasicBlock> latches, BasicBlock header,
+                                               Set<BasicBlock> body,
+                                               Set<BasicBlock> exitTargets,
+                                               List<BlockGroup> allGroups, LinearIr ir,
+                                               Set<BlockGroup> consumed,
+                                               ControlFlowGraph graph,
+                                               BasicBlock stop) {
+        Set<BasicBlock> backTargets = backTargets(latches, header);
         Set<BasicBlock> region = new LinkedHashSet<>();
         Deque<BasicBlock> queue = new ArrayDeque<>();
         queue.add(start);
@@ -79,35 +94,110 @@ public final class LoopTranslator {
                     continue;
                 }
                 BasicBlock t = e.target();
-                if (t == latch || t == stop || !body.contains(t)) {
-                    continue; // 止于 stop/latch 或循环出口
+                if (isBackTarget(t, backTargets) || t == stop || !body.contains(t)) {
+                    continue; // 止于 stop/回边目标 或循环出口
                 }
                 queue.add(t);
             }
         }
         List<Statement> stmts = new ArrayList<>();
-        for (BlockGroup g : allGroups) {
-            if (consumed.contains(g)) {
-                continue;
-            }
-            boolean inRegion = false;
-            for (BasicBlock b : g.blocks()) {
-                if (region.contains(b)) {
-                    inRegion = true;
-                    break;
+        List<Integer> stmtGroupIdx = new ArrayList<>();
+        ops.pushDeclaredScope();
+        try {
+            for (int gi = 0; gi < allGroups.size(); gi++) {
+                BlockGroup g = allGroups.get(gi);
+                if (consumed.contains(g)) {
+                    continue;
+                }
+                // 纯异常处理器组由 TryTranslator 吸收到 catch/finally,
+                // 循环体翻译须跳过,否则 catch 体被当作循环普通语句重复发射.
+                if (!g.blocks().isEmpty() && ops.handlerBlocks().containsAll(g.blocks())) {
+                    consumed.add(g);
+                    continue;
+                }
+                boolean inRegion = false;
+                for (BasicBlock b : g.blocks()) {
+                    if (region.contains(b)) {
+                        inRegion = true;
+                        break;
+                    }
+                }
+                if (!inRegion) {
+                    continue;
+                }
+                consumed.add(g);
+                Statement stmt = translateLoopBodyGroup(ops, g, latches, header, body, exitTargets,
+                        allGroups, ir, consumed, graph);
+                if (stmt != null) {
+                    stmts.add(stmt);
+                    stmtGroupIdx.add(gi);
                 }
             }
-            if (!inRegion) {
-                continue;
+        } finally {
+            ops.popDeclaredScope();
+        }
+        return wrapLoopTryStatements(ops, stmts, stmtGroupIdx, allGroups, region, ir);
+    }
+
+    /** 将循环体内的 try 区域(含 try-with-resources)包装为 TryStatement. */
+    private static List<Statement> wrapLoopTryStatements(ReducerOps ops, List<Statement> stmts,
+                                                         List<Integer> stmtGroupIdx,
+                                                         List<BlockGroup> allGroups,
+                                                         Set<BasicBlock> body,
+                                                         LinearIr ir) {
+        if (stmts.isEmpty() || stmtGroupIdx.size() != stmts.size()) {
+            return stmts;
+        }
+        List<TryCatchInfo> branchTcis = TryTranslator.collectBranchTryAnns(
+                body, ops.tryCatchAnnotations(), ir);
+        if (branchTcis.isEmpty()) {
+            return stmts;
+        }
+        return TryTranslator.wrapTryStatements(ops, stmts, stmtGroupIdx, allGroups, branchTcis, ir);
+    }
+
+    /**
+     * 循环头块在条件之前是否含实际语句——对应 while(true) 首个 if 之前的
+     * 循环体语句(头块即循环入口,末尾 CONDITION 是循环体内的退出判断).
+     */
+    static boolean headerContainsBodyStatements(BlockGroup headerGroup, LinearIr ir) {
+        for (IrInstruction insn : headerGroup.allIrInstructions(ir)) {
+            if (insn.opcode() == IrOpcode.CONDITION) {
+                return false;
             }
-            consumed.add(g);
-            Statement stmt = translateLoopBodyGroup(ops, g, latch, body, exitTargets,
-                    allGroups, ir, consumed, graph);
-            if (stmt != null) {
-                stmts.add(stmt);
+            if (StatementUtils.isStatementRoot(insn)) {
+                return true;
             }
         }
-        return stmts;
+        return false;
+    }
+
+    /** 不带额外 stop 边界的多回边目标版本. */
+    static List<Statement> translateLoopRegion(ReducerOps ops, BasicBlock start,
+                                               Set<BasicBlock> latches, BasicBlock header,
+                                               Set<BasicBlock> body,
+                                               Set<BasicBlock> exitTargets,
+                                               List<BlockGroup> allGroups, LinearIr ir,
+                                               Set<BlockGroup> consumed,
+                                               ControlFlowGraph graph) {
+        return translateLoopRegion(ops, start, latches, header, body, exitTargets,
+                allGroups, ir, consumed, graph, null);
+    }
+
+    /** 循环回边目标集合(全部 latch + 循环头):到达即表示 continue/回到循环头. */
+    private static Set<BasicBlock> backTargets(Set<BasicBlock> latches, BasicBlock header) {
+        Set<BasicBlock> all = new HashSet<>();
+        if (latches != null) {
+            all.addAll(latches);
+        }
+        if (header != null) {
+            all.add(header);
+        }
+        return all;
+    }
+
+    private static boolean isBackTarget(BasicBlock t, Set<BasicBlock> backTargets) {
+        return t != null && (backTargets.contains(t) || backTargets.stream().anyMatch(b -> b.id() == t.id()));
     }
 
 
@@ -129,8 +219,7 @@ public final class LoopTranslator {
                                                  PostDominatorTree postDom) {
         Set<BasicBlock> body = loopInfo.body();
         BasicBlock header = loopInfo.header();
-        BasicBlock latch = loopInfo.latches().isEmpty()
-                ? header : loopInfo.latches().iterator().next();
+        Set<BasicBlock> latches = loopInfo.latches();
         // 循环出口块:体内块的非异常后继中不在体内的块
         Set<BasicBlock> exitTargets = new HashSet<>();
         for (BasicBlock b : body) {
@@ -141,26 +230,49 @@ public final class LoopTranslator {
             }
         }
         List<Statement> stmts = new ArrayList<>();
-        for (BlockGroup g : allGroups) {
-            if (consumed.contains(g)) {
-                continue;
-            }
-            boolean inBody = false;
-            for (BasicBlock b : g.blocks()) {
-                if (body.contains(b) && b != header) {
-                    inBody = true;
-                    break;
+        List<Integer> stmtGroupIdx = new ArrayList<>();
+        ops.pushDeclaredScope();
+        try {
+            for (int gi = 0; gi < allGroups.size(); gi++) {
+                BlockGroup g = allGroups.get(gi);
+                // while(true) 的循环头块可能包含循环体开头的语句(条件在块末尾,
+                // 是循环体内的 if 退出判断而非循环条件)——该头块也属于循环体.
+                // 外层 reduce 已将头组标记 consumed,此处需放行该组.
+                boolean headerHasBody = g.first() == header
+                        && headerContainsBodyStatements(g, ir);
+                if (consumed.contains(g) && !headerHasBody) {
+                    continue;
+                }
+                // 纯异常处理器组由 TryTranslator 吸收到 catch/finally,
+                // 循环体翻译须跳过,否则 catch 体被当作循环普通语句重复发射.
+                if (!g.blocks().isEmpty() && ops.handlerBlocks().containsAll(g.blocks())) {
+                    consumed.add(g);
+                    continue;
+                }
+                boolean inBody = false;
+                for (BasicBlock b : g.blocks()) {
+                    if (body.contains(b) && (b != header || headerHasBody)) {
+                        inBody = true;
+                        break;
+                    }
+                }
+                if (!inBody) {
+                    continue;
+                }
+                consumed.add(g);
+                Statement stmt = translateLoopBodyGroup(ops, g, latches, header, body, exitTargets,
+                        allGroups, ir, consumed, graph);
+                if (stmt != null) {
+                    stmts.add(stmt);
+                    stmtGroupIdx.add(gi);
                 }
             }
-            if (!inBody) {
-                continue;
-            }
-            consumed.add(g);
-            Statement stmt = translateLoopBodyGroup(ops, g, latch, body, exitTargets,
-                    allGroups, ir, consumed, graph);
-            if (stmt != null) {
-                stmts.add(stmt);
-            }
+        } finally {
+            ops.popDeclaredScope();
+        }
+        if (!stmts.isEmpty()) {
+            stmts = new ArrayList<>(wrapLoopTryStatements(ops, stmts, stmtGroupIdx,
+                    allGroups, body, ir));
         }
         if (stmts.isEmpty()) {
             return new BlockStatement(List.of());
@@ -177,8 +289,21 @@ public final class LoopTranslator {
     }
 
 
-    /** 翻译循环体内的单个组:条件块构建 if+continue/break,普通块常规翻译 */
+    /** 翻译循环体内的单个组(兼容单 latch 调用). */
     static Statement translateLoopBodyGroup(ReducerOps ops, BlockGroup g, BasicBlock latch,
+                                            Set<BasicBlock> body,
+                                            Set<BasicBlock> exitTargets,
+                                            List<BlockGroup> allGroups, LinearIr ir,
+                                            Set<BlockGroup> consumed,
+                                            ControlFlowGraph graph) {
+        return translateLoopBodyGroup(ops, g,
+                latch != null ? Set.of(latch) : Set.of(), null,
+                body, exitTargets, allGroups, ir, consumed, graph);
+    }
+
+    /** 翻译循环体内的单个组:条件块构建 if+continue/break,普通块常规翻译 */
+    static Statement translateLoopBodyGroup(ReducerOps ops, BlockGroup g,
+                                            Set<BasicBlock> latches, BasicBlock header,
                                             Set<BasicBlock> body,
                                             Set<BasicBlock> exitTargets,
                                             List<BlockGroup> allGroups, LinearIr ir,
@@ -189,7 +314,7 @@ public final class LoopTranslator {
         for (BasicBlock gb : g.blocks()) {
             LoopInfo nestedLoop = ops.loopAnnotation(gb);
             if (nestedLoop != null && nestedLoop.header() != null
-                    && (latch == null || nestedLoop.header() != latch)) {
+                    && (header == null || nestedLoop.header() != header)) {
                 Statement nestedBody = translateLoopBodyStructured(ops, nestedLoop, allGroups,
                         ir, consumed, graph, null);
                 if (nestedBody != null && !StatementUtils.isEmptyBlock(nestedBody)) {
@@ -226,44 +351,60 @@ public final class LoopTranslator {
         Expression cond = AstCleanup.simplifyCondition(ops.extractConditionFromHeader(last, ir));
         List<Statement> pre = ops.translateHeaderNonCondition(g, ir);
 
-        boolean tLatch = leadsOnlyTo(trueTarget, latch, body, graph, ir, new HashSet<>());
-        boolean fLatch = leadsOnlyTo(falseTarget, latch, body, graph, ir, new HashSet<>());
+        Set<BasicBlock> back = backTargets(latches, header);
+        BasicBlock primaryLatch = latches.isEmpty() ? header : latches.iterator().next();
+        boolean tLatch = leadsOnlyTo(trueTarget, latches, header, body, graph, ir, new HashSet<>());
+        boolean fLatch = leadsOnlyTo(falseTarget, latches, header, body, graph, ir, new HashSet<>());
         boolean tExit = leadsOnlyToExit(trueTarget, body, exitTargets, graph, ir, new HashSet<>());
         boolean fExit = leadsOnlyToExit(falseTarget, body, exitTargets, graph, ir, new HashSet<>());
 
         List<Statement> result = new ArrayList<>(pre);
 
         if (fLatch && !tLatch && !tExit
-                && !leadsToPhiMerge(falseTarget, latch, body, graph, ir)) {
+                && !leadsToPhiMerge(falseTarget, primaryLatch, body, graph, ir)) {
             // FALSE 分支是 continue:if (!cond) continue; + TRUE 区域.
             // 排除值路径:分支空块通向 latch 但 latch 有 PHI 合并(值三元汇入
             // 循环尾,如 builder.append(cond?A:B) 的 value 分支被折叠成空 goto),
             // 发射 continue 会错误跳过值消费——交给纯菱形抑制处理.
-            result.add(new IfStatement(AstCleanup.negateCond(cond), StatementUtils.continueStmt(), null));
-            result.addAll(translateLoopRegion(ops, trueTarget, latch, body, exitTargets,
-                    allGroups, ir, consumed, graph));
+            List<Statement> trueRegion = translateLoopRegion(ops, trueTarget, latches, header,
+                    body, exitTargets, allGroups, ir, consumed, graph);
+            if (AstCleanup.endsWithTerminator(trueRegion)) {
+                // 真分支以 return/throw 等终止(如 for-each 内 if(x) return x;):
+                // 直接输出 if(cond){...}(保持源码可读性与 if 形态).
+                result.add(new IfStatement(cond, StatementUtils.blockOf(trueRegion), null));
+            } else {
+                result.add(new IfStatement(AstCleanup.negateCond(cond),
+                        StatementUtils.continueStmt(), null));
+                result.addAll(trueRegion);
+            }
             return StatementUtils.blockOf(result);
         }
         if (tLatch && !fLatch && !fExit
-                && !leadsToPhiMerge(trueTarget, latch, body, graph, ir)) {
+                && !leadsToPhiMerge(trueTarget, primaryLatch, body, graph, ir)) {
             // TRUE 分支是 continue:if (cond) continue; + FALSE 区域.
-            result.add(new IfStatement(cond, StatementUtils.continueStmt(), null));
-            result.addAll(translateLoopRegion(ops, falseTarget, latch, body, exitTargets,
-                    allGroups, ir, consumed, graph));
+            List<Statement> falseRegion = translateLoopRegion(ops, falseTarget, latches, header,
+                    body, exitTargets, allGroups, ir, consumed, graph);
+            if (AstCleanup.endsWithTerminator(falseRegion)) {
+                result.add(new IfStatement(AstCleanup.negateCond(cond),
+                        StatementUtils.blockOf(falseRegion), null));
+            } else {
+                result.add(new IfStatement(cond, StatementUtils.continueStmt(), null));
+                result.addAll(falseRegion);
+            }
             return StatementUtils.blockOf(result);
         }
         if (fExit && !tExit) {
             if (leadsOnlyToReturn(falseTarget, body, exitTargets, graph, ir, new HashSet<>())) {
                 // FALSE 分支是方法返回:if (!cond) return <值>;(翻译区域产生 return)
                 result.add(new IfStatement(AstCleanup.negateCond(cond),
-                        StatementUtils.blockOf(translateLoopRegion(ops, falseTarget, latch,
+                        StatementUtils.blockOf(translateLoopRegion(ops, falseTarget, latches, header,
                                 body, exitTargets, allGroups, ir, consumed, graph)), null));
             } else {
                 // FALSE 分支是 break:if (!cond) break; + TRUE 区域
                 result.add(new IfStatement(AstCleanup.negateCond(cond),
                         new com.bingbaihanji.bdec.ast.stmt.BreakStatement(), null));
                 if (!tLatch) {
-                    result.addAll(translateLoopRegion(ops, trueTarget, latch, body, exitTargets,
+                    result.addAll(translateLoopRegion(ops, trueTarget, latches, header, body, exitTargets,
                             allGroups, ir, consumed, graph));
                 }
             }
@@ -274,14 +415,14 @@ public final class LoopTranslator {
                 // TRUE 分支是方法返回:if (cond) return <值>;(for-each 早返回,
                 // 如 for(e:list){if(...) return e;} —— 出口是方法 RETURN 而非 break)
                 result.add(new IfStatement(cond,
-                        StatementUtils.blockOf(translateLoopRegion(ops, trueTarget, latch,
+                        StatementUtils.blockOf(translateLoopRegion(ops, trueTarget, latches, header,
                                 body, exitTargets, allGroups, ir, consumed, graph)), null));
             } else {
                 // TRUE 分支是 break:if (cond) break; + FALSE 区域
                 result.add(new IfStatement(cond,
                         new com.bingbaihanji.bdec.ast.stmt.BreakStatement(), null));
                 if (!fLatch) {
-                    result.addAll(translateLoopRegion(ops, falseTarget, latch, body, exitTargets,
+                    result.addAll(translateLoopRegion(ops, falseTarget, latches, header, body, exitTargets,
                             allGroups, ir, consumed, graph));
                 }
             }
@@ -292,14 +433,14 @@ public final class LoopTranslator {
         // 汇入 TRUE 目标的公共代码).正确结构:
         //   if (!cond) { FALSE 分支 } + TRUE 目标区域(公共后续)
         // 否则普通 if-else 会把公共代码塞进 then,语义错误.
-        if (!tLatch && !tExit && regionJoinsTarget(falseTarget, trueTarget, latch, body, graph)) {
-            List<Statement> falseRegion = translateLoopRegion(ops, falseTarget, latch, body,
+        if (!tLatch && !tExit && regionJoinsTarget(falseTarget, trueTarget, back, body, graph)) {
+            List<Statement> falseRegion = translateLoopRegion(ops, falseTarget, latches, header, body,
                     exitTargets, allGroups, ir, consumed, graph, trueTarget);
             if (!falseRegion.isEmpty()) {
                 result.add(new IfStatement(AstCleanup.negateCond(cond),
                         StatementUtils.blockOf(falseRegion), null));
             }
-            result.addAll(translateLoopRegion(ops, trueTarget, latch, body, exitTargets,
+            result.addAll(translateLoopRegion(ops, trueTarget, latches, header, body, exitTargets,
                     allGroups, ir, consumed, graph));
             return StatementUtils.blockOf(result);
         }
@@ -308,7 +449,7 @@ public final class LoopTranslator {
         // 的实参).不结构化 if——抑制空 if 让合并点继续,PHI 经 resolvePhiAsTernary
         // 还原为 CondExpr;否则一般 if-else 会把合并点(append 调用)吞进分支.
         if (!tLatch && !tExit && !fLatch && !fExit) {
-            BasicBlock merge = commonMerge(trueTarget, falseTarget, latch, body, graph);
+            BasicBlock merge = commonMerge(trueTarget, falseTarget, back, body, graph);
             // 合并点可为 latch(值三元汇入循环尾,如 builder.append(cond?A:B) 的
             // append 在 latch)——两分支都纯时抑制,真 continue(另一分支有代码)
             // 的纯分支为单个 continue,isPureBranch 会因另一分支非纯而不命中.
@@ -319,24 +460,47 @@ public final class LoopTranslator {
             }
         }
         // 无 continue/break——体内普通 if-else,递归翻译两个分支
-        Statement thenBody = StatementUtils.blockOf(translateLoopRegion(ops, trueTarget, latch, body, exitTargets,
-                allGroups, ir, consumed, graph));
-        Statement elseBody = StatementUtils.blockOf(translateLoopRegion(ops, falseTarget, latch, body, exitTargets,
-                allGroups, ir, consumed, graph));
+        List<Statement> thenRegion = translateLoopRegion(ops, trueTarget, latches, header, body, exitTargets,
+                allGroups, ir, consumed, graph);
+        List<Statement> elseRegion = translateLoopRegion(ops, falseTarget, latches, header, body, exitTargets,
+                allGroups, ir, consumed, graph);
+        if (AstCleanup.endsWithTerminator(elseRegion)
+                && !AstCleanup.endsWithTerminator(thenRegion)) {
+            // else 分支以 return/throw 终止而 then 分支继续:规范化为
+            // if (!cond) { return/throw } + then 区域(保持"提前返回"的源码形态).
+            result.add(new IfStatement(AstCleanup.negateCond(cond),
+                    StatementUtils.blockOf(elseRegion), null));
+            result.addAll(thenRegion);
+            return StatementUtils.blockOf(result);
+        }
+        Statement thenBody = StatementUtils.blockOf(thenRegion);
+        Statement elseBody = StatementUtils.blockOf(elseRegion);
         result.add(new IfStatement(cond, thenBody, elseBody));
         return StatementUtils.blockOf(result);
     }
 
 
-    /** 检查从 t 出发的所有非异常路径是否仅通向 latch(纯 goto 链,无语句内容) */
+    /** 检查从 t 出发的所有非异常路径是否仅通向 latch(兼容单 latch 调用). */
     static boolean leadsOnlyTo(BasicBlock t, BasicBlock latch, Set<BasicBlock> body,
                                ControlFlowGraph graph, LinearIr ir,
+                               Set<BasicBlock> visited) {
+        return leadsOnlyTo(t, latch != null ? Set.of(latch) : Set.of(), null,
+                body, graph, ir, visited);
+    }
+
+    /** 检查从 t 出发的所有非异常路径是否仅通向回边目标(纯 goto 链,无语句内容). */
+    static boolean leadsOnlyTo(BasicBlock t, Set<BasicBlock> latches, BasicBlock header,
+                               Set<BasicBlock> body, ControlFlowGraph graph, LinearIr ir,
                                Set<BasicBlock> visited) {
         if (!visited.add(t)) {
             return true;
         }
-        if (t == latch) {
-            return true;
+        if (header != null && t == header) {
+            return true; // 跳回循环头 = continue
+        }
+        if (latches.contains(t)) {
+            // latch 块本身带语句(如 iterator.remove())时不是纯 continue 桥接块
+            return ir.instructionsOf(t).isEmpty();
         }
         if (!body.contains(t)) {
             return false; // 离开循环体——不是 continue
@@ -351,7 +515,7 @@ public final class LoopTranslator {
                 continue;
             }
             any = true;
-            if (!leadsOnlyTo(e.target(), latch, body, graph, ir, visited)) {
+            if (!leadsOnlyTo(e.target(), latches, header, body, graph, ir, visited)) {
                 return false;
             }
         }
@@ -417,7 +581,7 @@ public final class LoopTranslator {
      * 即 FALSE 分支汇入 TRUE 目标(skip/分隔符模式).
      */
     private static boolean regionJoinsTarget(BasicBlock start, BasicBlock joinTarget,
-                                             BasicBlock latch, Set<BasicBlock> body,
+                                             Set<BasicBlock> backTargets, Set<BasicBlock> body,
                                              ControlFlowGraph graph) {
         if (start == joinTarget || joinTarget == null) {
             return false;
@@ -435,7 +599,7 @@ public final class LoopTranslator {
                     continue;
                 }
                 BasicBlock t = e.target();
-                if (t == latch || !body.contains(t)) {
+                if (backTargets.contains(t) || !body.contains(t)) {
                     continue;
                 }
                 if (t == joinTarget) {
@@ -452,10 +616,10 @@ public final class LoopTranslator {
      * 都可达的块.用于纯三元菱形检测(分支纯值汇入同一合并点).
      */
     private static BasicBlock commonMerge(BasicBlock a, BasicBlock b,
-                                          BasicBlock latch, Set<BasicBlock> body,
+                                          Set<BasicBlock> backTargets, Set<BasicBlock> body,
                                           ControlFlowGraph graph) {
-        Set<BasicBlock> reachA = reachable(a, latch, body, graph);
-        Set<BasicBlock> reachB = reachable(b, latch, body, graph);
+        Set<BasicBlock> reachA = reachable(a, backTargets, body, graph);
+        Set<BasicBlock> reachB = reachable(b, backTargets, body, graph);
         // 按 A 的遍历序找首个同时可达块(优先 A 直接目标)
         Deque<BasicBlock> queue = new ArrayDeque<>();
         Set<BasicBlock> seen = new HashSet<>();
@@ -469,27 +633,31 @@ public final class LoopTranslator {
                 return cur;
             }
             for (var e : graph.outgoingOf(cur)) {
-                if (e.kind() == EdgeKind.EXCEPTION || e.target() == latch
+                if (e.kind() == EdgeKind.EXCEPTION || backTargets.contains(e.target())
                         || !body.contains(e.target())) {
                     continue;
                 }
                 queue.add(e.target());
             }
         }
-        // 两分支都直达 latch(latch 是合并点,如值三元汇入循环尾)
-        if (goesToLatch(a, latch, body, graph) && goesToLatch(b, latch, body, graph)) {
-            return latch;
+        // 两分支都直达同一回边目标(如值三元汇入循环尾)
+        for (BasicBlock bt : backTargets) {
+            if (goesToTarget(a, bt, backTargets, body, graph)
+                    && goesToTarget(b, bt, backTargets, body, graph)) {
+                return bt;
+            }
         }
         return null;
     }
 
-    /** 区域(从 start 止于 latch)是否含指向 latch 的边. */
-    private static boolean goesToLatch(BasicBlock start, BasicBlock latch,
-                                       Set<BasicBlock> body, ControlFlowGraph graph) {
-        Set<BasicBlock> region = reachable(start, latch, body, graph);
+    /** 区域(从 start 止于回边目标集)是否含指向 target 的边. */
+    private static boolean goesToTarget(BasicBlock start, BasicBlock target,
+                                        Set<BasicBlock> backTargets,
+                                        Set<BasicBlock> body, ControlFlowGraph graph) {
+        Set<BasicBlock> region = reachable(start, backTargets, body, graph);
         for (BasicBlock rb : region) {
             for (var e : graph.outgoingOf(rb)) {
-                if (e.kind() != EdgeKind.EXCEPTION && e.target() == latch) {
+                if (e.kind() != EdgeKind.EXCEPTION && e.target() == target) {
                     return true;
                 }
             }
@@ -497,8 +665,8 @@ public final class LoopTranslator {
         return false;
     }
 
-    /** 从 start 出发(止于 stop),可达的循环体块集合. */
-    private static Set<BasicBlock> reachable(BasicBlock start, BasicBlock stop,
+    /** 从 start 出发(止于 stop 集合),可达的循环体块集合. */
+    private static Set<BasicBlock> reachable(BasicBlock start, Set<BasicBlock> stops,
                                              Set<BasicBlock> body,
                                              ControlFlowGraph graph) {
         Set<BasicBlock> result = new LinkedHashSet<>();
@@ -506,11 +674,11 @@ public final class LoopTranslator {
         queue.add(start);
         while (!queue.isEmpty()) {
             BasicBlock cur = queue.poll();
-            if (cur == stop || !result.add(cur)) {
+            if (stops.contains(cur) || !result.add(cur)) {
                 continue;
             }
             for (var e : graph.outgoingOf(cur)) {
-                if (e.kind() == EdgeKind.EXCEPTION || e.target() == stop
+                if (e.kind() == EdgeKind.EXCEPTION || stops.contains(e.target())
                         || !body.contains(e.target())) {
                     continue;
                 }
@@ -518,6 +686,17 @@ public final class LoopTranslator {
             }
         }
         return result;
+    }
+
+    /** 单 stop 版 reachable(兼容 isPureBranch/leadsToPhiMerge 调用). */
+    private static Set<BasicBlock> reachable(BasicBlock start, BasicBlock stop,
+                                             Set<BasicBlock> body,
+                                             ControlFlowGraph graph) {
+        Set<BasicBlock> stops = new HashSet<>();
+        if (stop != null) {
+            stops.add(stop);
+        }
+        return reachable(start, stops, body, graph);
     }
 
     /** 分支区域(从 start 到 stop)是否全为无副作用指令(纯值计算). */
@@ -638,6 +817,13 @@ public final class LoopTranslator {
      * @return LoopStatement,或 body 本身(体为空时)
      */
     static Statement wrapLoopStatement(ReducerOps ops, LoopInfo loopInfo, Statement body, Expression rawCond) {
+        return wrapLoopStatement(ops, loopInfo, body, rawCond, true);
+    }
+
+    /** 包装循环语句;invertCondition=false 用于 while(true) 头块内含循环体语句的情形
+     *  (已显式指定循环条件 true,不能再按字节码退出条件取反). */
+    static Statement wrapLoopStatement(ReducerOps ops, LoopInfo loopInfo, Statement body,
+                                       Expression rawCond, boolean invertCondition) {
         if (body == null || StatementUtils.isEmptyBlock(body)) {
             return body;
         }
@@ -648,7 +834,7 @@ public final class LoopTranslator {
         // 不需要取反.
         boolean isDoWhile = loopInfo.latches().contains(loopInfo.header())
                 || !headerEndsWithConditionalJump(loopInfo.header());
-        if (cond != null && !isDoWhile) {
+        if (cond != null && !isDoWhile && invertCondition) {
             // bytecode 中的条件跳转(如 ifeq/iflt)表示"满足条件时跳转到循环出口".
             // 但 Java while 循环的条件表示"满足条件时继续循环".
             // 因此需要取反:while-loop 条件 = NOT(bytecode jump condition).

@@ -2,9 +2,14 @@ package com.bingbaihanji.bdec.ast.rewrite;
 
 import com.bingbaihanji.bdec.DecompileContext;
 import com.bingbaihanji.bdec.ast.AstNode;
+import com.bingbaihanji.bdec.ast.expr.AssignExpr;
+import com.bingbaihanji.bdec.ast.expr.Expression;
+import com.bingbaihanji.bdec.ast.expr.FieldAccessExpr;
+import com.bingbaihanji.bdec.ast.expr.LitExpr;
 import com.bingbaihanji.bdec.ast.CompilationUnit;
 import com.bingbaihanji.bdec.ast.TypeDeclaration;
 import com.bingbaihanji.bdec.ast.expr.InvocationExpr;
+import com.bingbaihanji.bdec.ast.expr.VarExpr;
 import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
 import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
 import com.bingbaihanji.bdec.ast.stmt.FieldDeclaration;
@@ -131,6 +136,22 @@ public class EnumRewriter implements RewriteRule {
         return null;
     }
 
+    /** 转义 Java 字符串字面量中的特殊字符(反斜杠/引号/控制字符). */
+    private static String escapeJavaString(String s) {
+        StringBuilder sb = new StringBuilder();
+        for (char c : s.toCharArray()) {
+            switch (c) {
+                case '\\' -> sb.append("\\\\");
+                case '"' -> sb.append("\\\"");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
     /** 查找常量池条目并将其转换为 Java 源文本表示 */
     private static String ldcValueToText(int poolIdx, ConstantPoolEntry[] pool) {
         ConstantPoolEntry entry = pool[poolIdx];
@@ -138,7 +159,7 @@ public class EnumRewriter implements RewriteRule {
             return String.valueOf(cpi.value());
         }
         if (entry instanceof ConstantPoolEntry.CpString cps) {
-            return "\"" + ConstantPoolParser.utf8(pool, cps.stringIndex()) + "\"";
+            return "\"" + escapeJavaString(ConstantPoolParser.utf8(pool, cps.stringIndex())) + "\"";
         }
         if (entry instanceof ConstantPoolEntry.CpFloat cpf) {
             return String.valueOf(cpf.value()) + "F";
@@ -573,6 +594,13 @@ public class EnumRewriter implements RewriteRule {
         // 例如实现接口的常量体,覆写 toString 的常量体).
         Map<String, String> bodyClasses = new HashMap<>();
         Map<String, String> constArgs = extractConstantArgs(td, ctx, bodyClasses);
+        // 优先使用 <clinit> 反编译后的 AST 提取常量构造参数:
+        // 支持数组初始化(new FunctionParameter[]{...})与嵌套对象构造,
+        // 旧字节码线性扫描仅识别简单常量压栈.
+        Map<String, String> astArgs = extractConstantArgsFromAst(td, unit, collectedImports);
+        if (!astArgs.isEmpty()) {
+            constArgs.putAll(astArgs);
+        }
 
         // 分离枚举常量字段和其他成员
         List<String> enumConstants = new ArrayList<>();
@@ -635,7 +663,7 @@ public class EnumRewriter implements RewriteRule {
             String constList = String.join(",\n    ", enumConstants)
                     + (enumConstants.size() == 1 ? ";" : "\n    ;");
             members.add(new FieldDeclaration(0, "$enumConstants$",
-                    JavaType.VOID,
+                    com.bingbaihanji.bdec.type.JavaType.VOID,
                     new com.bingbaihanji.bdec.ast.expr.VarExpr(constList)));
         }
         members.addAll(regularMembers);
@@ -647,6 +675,126 @@ public class EnumRewriter implements RewriteRule {
         return new TypeDeclaration(flags, td.simpleName(), "enum", null,
                 td.interfaceNames(), td.typeParameters(), members, td.annotations(),
                 td.superAnnotations(), td.interfaceAnnotations());
+    }
+
+    /** 从反编译后的 <clinit> AST 提取枚举常量构造实参并渲染为源码文本. */
+    private static Map<String, String> extractConstantArgsFromAst(
+            TypeDeclaration td, CompilationUnit unit, Set<String> collectedImports) {
+        Map<String, String> result = new java.util.LinkedHashMap<>();
+        MethodDeclaration clinit = null;
+        for (AstNode m : td.children()) {
+            if (m instanceof MethodDeclaration md && (md.name() == null || "<clinit>".equals(md.name()))) {
+                clinit = md;
+                break;
+            }
+        }
+        if (clinit == null || clinit.body() == null) {
+            return result;
+        }
+        List<Statement> stmts = new ArrayList<>();
+        collectClinitStatements(clinit.body(), stmts);
+        Map<String, ArrayBuilder> arrays = new java.util.LinkedHashMap<>();
+        for (Statement st : stmts) {
+            if (st instanceof com.bingbaihanji.bdec.ast.stmt.VariableDeclaration vd) {
+                if (vd.initializer() instanceof com.bingbaihanji.bdec.ast.expr.NewExpr ne
+                        && ne.instantiatedType() != null
+                        && ne.instantiatedType().kind() == com.bingbaihanji.bdec.type.TypeKind.ARRAY
+                        && ne.dimensions().size() == 1
+                        && ne.dimensions().getFirst() instanceof LitExpr dimLit
+                        && dimLit.value() instanceof Integer n) {
+                    arrays.put(vd.name(), new ArrayBuilder(ne.instantiatedType(), new ArrayList<>(java.util.Collections.<Expression>nCopies(n, null))));
+                }
+            } else if (st instanceof com.bingbaihanji.bdec.ast.stmt.ExpressionStatement es
+                    && es.expression() instanceof AssignExpr assign) {
+                if (assign.target() instanceof com.bingbaihanji.bdec.ast.expr.ArrayAccessExpr aa
+                        && aa.array() instanceof VarExpr arrVar
+                        && aa.index() instanceof LitExpr idxLit
+                        && idxLit.value() instanceof Integer idx
+                        && arrays.containsKey(arrVar.name())) {
+                    ArrayBuilder ab = arrays.get(arrVar.name());
+                    if (idx >= 0 && idx < ab.elements.size()) {
+                        ab.elements.set(idx, assign.value());
+                    }
+                    continue;
+                }
+                String fieldName = null;
+                if (assign.target() instanceof VarExpr tv) {
+                    fieldName = tv.name();
+                } else if (assign.target() instanceof FieldAccessExpr fa) {
+                    fieldName = fa.fieldName();
+                }
+                if (fieldName == null || !(assign.value() instanceof com.bingbaihanji.bdec.ast.expr.NewExpr ne)) {
+                    continue;
+                }
+                List<Expression> ctorArgs = ne.constructorArgs();
+                if (ctorArgs.size() < 2) {
+                    continue;
+                }
+                List<String> rendered = new ArrayList<>();
+                boolean ok = true;
+                for (int i = 2; i < ctorArgs.size(); i++) {
+                    Expression arg = ctorArgs.get(i);
+                    Expression resolved = resolveArrayTemp(arg, arrays);
+                    if (resolved == null) {
+                        ok = false;
+                        break;
+                    }
+                    rendered.add(renderEnumArg(resolved, unit, collectedImports));
+                }
+                if (ok) {
+                    result.put(fieldName, rendered.isEmpty() ? ""
+                            : "(" + String.join(", ", rendered) + ")");
+                }
+            }
+        }
+        return result;
+    }
+
+    private static void collectClinitStatements(Statement body, List<Statement> out) {
+        if (body instanceof BlockStatement bs) {
+            for (Statement st : bs.statements()) {
+                collectClinitStatements(st, out);
+            }
+        } else if (body != null) {
+            out.add(body);
+        }
+    }
+
+    private static Expression resolveArrayTemp(Expression arg, Map<String, ArrayBuilder> arrays) {
+        if (arg instanceof VarExpr v && arrays.containsKey(v.name())) {
+            ArrayBuilder ab = arrays.get(v.name());
+            for (Expression e : ab.elements) {
+                if (e == null) {
+                    return null;
+                }
+            }
+            return new com.bingbaihanji.bdec.ast.expr.NewExpr(ab.type, List.of(), List.of(),
+                    List.of(), new ArrayList<>(ab.elements));
+        }
+        return arg;
+    }
+
+    private static String renderEnumArg(Expression e, CompilationUnit unit,
+                                        Set<String> collectedImports) {
+        com.bingbaihanji.bdec.emit.IndentWriter w = new com.bingbaihanji.bdec.emit.IndentWriter(4);
+        List<String> imports = new ArrayList<>(unit.imports());
+        if (collectedImports != null) {
+            imports.addAll(collectedImports);
+        }
+        com.bingbaihanji.bdec.emit.ExpressionEmitter emitter =
+                new com.bingbaihanji.bdec.emit.ExpressionEmitter(w, unit.packageName(), imports);
+        emitter.emit(e);
+        return w.toString().trim();
+    }
+
+    private static final class ArrayBuilder {
+        final com.bingbaihanji.bdec.type.JavaType type;
+        final List<Expression> elements;
+
+        ArrayBuilder(com.bingbaihanji.bdec.type.JavaType type, List<Expression> elements) {
+            this.type = type;
+            this.elements = elements;
+        }
     }
 
     /**
@@ -841,7 +989,7 @@ public class EnumRewriter implements RewriteRule {
         }
         int newLen = origLen - 2;
         String[] newNames = new String[newLen];
-        JavaType[] newTypes = new JavaType[newLen];
+        com.bingbaihanji.bdec.type.JavaType[] newTypes = new com.bingbaihanji.bdec.type.JavaType[newLen];
         System.arraycopy(md.parameterNames(), 2, newNames, 0, newLen);
         System.arraycopy(md.parameterTypes(), 2, newTypes, 0, newLen);
         // 参数注解同步丢弃前 2 个合成参数(name, ordinal)

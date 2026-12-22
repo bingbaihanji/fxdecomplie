@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.jar.JarEntry;
@@ -22,6 +23,7 @@ import java.util.jar.JarInputStream;
  *   java -jar bdec.jar --help
  *   java -jar bdec.jar -class &lt;classfile&gt; [outputDir]
  *   java -jar bdec.jar -jar &lt;jarfile&gt; [outputDir]
+ *   java -jar bdec.jar --warnings -jar &lt;jarfile&gt; [outputDir]
  * </pre>
  */
 public final class BdecCli {
@@ -39,6 +41,7 @@ public final class BdecCli {
                                        选项:
                                          --help, -h               显示此帮助信息
                                          --version, -v            显示版本号
+                                         --warnings               将每类警告输出到 stderr 并在结束时汇总
                                          -class <文件> [输出目录]  反编译单个 .class 文件
                                                                   输出目录默认为当前目录
                                          -jar <文件> [输出目录]    反编译 JAR 包中全部 .class 文件
@@ -48,6 +51,7 @@ public final class BdecCli {
                                          java -jar bdec.jar -class "D:/hello/Hello.class" "D:/hello/"
                                          java -jar bdec.jar -jar "test.jar" ./
                                          java -jar bdec.jar -jar "lib.jar" ./output/
+                                         java -jar bdec.jar --warnings -jar "lib.jar" ./output/
 
                                        输出:
                                          对每个类 com.example.Foo,生成 输出目录/com/example/Foo.java
@@ -64,14 +68,30 @@ public final class BdecCli {
             return;
         }
 
-        String cmd = args[0].toLowerCase();
+        // 先剥离全局 flag(--warnings 可出现在命令前后), 剩余位置参数照常分派
+        boolean showWarnings = false;
+        List<String> commandArgs = new ArrayList<>(args.length);
+        for (String arg : args) {
+            if ("--warnings".equalsIgnoreCase(arg)) {
+                showWarnings = true;
+            } else {
+                commandArgs.add(arg);
+            }
+        }
+        if (commandArgs.isEmpty()) {
+            System.out.println(HELP);
+            return;
+        }
+
+        String cmd = commandArgs.get(0).toLowerCase();
+        String[] rest = commandArgs.subList(1, commandArgs.size()).toArray(new String[0]);
         switch (cmd) {
             case "--help", "-h" -> System.out.println(HELP);
             case "--version", "-v" -> System.out.println("bdec v" + VERSION);
-            case "-class" -> decompileClass(args);
-            case "-jar" -> decompileJar(args);
+            case "-class" -> decompileClass(rest, showWarnings);
+            case "-jar" -> decompileJar(rest, showWarnings);
             default -> {
-                System.err.println("Unknown option: " + args[0]);
+                System.err.println("Unknown option: " + commandArgs.get(0));
                 System.err.println("Use --help for usage information.");
                 System.exit(1);
             }
@@ -83,22 +103,24 @@ public final class BdecCli {
      *
      * <p>用法:{@code -class <classfile> [outputDir]}</p>
      *
-     * @param args 命令行参数数组
+     * @param args         命令行参数数组(已剥离全局 flag,args[0] 为 class 文件)
+     * @param showWarnings 是否将 result.warnings() 输出到 stderr 并汇总
      */
-    private static void decompileClass(String[] args) {
-        if (args.length < 2) {
+    private static void decompileClass(String[] args, boolean showWarnings) {
+        if (args.length < 1) {
             System.err.println("Usage: -class <classfile> [outputDir]");
             System.exit(1);
         }
 
-        Path classFile = Path.of(args[1]);
-        Path outputDir = args.length >= 3 ? Path.of(args[2]) : Path.of(".");
+        Path classFile = Path.of(args[0]);
+        Path outputDir = args.length >= 2 ? Path.of(args[1]) : Path.of(".");
 
         if (!Files.exists(classFile)) {
             System.err.println("Error: class file not found: " + classFile);
             System.exit(1);
         }
 
+        WarningSummary summary = showWarnings ? new WarningSummary() : null;
         try {
             byte[] bytes = Files.readAllBytes(classFile);
             BdecConfig config = BdecConfig.defaults();
@@ -138,25 +160,36 @@ public final class BdecCli {
             };
             DecompileContext ctx = new DecompileContext(config, loader);
             BdecResult result = engine.decompile(name, bytes, ctx);
+            if (summary != null) {
+                summary.record(name, result.warnings());
+            }
 
             if (!result.success()) {
                 System.err.println("Decompile failed: " +
                         (result.cause() != null ? result.cause().getMessage() : "unknown"));
+                if (summary != null) {
+                    summary.printSummary(1);
+                }
                 System.exit(1);
             }
 
             // 将反编译结果写入输出文件
             writeJavaFile(outputDir, name, result.decompiledCode());
 
-            // 输出诊断信息
-            for (var d : diags) {
-                if (d.level() == DiagnosticLevel.ERROR || d.level() == DiagnosticLevel.WARNING) {
-                    System.err.println("  " + d.level() + " [" + d.phase() + "] " + d.message());
+            // 输出诊断信息(--warnings 开启时已由 result.warnings() 统一输出, 避免重复)
+            if (!showWarnings) {
+                for (var d : diags) {
+                    if (d.level() == DiagnosticLevel.ERROR || d.level() == DiagnosticLevel.WARNING) {
+                        System.err.println("  " + d.level() + " [" + d.phase() + "] " + d.message());
+                    }
                 }
             }
 
             System.out.println("Decompiled: " + name + " → " +
                     outputDir.resolve(name.replace('/', File.separatorChar) + ".java"));
+            if (summary != null) {
+                summary.printSummary(1);
+            }
 
         } catch (Exception e) {
             System.err.println("Error decompiling " + classFile + ": " + e.getMessage());
@@ -172,16 +205,17 @@ public final class BdecCli {
      *
      * <p>用法:{@code -jar <jarfile> [outputDir]}</p>
      *
-     * @param args 命令行参数数组
+     * @param args         命令行参数数组(已剥离全局 flag,args[0] 为 JAR 文件)
+     * @param showWarnings 是否将 result.warnings() 输出到 stderr 并汇总
      */
-    private static void decompileJar(String[] args) {
-        if (args.length < 2) {
+    private static void decompileJar(String[] args, boolean showWarnings) {
+        if (args.length < 1) {
             System.err.println("Usage: -jar <jarfile> [outputDir]");
             System.exit(1);
         }
 
-        Path jarFile = Path.of(args[1]);
-        Path outputDir = args.length >= 3 ? Path.of(args[2]) : Path.of(".");
+        Path jarFile = Path.of(args[0]);
+        Path outputDir = args.length >= 2 ? Path.of(args[1]) : Path.of(".");
 
         if (!Files.exists(jarFile)) {
             System.err.println("Error: JAR file not found: " + jarFile);
@@ -191,6 +225,7 @@ public final class BdecCli {
         BdecConfig config = BdecConfig.defaults();
         List<DecompilerDiagnostic> diags = new ArrayList<>();
         BdecEngine engine = new BdecEngine(config, diags::add);
+        WarningSummary summary = showWarnings ? new WarningSummary() : null;
 
         int success = 0, failed = 0;
 
@@ -231,6 +266,9 @@ public final class BdecCli {
                         name -> classBytes.get(name);
                 DecompileContext ctx = new DecompileContext(config, loader);
                 BdecResult result = engine.decompile(internalName, entry.getValue(), ctx);
+                if (summary != null) {
+                    summary.record(internalName, result.warnings());
+                }
 
                 if (result.success()) {
                     writeJavaFile(outputDir, internalName, result.decompiledCode());
@@ -254,6 +292,9 @@ public final class BdecCli {
 
         System.out.println("\nDone: " + success + " classes decompiled, " + failed + " failed");
         System.out.println("Output: " + outputDir.toAbsolutePath().normalize());
+        if (summary != null) {
+            summary.printSummary(success + failed);
+        }
     }
 
     /**
@@ -293,9 +334,161 @@ public final class BdecCli {
             return model.internalName();
         } catch (Exception e) {
             // 解析失败时的回退方案:从文件路径提取简单类名
-            String fileName = Path.of(fallbackPath).getFileName().toString();
+            String fileName = java.nio.file.Path.of(fallbackPath).getFileName().toString();
             return fileName.endsWith(".class")
                     ? fileName.substring(0, fileName.length() - 6) : fileName;
+        }
+    }
+
+    /**
+     * 警告逐条输出与汇总统计(--warnings 模式).
+     *
+     * <p>将每个类的 {@link BdecResult#warnings()} 逐条打印到 stderr, 并统计
+     * SourceCleanup 兜底警告:按级别(compile-safety-net / semantic-repair)
+     * 与规则名计数, 其余无法归类的警告计入 other. SourceCleanup 的逐方法
+     * 摘要行是聚合信息, 单独计数而不重复计入规则次数.</p>
+     */
+    private static final class WarningSummary {
+
+        /** 固定的 source-cleanup 级别顺序. */
+        private static final String[] CLEANUP_LEVELS = {"compile-safety-net", "semantic-repair"};
+
+        /** source-cleanup 单条 warning 前缀. */
+        private static final String CLEANUP_WARNING_PREFIX = "source-cleanup[";
+
+        /** source-cleanup 逐方法摘要 warning 前缀. */
+        private static final String CLEANUP_SUMMARY_PREFIX = "source-cleanup summary";
+
+        /** 级别 → (规则名 → 次数), 使用 LinkedHashMap 保持输出顺序稳定. */
+        private final Map<String, Map<String, Integer>> cleanupRules = new LinkedHashMap<>();
+
+        /** 非 source-cleanup 警告数. */
+        private int otherWarnings;
+
+        /** source-cleanup 逐方法摘要行数(聚合信息, 不重复计入规则次数). */
+        private int cleanupSummaryLines;
+
+        /** 产生过警告的类数. */
+        private int classesWithWarnings;
+
+        /** 已分类的警告总数(规则次数 + 其他). */
+        private int totalWarnings;
+
+        /**
+         * 打印一个类的全部警告到 stderr 并累计统计.
+         *
+         * @param className 类的内部名(用于警告前缀)
+         * @param warnings  该类反编译返回的警告列表
+         */
+        void record(String className, List<String> warnings) {
+            if (warnings == null || warnings.isEmpty()) {
+                return;
+            }
+            classesWithWarnings++;
+            for (String warning : warnings) {
+                if (warning == null || warning.isEmpty()) {
+                    continue;
+                }
+                System.err.println("  WARN [" + className + "] " + warning);
+                classify(warning);
+            }
+        }
+
+        /**
+         * 将单条警告计入 source-cleanup 规则或 other 类别.
+         *
+         * @param warning 单条警告文本
+         */
+        private void classify(String warning) {
+            if (warning.startsWith(CLEANUP_WARNING_PREFIX)) {
+                int close = warning.indexOf(']');
+                if (close > CLEANUP_WARNING_PREFIX.length()) {
+                    String level = warning.substring(CLEANUP_WARNING_PREFIX.length(), close);
+                    String rule = extractRule(warning, close + 1);
+                    if (!level.isEmpty() && !rule.isEmpty()) {
+                        cleanupRules.computeIfAbsent(level, k -> new LinkedHashMap<>())
+                                .merge(rule, 1, Integer::sum);
+                        totalWarnings++;
+                        return;
+                    }
+                }
+            }
+            if (warning.startsWith(CLEANUP_SUMMARY_PREFIX)) {
+                cleanupSummaryLines++;
+                return;
+            }
+            otherWarnings++;
+            totalWarnings++;
+        }
+
+        /**
+         * 从 {@code source-cleanup[level] rule...} 中提取规则名.
+         * 规则名以空白、冒号或左括号结束(如 {@code rule (method m): detail}).
+         *
+         * @param warning 警告文本
+         * @param start   规则名起始位置(右方括号之后)
+         * @return 规则名, 不存在时返回空串
+         */
+        private static String extractRule(String warning, int start) {
+            int i = start;
+            while (i < warning.length() && Character.isWhitespace(warning.charAt(i))) {
+                i++;
+            }
+            int end = i;
+            while (end < warning.length()) {
+                char c = warning.charAt(end);
+                if (Character.isWhitespace(c) || c == ':' || c == '(') {
+                    break;
+                }
+                end++;
+            }
+            return warning.substring(i, end);
+        }
+
+        /**
+         * 输出汇总统计到 stderr.
+         *
+         * @param processedClasses 本次运行处理的类总数(用于展示)
+         */
+        void printSummary(int processedClasses) {
+            System.err.println("=== Warning Summary ===");
+            System.err.println("  classes: " + processedClasses
+                    + " processed, " + classesWithWarnings + " with warnings");
+            for (String level : CLEANUP_LEVELS) {
+                printLevel(level);
+            }
+            for (String level : cleanupRules.keySet()) {
+                if (!CLEANUP_LEVELS[0].equals(level) && !CLEANUP_LEVELS[1].equals(level)) {
+                    printLevel(level);
+                }
+            }
+            System.err.println("  other warnings: " + otherWarnings);
+            System.err.println("  total warnings: " + totalWarnings
+                    + (cleanupSummaryLines > 0
+                    ? " (source-cleanup summary lines excluded: " + cleanupSummaryLines + ")" : ""));
+        }
+
+        /**
+         * 输出某一级别的 source-cleanup 规则计数.
+         *
+         * @param level 兜底级别
+         */
+        private void printLevel(String level) {
+            Map<String, Integer> rules = cleanupRules.get(level);
+            if (rules == null || rules.isEmpty()) {
+                System.err.println("  source-cleanup[" + level + "]: 0 []");
+                return;
+            }
+            int sum = 0;
+            StringBuilder detail = new StringBuilder();
+            for (Map.Entry<String, Integer> e : rules.entrySet()) {
+                if (detail.length() > 0) {
+                    detail.append(", ");
+                }
+                detail.append(e.getKey()).append('=').append(e.getValue());
+                sum += e.getValue();
+            }
+            System.err.println("  source-cleanup[" + level + "]: " + sum + " [" + detail + "]");
         }
     }
 

@@ -88,7 +88,36 @@ public final class IndyTranslator {
             return fa.fieldName();
         }
         if (e instanceof InvocationExpr inv) {
-            return inv.methodName();
+            // 绑定方法引用的接收器表达式可能是方法调用结果
+            // (如 view.resultPane()::selectLine):须保留完整 receiver 文本,
+            // 不能只取方法名(否则丢失目标对象变成未定义变量).
+            StringBuilder sb = new StringBuilder();
+            if (inv.target() != null) {
+                String tgt = exprToString(inv.target());
+                if (tgt == null) {
+                    return null;
+                }
+                sb.append(tgt).append('.');
+            }
+            sb.append(inv.methodName()).append('(');
+            for (int i = 0; i < inv.arguments().size(); i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                String argStr = exprToString(inv.arguments().get(i));
+                if (argStr == null) {
+                    return null;
+                }
+                sb.append(argStr);
+            }
+            return sb.append(')').toString();
+        }
+        if (e instanceof LitExpr lit) {
+            Object v = lit.value();
+            if (v instanceof String s) {
+                return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+            }
+            return String.valueOf(v);
         }
         return null;
     }
@@ -275,10 +304,10 @@ public final class IndyTranslator {
             return simplifyClassName(implOwner);
         }
         Value first = operands.getFirst();
-        // 变量:直接使用变量名(但不包括 this,因为 this 是隐式的)
-        if (first instanceof Variable v
-                && v.name() != null && !"this".equals(v.name())) {
-            return v.name();
+        // 变量:直接使用变量名;接收者是 this 时为绑定方法引用 this::method
+        // (不能退化为 ClassName::method——那是非绑定形式,参数列表不匹配).
+        if (first instanceof Variable v && v.name() != null) {
+            return "this".equals(v.name()) ? "this" : v.name();
         }
         // 非变量(InstructionRef 来自 GETSTATIC/GETFIELD 等):
         // 将值转换为表达式,提取字符串表示
@@ -332,7 +361,7 @@ public final class IndyTranslator {
                 String[] subParts = part.split("", -1);
                 for (String sp : subParts) {
                     if (!sp.isEmpty()) {
-                        concatArgs.add(new LitExpr(
+                        concatArgs.add(new com.bingbaihanji.bdec.ast.expr.LitExpr(
                                 sp, JavaType.classType("java/lang/String")));
                     }
                 }
@@ -350,12 +379,12 @@ public final class IndyTranslator {
         // 补齐 "" 前缀,否则纯返回 int 而方法返回 String(类型错误).
         if (concatArgs.size() == 1) {
             Expression single = concatArgs.getFirst();
-            boolean isStringVal = single instanceof LitExpr lit
+            boolean isStringVal = single instanceof com.bingbaihanji.bdec.ast.expr.LitExpr lit
                     && lit.value() instanceof String;
             boolean isToString = single instanceof InvocationExpr inv
                     && "toString".equals(inv.methodName());
             if (!isStringVal && !isToString) {
-                concatArgs.add(0, new LitExpr(
+                concatArgs.add(0, new com.bingbaihanji.bdec.ast.expr.LitExpr(
                         "", JavaType.classType("java/lang/String")));
             }
         }

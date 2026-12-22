@@ -117,8 +117,8 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
     /** 渲染带 JSR-308 类型注解的类型名(注解按类型路径定位) */
     private String typeNameAnnotated(
             com.bingbaihanji.bdec.type.JavaType t,
-            Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
-                    List<String>> anns) {
+            java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+                    java.util.List<String>> anns) {
         return exprs.typeNameAnnotated(t, anns);
     }
 
@@ -176,6 +176,10 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
      * @param b 块语句节点
      */
     private void emitBlock(BlockStatement b) {
+        emitBlock(b, false);
+    }
+
+    private void emitBlock(BlockStatement b, boolean methodBody) {
         w.write("{").newLine();
         w.indent();
         List<Statement> stmts = b.statements();
@@ -185,9 +189,11 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
                 w.write("/* unsupported null statement */").newLine();
                 continue;
             }
-            // 跳过 void 方法或构造器末尾多余的 "return;"
-            //(JVM 要求在方法末尾有 return 指令,但 Java 源码中无需显示写出)
-            if (isTrailingVoidReturn(s, stmts, i)) {
+            // 仅跳过方法体顶层末尾多余的 "return;"(JVM 要求在 void 方法末尾
+            // 有 return 指令,但 Java 源码无需写出);分支/处理器内部块中的
+            // return; 是控制流语句(如 catch 中 System.exit 后 return),
+            // 省略会破坏 definite assignment/分支语义.
+            if (methodBody && isTrailingVoidReturn(s, stmts, i)) {
                 continue;
             }
             emit(s);
@@ -406,9 +412,9 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
             if (pAnns != null && i < pAnns.length && pAnns[i] != null) {
                 w.write(pAnns[i]).space();
             }
-            Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
-                    List<String>> paramAnns =
-                    i < paramTypeAnns.size() ? paramTypeAnns.get(i) : Map.of();
+            java.util.Map<java.util.List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
+                    java.util.List<String>> paramAnns =
+                    i < paramTypeAnns.size() ? paramTypeAnns.get(i) : java.util.Map.of();
             com.bingbaihanji.bdec.type.JavaType pt = m.parameterTypes()[i];
             // varargs:最后一个数组参数渲染为 "T... name"(ACC_VARARGS 标志),
             // 否则 "@SafeVarargs 方法非 varargs" 编译错误.
@@ -435,7 +441,7 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
                 }
                 if (i < throwsTypeAnns.size()) {
                     for (String a : throwsTypeAnns.get(i)
-                            .getOrDefault(List.of(), List.of())) {
+                            .getOrDefault(java.util.List.of(), java.util.List.of())) {
                         w.write(a).space();
                     }
                 }
@@ -457,7 +463,11 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
                     body = new BlockStatement(filtered);
                 }
             }
-            emit(body);
+            if (body instanceof BlockStatement bs) {
+                emitBlock(bs, true);
+            } else {
+                emit(body);
+            }
         } else {
             w.write(";").newLine();
         }
@@ -530,7 +540,7 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
                         w.write(";").space();
                     }
                     TryStatement.Resource r = resources.get(i);
-                    w.write(typeNameAnnotated(r.type(), Map.of())).space()
+                    w.write(typeNameAnnotated(r.type(), java.util.Map.of())).space()
                             .write(r.varName()).space().write("=").space();
                     exprs.emit(r.init());
                 }

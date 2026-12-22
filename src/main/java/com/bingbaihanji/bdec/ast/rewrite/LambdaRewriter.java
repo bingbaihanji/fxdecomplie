@@ -4,17 +4,11 @@ import com.bingbaihanji.bdec.DecompileContext;
 import com.bingbaihanji.bdec.ast.AstNode;
 import com.bingbaihanji.bdec.ast.CompilationUnit;
 import com.bingbaihanji.bdec.ast.TypeDeclaration;
-import com.bingbaihanji.bdec.ast.expr.ArrayAccessExpr;
-import com.bingbaihanji.bdec.ast.expr.AssignExpr;
-import com.bingbaihanji.bdec.ast.expr.BinExpr;
-import com.bingbaihanji.bdec.ast.expr.CastExpr;
-import com.bingbaihanji.bdec.ast.expr.CondExpr;
 import com.bingbaihanji.bdec.ast.expr.Expression;
-import com.bingbaihanji.bdec.ast.expr.FieldAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.InvocationExpr;
 import com.bingbaihanji.bdec.ast.expr.LambdaExpr;
 import com.bingbaihanji.bdec.ast.expr.LitExpr;
-import com.bingbaihanji.bdec.ast.expr.UnExpr;
+import com.bingbaihanji.bdec.ast.expr.NewExpr;
 import com.bingbaihanji.bdec.ast.expr.VarExpr;
 import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
 import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
@@ -37,7 +31,11 @@ import com.bingbaihanji.bdec.type.JavaType;
 import com.bingbaihanji.bdec.util.ParameterNameResolver;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Lambda 表达式重写器,检测 {@code invokedynamic} / {@code LambdaMetafactory} 模式,
@@ -55,6 +53,9 @@ import java.util.List;
  * 和 Vineflower 的 {@code LambdaProcessor}.
  */
 public class LambdaRewriter implements RewriteRule {
+
+    /** 嵌套 lambda 临时变量重命名序号(避免与外围方法同名 tmp 局部变量冲突). */
+    private int lambdaTmpSeq = 0;
 
     /** 在类文件中按名称查找 lambda 合成方法 */
     private static MethodModel findLambdaMethod(ClassFileModel cfm, String methodName) {
@@ -115,13 +116,13 @@ public class LambdaRewriter implements RewriteRule {
 
     /** 孤立的纯表达式语句(裸 VarExpr/字面量,如 lambda 参数 e; 的孤儿 LOAD). */
     private static boolean isOrphanPureExpr(Statement s) {
-        if (!(s instanceof ExpressionStatement es)) {
+        if (!(s instanceof com.bingbaihanji.bdec.ast.stmt.ExpressionStatement es)) {
             return false;
         }
         Expression e = es.expression();
         return e instanceof VarExpr
-                || e instanceof LitExpr
-                || e instanceof CastExpr ce
+                || e instanceof com.bingbaihanji.bdec.ast.expr.LitExpr
+                || e instanceof com.bingbaihanji.bdec.ast.expr.CastExpr ce
                 && ce.operand() instanceof VarExpr;
     }
 
@@ -190,7 +191,7 @@ public class LambdaRewriter implements RewriteRule {
         }
         // if (cond) { return false; } → !cond
         if (isBooleanLiteral(thenRet.value(), false)) {
-            return new UnExpr(
+            return new com.bingbaihanji.bdec.ast.expr.UnExpr(
                     com.bingbaihanji.bdec.ast.expr.UnaryOperator.NOT,
                     ifStmt.condition());
         }
@@ -218,7 +219,7 @@ public class LambdaRewriter implements RewriteRule {
         }
         // then=false, other=true → !cond
         if (thenIsFalse && otherIsTrue) {
-            return new UnExpr(
+            return new com.bingbaihanji.bdec.ast.expr.UnExpr(
                     com.bingbaihanji.bdec.ast.expr.UnaryOperator.NOT, cond);
         }
         return null;
@@ -248,6 +249,148 @@ public class LambdaRewriter implements RewriteRule {
             }
         }
         return new BlockStatement(stmts);
+    }
+
+    /** 块体是否已以 return/throw 结尾(或 if-else 两分支均终止). */
+    private static boolean endsWithReturnOrThrow(BlockStatement body) {
+        List<Statement> st = body.statements();
+        if (st.isEmpty()) {
+            return false;
+        }
+        Statement last = st.get(st.size() - 1);
+        if (last instanceof ReturnStatement || last instanceof com.bingbaihanji.bdec.ast.stmt.ThrowStatement) {
+            return true;
+        }
+        if (last instanceof IfStatement i && i.elseBranch() != null) {
+            return blockTerminates(i.thenBranch()) && blockTerminates(i.elseBranch());
+        }
+        if (last instanceof com.bingbaihanji.bdec.ast.stmt.TryStatement) {
+            return blockTerminates(last);
+        }
+        return false;
+    }
+
+    private static boolean blockTerminates(Statement s) {
+        if (s instanceof ReturnStatement || s instanceof com.bingbaihanji.bdec.ast.stmt.ThrowStatement) {
+            return true;
+        }
+        if (s instanceof BlockStatement bs) {
+            return endsWithReturnOrThrow(bs);
+        }
+        if (s instanceof IfStatement i && i.elseBranch() != null) {
+            return blockTerminates(i.thenBranch()) && blockTerminates(i.elseBranch());
+        }
+        if (s instanceof com.bingbaihanji.bdec.ast.stmt.TryStatement t) {
+            // try 体与所有 catch 体都终止时,try 语句不会正常完成
+            if (!blockTerminates(t.tryBody())) {
+                return false;
+            }
+            for (var cc : t.catchClauses()) {
+                if (!blockTerminates(cc.body())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static BlockStatement appendStatement(BlockStatement body, Statement extra) {
+        List<Statement> stmts = new ArrayList<>(body.statements());
+        stmts.add(extra);
+        return new BlockStatement(stmts);
+    }
+
+    /** 根据返回类型生成默认返回字面量(lambda 块体缺省返回补齐用). */
+    private static Expression defaultReturnLiteral(com.bingbaihanji.bdec.type.JavaType t) {
+        if (t == null) {
+            return new LitExpr(null, com.bingbaihanji.bdec.type.JavaType.classType("java/lang/Object"));
+        }
+        return switch (t.kind()) {
+            case BOOLEAN -> new LitExpr(false, com.bingbaihanji.bdec.type.JavaType.BOOLEAN);
+            case BYTE, SHORT, INT -> new LitExpr(0, com.bingbaihanji.bdec.type.JavaType.INT);
+            case LONG -> new LitExpr(0L, com.bingbaihanji.bdec.type.JavaType.LONG);
+            case FLOAT -> new LitExpr(0.0f, com.bingbaihanji.bdec.type.JavaType.FLOAT);
+            case DOUBLE -> new LitExpr(0.0d, com.bingbaihanji.bdec.type.JavaType.DOUBLE);
+            case CHAR -> new LitExpr(' ', com.bingbaihanji.bdec.type.JavaType.CHAR);
+            default -> new LitExpr(null, t);
+        };
+    }
+
+    /** 收集语句/表达式中声明的 tmpN 临时变量名(跳过嵌套 lambda 体). */
+    private static void collectTmpNames(AstNode node, java.util.Set<String> out) {
+        if (node == null || node instanceof LambdaExpr) {
+            return;
+        }
+        if (node instanceof VariableDeclaration vd && vd.name() != null
+                && vd.name().startsWith("tmp")) {
+            out.add(vd.name());
+        }
+        for (AstNode c : node.children()) {
+            collectTmpNames(c, out);
+        }
+    }
+
+    /** 将 lambda 体内的 tmpN 局部变量重命名为唯一名字,避免与外围方法变量同名冲突. */
+    private BlockStatement renameLambdaTmpVars(BlockStatement body) {
+        java.util.Set<String> names = new java.util.HashSet<>();
+        collectTmpNames(body, names);
+        if (names.isEmpty()) {
+            return body;
+        }
+        String suffix = "_l" + (++lambdaTmpSeq);
+        java.util.Map<String, String> mapping = new java.util.HashMap<>();
+        for (String n : names) {
+            mapping.put(n, n + suffix);
+        }
+        Statement renamed = new TmpRenamer(mapping).transformStmt(body);
+        return renamed instanceof BlockStatement bs ? bs : body;
+    }
+
+    /** 按映射重命名变量引用(lambda 形参冲突改名用;递归进入嵌套 lambda). */
+    private static final class VarRenamer extends AstTransformer {
+        private final java.util.Map<String, String> mapping;
+
+        VarRenamer(java.util.Map<String, String> mapping) {
+            this.mapping = mapping;
+        }
+
+        @Override
+        protected Expression transformVarExpr(VarExpr e) {
+            String newName = mapping.get(e.name());
+            return newName != null ? new VarExpr(newName) : e;
+        }
+    }
+
+    /** 按映射重命名 tmp 变量声明与引用. */
+    private static final class TmpRenamer extends AstTransformer {
+        private final java.util.Map<String, String> mapping;
+
+        TmpRenamer(java.util.Map<String, String> mapping) {
+            this.mapping = mapping;
+        }
+
+        @Override
+        protected Statement transformVarDecl(VariableDeclaration s) {
+            Expression init = s.initializer() != null ? transformExpr(s.initializer()) : null;
+            String newName = mapping.getOrDefault(s.name(), s.name());
+            if (init == s.initializer() && newName.equals(s.name())) {
+                return s;
+            }
+            return Statement.inheritSourceOffset(s,
+                    new VariableDeclaration(s.type(), newName, init, s.typeAnnotations()));
+        }
+
+        @Override
+        protected Expression transformVarExpr(VarExpr e) {
+            String newName = mapping.get(e.name());
+            return newName != null ? new VarExpr(newName) : e;
+        }
+
+        @Override
+        protected Expression transformLambda(LambdaExpr e) {
+            return e; // 嵌套 lambda 已在自己的 pass 中重命名
+        }
     }
 
     /** 检测表达式是否为孤立的 lambda 占位符(不应作为独立语句存在的 lambda) */
@@ -283,7 +426,8 @@ public class LambdaRewriter implements RewriteRule {
         // 真正的 lambda 形参紧随其后.跳过前导捕获参数,仅保留 lambda 形参,
         // 否则 `() -> x + 1` 会被误渲染为 `(int x) -> x + 1`(捕获变量当形参).
         for (int i = capturedCount; i < paramTypes.length; i++) {
-            params.add(new LambdaExpr.Param(names[i], paramTypes[i]));
+            String name = i < names.length ? names[i] : ("arg" + i);
+            params.add(new LambdaExpr.Param(name, paramTypes[i]));
         }
         return params;
     }
@@ -319,9 +463,17 @@ public class LambdaRewriter implements RewriteRule {
                 if (isLambdaSyntheticMethod(md)) {
                     continue;
                 }
+                // lambda 形参不得遮蔽外层方法参数/局部变量(JLS 15.27.1),
+                // 收集外层已声明名称供 buildLambdaBody 在冲突时重命名 lambda 形参.
+                Set<String> outerNames = new HashSet<>();
+                if (md.parameterNames() != null) {
+                    outerNames.addAll(java.util.Arrays.asList(md.parameterNames()));
+                }
+                collectOuterDeclaredNames(md.body(), outerNames);
+                LambdaTransformer transformer = new LambdaTransformer(
+                        bootstrapMethods, cfm, ctx, outerNames);
                 members.add(withBody(md, md.body() != null
-                        ? rewriteStatement(md.body(), bootstrapMethods, cfm, ctx)
-                        : null));
+                        ? transformer.transformMethodBody(md.body()) : null));
             } else {
                 members.add(m);
             }
@@ -329,170 +481,111 @@ public class LambdaRewriter implements RewriteRule {
         return withMembers(td, members);
     }
 
+    /** 收集方法体内声明的局部变量/循环变量/catch 变量名(跳过嵌套 lambda 体). */
+    private static void collectOuterDeclaredNames(AstNode node, Set<String> out) {
+        if (node == null || node instanceof LambdaExpr) {
+            return;
+        }
+        if (node instanceof VariableDeclaration vd && vd.name() != null) {
+            out.add(vd.name());
+        }
+        if (node instanceof com.bingbaihanji.bdec.ast.stmt.TryStatement t) {
+            for (var cc : t.catchClauses()) {
+                if (cc.varName() != null) {
+                    out.add(cc.varName());
+                }
+            }
+        }
+        if (node instanceof com.bingbaihanji.bdec.ast.stmt.LoopStatement l
+                && l.forEachVar() instanceof VarExpr v) {
+            out.add(v.name());
+        }
+        for (AstNode child : node.children()) {
+            collectOuterDeclaredNames(child, out);
+        }
+    }
+
     /** 检查方法是否为 lambda 合成方法(lambda$xxx$N 或方法引用桥接方法) */
     private boolean isLambdaSyntheticMethod(MethodDeclaration md) {
         String name = md.name();
-        if (name == null) {
-            return false;
-        }
-        // lambda 体方法:lambda$enclosingMethod$N
-        if (name.startsWith("lambda$")) {
-            return true;
-        }
-        // 方法引用桥接:lambda$xxx$N 是最常见的模式
-        // 其他合成模式在没有类上下文的情况下较难检测
-        return false;
+        return name != null && name.startsWith("lambda$");
     }
 
-    /** 递归重写语句,识别并转换 lambda 表达式,同时过滤孤立的 lambda 占位符 */
-    private Statement rewriteStatement(Statement s,
-                                       List<BootstrapMethodEntry> bootstrapMethods,
-                                       ClassFileModel cfm,
-                                       DecompileContext ctx) {
-        if (s instanceof BlockStatement bs) {
-            return Statement.inheritSourceOffset(bs,
-                    new BlockStatement(bs.statements().stream()
-                            .map(st -> rewriteStatement(st, bootstrapMethods, cfm, ctx))
-                            .filter(st -> st != null)
-                            .toList()));
-        }
-        if (s instanceof ExpressionStatement es) {
-            // 过滤孤立的 LambdaExpr 占位符
-            Expression rewritten = rewriteExpr(es.expression(), bootstrapMethods, cfm, ctx);
-            if (isOrphanLambda(rewritten)) {
-                return null;
-            }
-            return Statement.inheritSourceOffset(es, new ExpressionStatement(rewritten));
-        }
-        if (s instanceof ReturnStatement rs) {
-            return Statement.inheritSourceOffset(rs,
-                    new ReturnStatement(rs.value() != null
-                            ? rewriteExpr(rs.value(), bootstrapMethods, cfm, ctx) : null));
-        }
-        if (s instanceof IfStatement i) {
-            return Statement.inheritSourceOffset(i,
-                    new IfStatement(
-                            rewriteExpr(i.condition(), bootstrapMethods, cfm, ctx),
-                            rewriteStatement(i.thenBranch(), bootstrapMethods, cfm, ctx),
-                            i.elseBranch() != null
-                                    ? rewriteStatement(i.elseBranch(), bootstrapMethods, cfm, ctx)
-                                    : null));
-        }
-        if (s instanceof VariableDeclaration vd && vd.initializer() != null) {
-            Expression newInit = rewriteExpr(vd.initializer(), bootstrapMethods, cfm, ctx);
-            if (newInit != vd.initializer()) {
-                return Statement.inheritSourceOffset(vd,
-                        new VariableDeclaration(vd.type(), vd.name(), newInit, vd.typeAnnotations()));
-            }
-        }
-        return s;
-    }
+    /**
+     * 将 lambda 占位符替换为反编译后的 lambda 体,并递归处理全部语句/表达式类型.
+     *
+     * <p>基于 {@link AstTransformer} 完整递归遍历(if/loop/switch/try/new 实参/
+     * 数组初始化器等),避免遗漏嵌套 lambda(如 lambda 体内的 lambda).</p>
+     */
+    private final class LambdaTransformer extends AstTransformer {
 
-    /** 重写表达式,将 lambda 占位符替换为反编译的 lambda 体. */
-    private Expression rewriteExpr(Expression e,
-                                   List<BootstrapMethodEntry> bootstrapMethods,
-                                   ClassFileModel cfm,
-                                   DecompileContext ctx) {
-        // 将 LambdaExpr 占位符替换为反编译后的 lambda 体(参数从 lambda method 提取)
-        if (e instanceof LambdaExpr lambda && !lambda.isMethodRef()
-                && lambda.bodyExpr() instanceof VarExpr ve
-                && ve.name().startsWith("/* lambda")) {
-            return buildLambdaBody(lambda, ve.name(), cfm, ctx);
+        private final List<BootstrapMethodEntry> bootstrapMethods;
+
+        private final ClassFileModel cfm;
+
+        private final DecompileContext ctx;
+
+        private final Set<String> outerNames;
+
+        LambdaTransformer(List<BootstrapMethodEntry> bootstrapMethods,
+                          ClassFileModel cfm, DecompileContext ctx) {
+            this(bootstrapMethods, cfm, ctx, Set.of());
         }
 
-        // 递归处理赋值表达式:lhs = rhs (lambda 可能出现在 rhs 中)
-        if (e instanceof AssignExpr assign) {
-            Expression newTarget = rewriteExpr(assign.target(), bootstrapMethods, cfm, ctx);
-            Expression newValue = rewriteExpr(assign.value(), bootstrapMethods, cfm, ctx);
-            if (newTarget != assign.target() || newValue != assign.value()) {
-                return new AssignExpr(newTarget, newValue);
-            }
-            return e;
+        LambdaTransformer(List<BootstrapMethodEntry> bootstrapMethods,
+                          ClassFileModel cfm, DecompileContext ctx, Set<String> outerNames) {
+            this.bootstrapMethods = bootstrapMethods;
+            this.cfm = cfm;
+            this.ctx = ctx;
+            this.outerNames = outerNames;
         }
 
-        // 递归处理类型转换:(Type) expr
-        if (e instanceof CastExpr cast) {
-            Expression newOperand = rewriteExpr(cast.operand(), bootstrapMethods, cfm, ctx);
-            if (newOperand != cast.operand()) {
-                return new CastExpr(cast.targetType(), newOperand,
-                        cast.typeAnnotations());
+        @Override
+        protected Statement transformStmt(Statement s) {
+            if (s instanceof ExpressionStatement es) {
+                Expression e = transformExpr(es.expression());
+                if (isOrphanLambda(e)) {
+                    return null;
+                }
+                if (e != es.expression()) {
+                    return Statement.inheritSourceOffset(es, new ExpressionStatement(e));
+                }
+                return s;
             }
-            return e;
+            return super.transformStmt(s);
         }
 
-        // 递归处理三元表达式:cond ? trueExpr : falseExpr
-        if (e instanceof CondExpr cond) {
-            Expression newCond = rewriteExpr(cond.condition(), bootstrapMethods, cfm, ctx);
-            Expression newTrue = rewriteExpr(cond.trueExpr(), bootstrapMethods, cfm, ctx);
-            Expression newFalse = rewriteExpr(cond.falseExpr(), bootstrapMethods, cfm, ctx);
-            if (newCond != cond.condition() || newTrue != cond.trueExpr()
-                    || newFalse != cond.falseExpr()) {
-                return new CondExpr(newCond, newTrue, newFalse);
+        @Override
+        protected Expression transformExpr(Expression e) {
+            if (e instanceof LambdaExpr lambda && !lambda.isMethodRef()
+                    && lambda.bodyExpr() instanceof VarExpr ve
+                    && ve.name().startsWith("/* lambda")) {
+                return buildLambdaBody(lambda, ve.name(), cfm, ctx, outerNames);
             }
-            return e;
+            return super.transformExpr(e);
         }
 
-        // 递归处理二元表达式
-        if (e instanceof BinExpr bin) {
-            Expression newLeft = rewriteExpr(bin.left(), bootstrapMethods, cfm, ctx);
-            Expression newRight = rewriteExpr(bin.right(), bootstrapMethods, cfm, ctx);
-            if (newLeft != bin.left() || newRight != bin.right()) {
-                return new BinExpr(bin.operator(), newLeft, newRight);
+        @Override
+        protected Expression transformInvocation(InvocationExpr e) {
+            String name = e.methodName();
+            if (name != null && name.startsWith("lambda$") && e.target() == null) {
+                return convertLambda(e);
             }
-            return e;
+            return super.transformInvocation(e);
         }
 
-        // 递归处理一元表达式
-        if (e instanceof UnExpr un) {
-            Expression newOp = rewriteExpr(un.operand(), bootstrapMethods, cfm, ctx);
-            if (newOp != un.operand()) {
-                return new UnExpr(un.operator(), newOp);
-            }
-            return e;
-        }
-
-        // 递归处理字段访问
-        if (e instanceof FieldAccessExpr fa) {
-            Expression newTarget = fa.target() != null
-                    ? rewriteExpr(fa.target(), bootstrapMethods, cfm, ctx) : null;
-            if (newTarget != fa.target()) {
-                return new FieldAccessExpr(newTarget, fa.fieldName());
-            }
-            return e;
-        }
-
-        // 递归处理数组访问
-        if (e instanceof ArrayAccessExpr aa) {
-            Expression newArray = rewriteExpr(aa.array(), bootstrapMethods, cfm, ctx);
-            Expression newIndex = rewriteExpr(aa.index(), bootstrapMethods, cfm, ctx);
-            if (newArray != aa.array() || newIndex != aa.index()) {
-                return new ArrayAccessExpr(newArray, newIndex);
-            }
-            return e;
-        }
-
-        if (e instanceof InvocationExpr inv) {
-            String name = inv.methodName();
-            if (name == null) {
+        @Override
+        protected Expression transformNew(NewExpr e) {
+            List<Expression> args = transformExprList(e.constructorArgs());
+            List<Expression> dims = transformExprList(e.dimensions());
+            List<Expression> init = transformExprList(e.arrayInitializer());
+            if (args == e.constructorArgs() && dims == e.dimensions()
+                    && init == e.arrayInitializer()) {
                 return e;
             }
-
-            // 检测 lambda:方法名以 "lambda$" 开头
-            if (name.startsWith("lambda$") && inv.target() == null) {
-                return convertLambda(inv);
-            }
-
-            // 递归处理子表达式
-            List<Expression> newArgs = new ArrayList<>();
-            for (Expression arg : inv.arguments()) {
-                newArgs.add(rewriteExpr(arg, bootstrapMethods, cfm, ctx));
-            }
-            return new InvocationExpr(
-                    inv.target() != null
-                            ? rewriteExpr(inv.target(), bootstrapMethods, cfm, ctx) : null,
-                    name, newArgs, inv.returnType());
+            return new NewExpr(e.instantiatedType(), dims, args, e.anonymousBody(), init,
+                    e.typeAnnotations(), e.diamond());
         }
-        return e;
     }
 
     /** 将 lambda 调用转换为 lambda 表达式占位符 */
@@ -517,10 +610,20 @@ public class LambdaRewriter implements RewriteRule {
 
     /**
      * 反编译 lambda 合成方法的方法体,生成真正的 LambdaExpr 代替占位符.
-     * 参数从 lambda METHOD 的 MethodModel 中提取,因为 INDY 操作数只包含捕获变量.
+     *
+     * <p>捕获变量计数:INDY 动态参数包含被捕获的外部值;若合成方法是非静态
+     * 实例方法(访问 this),第一个动态参数是接收者(this),不在方法描述符参数表中,
+     * 因此从合成方法参数中剔除的捕获参数个数为
+     * {@code dynamicArgs - (isStatic ? 0 : 1)}.</p>
      */
     private LambdaExpr buildLambdaBody(LambdaExpr placeholder, String bodyHint,
                                        ClassFileModel cfm, DecompileContext ctx) {
+        return buildLambdaBody(placeholder, bodyHint, cfm, ctx, Set.of());
+    }
+
+    private LambdaExpr buildLambdaBody(LambdaExpr placeholder, String bodyHint,
+                                       ClassFileModel cfm, DecompileContext ctx,
+                                       Set<String> outerNames) {
         // 提取方法名:"/* lambda$methodName$N */" → "lambda$methodName$N"
         String methodName = bodyHint.replace("/* ", "").replace(" */", "").trim();
         if (methodName.isEmpty()) {
@@ -532,11 +635,36 @@ public class LambdaRewriter implements RewriteRule {
             return placeholder;
         }
 
-        // 从 lambda 方法自身提取参数类型和名称.
-        // 占位符的 parameters() 是 INDY 操作数(= 捕获变量)构建的列表,
-        // 其数量即合成方法前导捕获参数的数量,须从 lambda 形参中剔除.
-        List<LambdaExpr.Param> params =
-                buildLambdaParams(lambdaMethod, placeholder.parameters().size());
+        int dynamicArgs = placeholder.parameters().size();
+        int capturedCount = dynamicArgs - (lambdaMethod.isStatic() ? 0 : 1);
+        if (capturedCount < 0) {
+            capturedCount = 0;
+        }
+        List<LambdaExpr.Param> params = buildLambdaParams(lambdaMethod, capturedCount);
+        // lambda 形参遮蔽外层方法参数/局部变量会编译失败(javac 不允许 lambda
+        // 参数与外层局部同名);反编译器展开 for 循环变量为方法级时尤其常见.
+        // 冲突形参改名,并同步重命名 lambda 体内引用.
+        Map<String, String> paramRenames = new HashMap<>();
+        if (!outerNames.isEmpty() && !params.isEmpty()) {
+            Set<String> used = new HashSet<>(outerNames);
+            for (LambdaExpr.Param p : params) {
+                used.add(p.name());
+            }
+            for (int i = 0; i < params.size(); i++) {
+                String old = params.get(i).name();
+                if (outerNames.contains(old)) {
+                    String base = old + "Param";
+                    String cand = base;
+                    int seq = 2;
+                    while (used.contains(cand)) {
+                        cand = base + seq++;
+                    }
+                    used.add(cand);
+                    paramRenames.put(old, cand);
+                    params.set(i, new LambdaExpr.Param(cand, params.get(i).type()));
+                }
+            }
+        }
 
         try {
             CfgBuilder cfgBuilder = new CfgBuilder();
@@ -546,7 +674,7 @@ public class LambdaRewriter implements RewriteRule {
 
             ControlFlowGraph cfg = cfgBuilder.build(lambdaMethod);
             LinearIr ir = irBuilder.build(cfg, lambdaMethod,
-                    cfm.constantPool(), cfm.bootstrapMethods(), cfm);
+                    cfm.constantPool(), cfm.bootstrapMethods(), cfm, ctx);
             ir = sr.reconstruct(ir, lambdaMethod, cfg, cfm);
             StructuredMethod sm = structurer.structure(ir, ctx);
 
@@ -554,17 +682,41 @@ public class LambdaRewriter implements RewriteRule {
                 return placeholder;
             }
 
+            LambdaTransformer nested = new LambdaTransformer(
+                    ctx.bootstrapMethods(), cfm, ctx);
             // 尝试从反编译方法体中提取表达式体.
-            // lambda 方法通常为:return expr;
             Expression bodyExpr = extractReturnExpr(sm.body());
             if (bodyExpr != null) {
+                bodyExpr = nested.transformExpr(bodyExpr);
+                if (!paramRenames.isEmpty()) {
+                    bodyExpr = new VarRenamer(paramRenames).transformExpr(bodyExpr);
+                }
                 return LambdaExpr.expression(params, bodyExpr,
                         placeholder.functionalType());
             }
 
-            // 块 lambda:直接使用方法体(去掉外层对最后一条语句的 return 包装)
-            return LambdaExpr.block(params,
-                    stripOuterReturn(sm.body()), placeholder.functionalType());
+            // 块 lambda:void 方法去掉结尾 return 包装;非 void 保留
+            // 结构化器生成的结尾 return(如短路过滤 lambda 的默认 return false),
+            // 并递归处理其中嵌套的 lambda 占位符.
+            boolean voidRet = lambdaMethod.returnType() == null
+                    || lambdaMethod.returnType().kind() == com.bingbaihanji.bdec.type.TypeKind.VOID;
+            Statement rawBody = voidRet ? stripOuterReturn(sm.body()) : sm.body();
+            Statement rewritten = nested.transformStmt(rawBody);
+            BlockStatement body = rewritten instanceof BlockStatement bs
+                    ? bs
+                    : new BlockStatement(rewritten == null ? List.of() : List.of(rewritten));
+            if (!voidRet && !endsWithReturnOrThrow(body)) {
+                body = appendStatement(body, new ReturnStatement(
+                        defaultReturnLiteral(lambdaMethod.returnType())));
+            }
+            body = renameLambdaTmpVars(body);
+            if (!paramRenames.isEmpty()) {
+                Statement renamed = new VarRenamer(paramRenames).transformStmt(body);
+                if (renamed instanceof BlockStatement rbs) {
+                    body = rbs;
+                }
+            }
+            return LambdaExpr.block(params, body, placeholder.functionalType());
         } catch (Exception e) {
             return placeholder;
         }

@@ -84,7 +84,7 @@ public final class SynchronizedTranslator {
             return false;
         }
         // 检查处理器中是否有 MONITOR_EXIT + THROW
-        List<IrInstruction> handlerInsns = TryTranslator.collectHandlerInstructions(info, ir);
+        List<IrInstruction> handlerInsns = TryRegionAnalyzer.handlerInstructions(info, ir);
         boolean hasMonitorExit = false;
         boolean hasThrow = false;
         for (IrInstruction insn : handlerInsns) {
@@ -128,12 +128,16 @@ public final class SynchronizedTranslator {
                         return slash >= 0 ? className.substring(slash + 1) + ".class"
                                 : className + ".class";
                     }
-                    // 沿 InstructionRef 链追踪以找到底层变量
+                    // 沿 InstructionRef 链追踪以找到底层变量/字段
                     while (obj instanceof InstructionRef ref) {
                         IrInstruction def = ref.instruction();
+                        if (def.opcode() == IrOpcode.FIELD_LOAD && def.nameHint() != null) {
+                            // 监视器为字段(如 static synchronized(lock)):直接使用字段名
+                            return def.nameHint();
+                        }
                         if (!def.operands().isEmpty()
                                 && def.operands().getFirst() instanceof Variable v) {
-                            if (v.slot() == 0) {
+                            if (v.slot() == 0 && v.version() == 0) {
                                 return "this";
                             }
                             return v.name();
@@ -146,7 +150,7 @@ public final class SynchronizedTranslator {
                         }
                     }
                     if (obj instanceof Variable v) {
-                        if (v.slot() == 0) {
+                        if (v.slot() == 0 && v.version() == 0) {
                             return "this";
                         }
                         return v.name();

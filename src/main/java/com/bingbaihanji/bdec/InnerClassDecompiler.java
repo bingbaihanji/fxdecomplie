@@ -68,6 +68,7 @@ public final class InnerClassDecompiler {
         }
 
         List<TypeDeclaration> allTypes = new ArrayList<>(unit.types());
+        java.util.Set<String> mergedImports = new java.util.LinkedHashSet<>(unit.imports());
 
         for (InnerClassEntry ice : innerClasses) {
             String innerName = ice.innerClass();
@@ -129,6 +130,18 @@ public final class InnerClassDecompiler {
                         innerCfm.bootstrapMethods(), innerCfm, context::reportWarning);
                 CompilationUnit innerUnit = buildInnerClassUnit(innerCfm, innerCtx);
                 if (innerUnit != null && !innerUnit.types().isEmpty()) {
+                    // 内部类的 import 必须合并到外层编译单元:
+                    // 嵌入的嵌套类型字段/方法类型渲染与表达式中的简单类名依赖这些 import,
+                    // 丢失会使 javafx.scene.paint.Color 等类型在表达式里无法解析.
+                    String outerFqn = classFile.internalName().replace('/', '.');
+                    for (String imp : innerUnit.imports()) {
+                        // 外围类自身的嵌套类型(如 Outer.Inner)在同一编译单元内以简单名可见,
+                        // 不能作为 import 合并(import Outer.Inner 在默认包/同类中非法).
+                        if (imp.startsWith(outerFqn + ".")) {
+                            continue;
+                        }
+                        mergedImports.add(imp);
+                    }
                     // 将内部类 TypeDeclaration 作为嵌套类型嵌入主类
                     TypeDeclaration innerType = innerUnit.types().getFirst();
                     // 嵌套类的权威源码级标志位于外围类 InnerClasses 属性的条目中
@@ -182,7 +195,9 @@ public final class InnerClassDecompiler {
             }
         }
 
-        return new CompilationUnit(unit.packageName(), unit.imports(),
+        return new CompilationUnit(unit.packageName(),
+                com.bingbaihanji.bdec.util.TypeText.mergeImports(
+                        List.of(), mergedImports),
                 allTypes, unit.innerClassNames());
     }
 

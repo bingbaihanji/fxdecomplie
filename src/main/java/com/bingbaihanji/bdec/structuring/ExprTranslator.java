@@ -72,7 +72,7 @@ public final class ExprTranslator {
                     }
                     yield new ReturnStatement(null);
                 } else {
-                    Value retValue = insn.operands().getFirst();
+                    com.bingbaihanji.bdec.ir.Value retValue = insn.operands().getFirst();
                     Expression retVal = ops.valueToExpr(retValue);
                     // 目标类型绑定的菱形推断(return 场景):方法返回类型带泛型实参
                     // 时置菱形标志(如 return new HashMap<>();)
@@ -86,11 +86,8 @@ public final class ExprTranslator {
                     retVal = AstCleanup.applyBooleanAnnotation(insn, retVal);
                     // 对 boolean 返回方法,将整数字面量转为布尔值
                     //(PHI 解析后的值可能跳过了注解)
-                    if (ops.currentMethodReturnsBoolean()
-                            && retVal instanceof LitExpr lit
-                            && lit.value() instanceof Integer i) {
-                        retVal = new LitExpr(
-                                i != 0, JavaType.BOOLEAN);
+                    if (ops.currentMethodReturnsBoolean()) {
+                        retVal = ExprCleanup.coerceBooleanLiterals(retVal);
                     }
                     yield new ReturnStatement(retVal);
                 }
@@ -127,14 +124,9 @@ public final class ExprTranslator {
                 if (target instanceof Variable v && !v.isParameter()
                         && !"this".equals(v.name())) {
                     String declName = v.name();
-                    // version 1 = 此 slot 的首个局部变量 → 始终声明.
-                    // version 2+ = 重新赋值 → 仅在新作用域中声明.
-                    // 始终调用 tryDeclareVar 以在作用域中追踪该变量名.
-                    boolean isFirstDef = v.version() == 1
-                            || ops.tryDeclareVar(declName);
-                    if (v.version() == 1) {
-                        ops.tryDeclareVar(declName); // 在作用域中追踪
-                    }
+                    // 名称未在任意外层/当前作用域声明时才是首次定义;
+                    // 已被提升声明(如 if 前的无初值声明)或重新赋值时转为普通赋值.
+                    boolean isFirstDef = ops.tryDeclareVar(declName);
                     if (isFirstDef) {
                         Value source = insn.operands().size() > 1
                                 ? insn.operands().get(1) : null;
@@ -152,13 +144,11 @@ public final class ExprTranslator {
                                 && (ExprCleanup.isBooleanExpression(rhs)
                                 || ops.isVarInBooleanContext(v))) {
                             declType = JavaType.BOOLEAN;
-                            // 收窄后初始化常量须转布尔字面量(int 0/1 → false/true),
-                            // 否则 "boolean x = 0" 无法编译.
-                            if (rhs instanceof LitExpr lit
-                                    && lit.value() instanceof Integer iv) {
-                                rhs = new LitExpr(
-                                        iv != 0, JavaType.BOOLEAN);
-                            }
+                        }
+                        if (declType.kind() == TypeKind.BOOLEAN) {
+                            // 布尔上下文中 int 0/1(含三元分支)转布尔字面量,
+                            // 否则 "boolean x = 0" / "cond ? 0 : 1" 无法编译.
+                            rhs = ExprCleanup.coerceBooleanLiterals(rhs);
                         }
                         // 泛型声明强转:声明类型为类型变量/泛型而被存值是通配符
                         // 或擦除 Object 时插入 (V)(如 V newValue = function.apply(...)
@@ -181,6 +171,13 @@ public final class ExprTranslator {
                 yield e != null ? new ExpressionStatement(e) : null;
             }
         };
+    }
+
+    /** 是否为 Number/包装类拆箱方法名. */
+    private static boolean isNumberUnboxMethod(String name) {
+        return "doubleValue".equals(name) || "floatValue".equals(name)
+                || "intValue".equals(name) || "longValue".equals(name)
+                || "shortValue".equals(name) || "byteValue".equals(name);
     }
 
     /**
@@ -216,6 +213,14 @@ public final class ExprTranslator {
                     lhs = ops.valueToExpr(target);
                 }
                 Expression rhs = source != null ? ops.valueToExpr(source) : new VarExpr("varUnresolved");
+                // 重新赋值给 boolean 变量:JVM 以 int 0/1 存储,
+                // 三元分支的 0/1 字面量须转布尔(否则 boolean = cond ? 0 : 1 编译失败).
+                if (target instanceof Variable tv) {
+                    JavaType lt = tv.genericType() != null ? tv.genericType() : tv.type();
+                    if (lt != null && lt.kind() == TypeKind.BOOLEAN) {
+                        rhs = ExprCleanup.coerceBooleanLiterals(rhs);
+                    }
+                }
                 // 复合赋值检测:x = x OP y → x OP= y
                 // 检测到时仅使用右操作数(剥离重复的左操作数)
                 BinaryOperator compoundOp = ExprCleanup.detectCompoundOp(lhs, rhs);
@@ -226,11 +231,11 @@ public final class ExprTranslator {
                 // x += 1 → x++  /  x -= 1 → x--
                 if (compoundOp != null && StatementUtils.isOneLiteral(assignRhs)) {
                     if (compoundOp == BinaryOperator.ADD) {
-                        yield new UnExpr(
-                                UnaryOperator.POST_INC, lhs);
+                        yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
+                                com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_INC, lhs);
                     } else if (compoundOp == BinaryOperator.SUB) {
-                        yield new UnExpr(
-                                UnaryOperator.POST_DEC, lhs);
+                        yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
+                                com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_DEC, lhs);
                     }
                 }
                 // 自增/自减检测:x = x + 1 → x++, x = x - 1 → x--
@@ -238,7 +243,7 @@ public final class ExprTranslator {
                         && ExprCleanup.expressionsMatch(lhs, bin.left())) {
                     UnaryOperator incOp = StatementUtils.detectIncrement(bin);
                     if (incOp != null) {
-                        yield new UnExpr(incOp, lhs);
+                        yield new com.bingbaihanji.bdec.ast.expr.UnExpr(incOp, lhs);
                     }
                 }
                 yield new AssignExpr(lhs, assignRhs, compoundOp);
@@ -295,6 +300,10 @@ public final class ExprTranslator {
                     lhs = new FieldAccessExpr(new VarExpr("this"), fName);
                 } else if (obj instanceof Variable v) {
                     lhs = new FieldAccessExpr(ops.varToExpr(v), fName);
+                } else if (obj != null) {
+                    // 字段存储目标可以是任意表达式(如 pathPoints.get(0).x / state.endX),
+                    // 不能因目标不是简单变量就丢弃对象表达式.
+                    lhs = new FieldAccessExpr(ops.valueToExpr(obj), fName);
                 } else {
                     lhs = new FieldAccessExpr(null, fName);
                 }
@@ -308,18 +317,18 @@ public final class ExprTranslator {
                 // += 1 → ++, -= 1 → --
                 if (compoundOp != null && StatementUtils.isOneLiteral(assignRhs)) {
                     if (compoundOp == BinaryOperator.ADD) {
-                        yield new UnExpr(
-                                UnaryOperator.POST_INC, lhs);
+                        yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
+                                com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_INC, lhs);
                     } else if (compoundOp == BinaryOperator.SUB) {
-                        yield new UnExpr(
-                                UnaryOperator.POST_DEC, lhs);
+                        yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
+                                com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_DEC, lhs);
                     }
                 }
                 if (compoundOp == null && rhs instanceof BinExpr bin
                         && ExprCleanup.expressionsMatch(lhs, bin.left())) {
                     UnaryOperator incOp = StatementUtils.detectIncrement(bin);
                     if (incOp != null) {
-                        yield new UnExpr(incOp, lhs);
+                        yield new com.bingbaihanji.bdec.ast.expr.UnExpr(incOp, lhs);
                     }
                 }
                 yield new AssignExpr(lhs, assignRhs, compoundOp);
@@ -469,9 +478,14 @@ public final class ExprTranslator {
                                     com.bingbaihanji.bdec.semantic.SemanticAnnotation.KEY_TARGET_CLASS);
                             if (targetClass != null) {
                                 int lastSlash = targetClass.lastIndexOf('/');
-                                mName = lastSlash >= 0
+                                String simple = lastSlash >= 0
                                         ? targetClass.substring(lastSlash + 1)
                                         : targetClass;
+                                // 嵌套类字节码名 Outer$Inner → 源码简单名 Inner
+                                //(AstBuilder 已为嵌套类型收集 import),避免保留 $ 二进名.
+                                int lastDollar = simple.lastIndexOf('$');
+                                mName = lastDollar >= 0
+                                        ? simple.substring(lastDollar + 1) : simple;
                             }
                         }
                     }
@@ -510,14 +524,47 @@ public final class ExprTranslator {
                     argStart = 0;
                 }
 
+                // Number 上的 doubleValue()/intValue() 是真实数值转换(非装箱拆箱):
+                // 加显式 (Number) 标记,避免 BoxingRewriter 误删拆箱调用.
+                if (target != null && argStart > 0 && !insn.operands().isEmpty()
+                        && isNumberUnboxMethod(mName)) {
+                    Value receiver = insn.operands().getFirst();
+                    JavaType rt = receiver.type();
+                    if (rt != null && rt.kind() == TypeKind.CLASS
+                            && "java/lang/Number".equals(rt.internalName())) {
+                        target = new CastExpr(JavaType.classType("java/lang/Number"), target);
+                    }
+                }
+                java.util.Set<Integer> boolArgIdx = new java.util.HashSet<>();
+                var boolAnn = insn.getAnnotation(
+                        com.bingbaihanji.bdec.semantic.SemanticTag.BOOLEAN_ARGS);
+                if (boolAnn != null) {
+                    String idxStr = boolAnn.getString(
+                            com.bingbaihanji.bdec.semantic.SemanticAnnotation.KEY_BOOLEAN_ARGS);
+                    if (idxStr != null) {
+                        for (String part : idxStr.split(",")) {
+                            try {
+                                boolArgIdx.add(Integer.parseInt(part.trim()));
+                            } catch (NumberFormatException ignored) {
+                                // 忽略
+                            }
+                        }
+                    }
+                }
                 for (int i = argStart; i < insn.operands().size(); i++) {
                     Expression arg = ops.valueToExpr(insn.operands().get(i));
+                    int paramIdx = i - argStart;
+                    if (boolArgIdx.contains(paramIdx)) {
+                        arg = ExprCleanup.coerceBooleanLiterals(arg);
+                    }
                     // 泛型参数强转:自类方法泛型参数为类型变量而实参被擦除为
                     // Object 时插入 (K)/(V)(如 readObject 的 put(key, value)
                     // → put((K) key, (V) value),参照 vineflower).
+                    // lambda/方法引用由目标类型推断,不能外加 CastExpr——
+                    // 强转成原始函数接口会使形参退化为 Object.
                     List<JavaType> genParams = insn.genericParamTypes();
-                    int paramIdx = i - argStart;
-                    if (genParams != null && paramIdx < genParams.size()) {
+                    if (genParams != null && paramIdx < genParams.size()
+                            && !(arg instanceof com.bingbaihanji.bdec.ast.expr.LambdaExpr)) {
                         arg = ExprCleanup.applyGenericDeclCast(arg,
                                 insn.operands().get(i).type(), genParams.get(paramIdx));
                     }
@@ -543,6 +590,25 @@ public final class ExprTranslator {
                     List<IrInstruction> inits = ops.currentNewToInit().get(insn.id());
                     List<Expression> ctorArgs = new ArrayList<>();
                     for (IrInstruction init : inits) {
+                        // 构造器 boolean 形参:实参中的 int 0/1(如 cond ? 0 : 1)
+                        // 需转布尔字面量(字节码擦除布尔为 int)。
+                        java.util.Set<Integer> ctorBoolIdx = new java.util.HashSet<>();
+                        var boolAnn = init.getAnnotation(
+                                com.bingbaihanji.bdec.semantic.SemanticTag.BOOLEAN_ARGS);
+                        if (boolAnn != null) {
+                            String idxStr = boolAnn.getString(
+                                    com.bingbaihanji.bdec.semantic.SemanticAnnotation.KEY_BOOLEAN_ARGS);
+                            if (idxStr != null) {
+                                for (String part : idxStr.split(",")) {
+                                    try {
+                                        ctorBoolIdx.add(Integer.parseInt(part.trim()));
+                                    } catch (NumberFormatException ignored) {
+                                        // 忽略
+                                    }
+                                }
+                            }
+                        }
+                        int ctorParamIdx = 0;
                         for (int i = 0; i < init.operands().size(); i++) {
                             Value op = init.operands().get(i);
                             // 跳过自引用(接收者 = 此 NEW 指令)
@@ -550,7 +616,12 @@ public final class ExprTranslator {
                                     && ref.instruction().id() == insn.id()) {
                                 continue;
                             }
-                            ctorArgs.add(ops.valueToExpr(op));
+                            Expression arg = ops.valueToExpr(op);
+                            if (ctorBoolIdx.contains(ctorParamIdx)) {
+                                arg = ExprCleanup.coerceBooleanLiterals(arg);
+                            }
+                            ctorArgs.add(arg);
+                            ctorParamIdx++;
                         }
                     }
                     // NewExpr 构造函数为 (type, dimensions, constructorArgs)
@@ -633,6 +704,14 @@ public final class ExprTranslator {
                         ? ops.valueToExpr(insn.operands().get(1)) : new VarExpr("i");
                 Expression val = insn.operands().size() > 2
                         ? ops.valueToExpr(insn.operands().get(2)) : new VarExpr("varUnresolved");
+                if (!insn.operands().isEmpty()) {
+                    Value arrVal = insn.operands().get(0);
+                    if (arrVal.type() != null && arrVal.type().kind() == TypeKind.ARRAY
+                            && arrVal.type().element() != null
+                            && arrVal.type().element().kind() == TypeKind.BOOLEAN) {
+                        val = ExprCleanup.coerceBooleanLiterals(val);
+                    }
+                }
                 Expression lhs = new ArrayAccessExpr(arr, idx);
                 // 数组元素复合赋值/自增检测:a[i] = a[i] + y → a[i] += y,
                 // 数值 1 的加减转 a[i]++/a[i]--.需 ArrayAccess 结构相等匹配.
@@ -643,11 +722,11 @@ public final class ExprTranslator {
                 }
                 if (compoundOp != null && StatementUtils.isOneLiteral(assignRhs)) {
                     if (compoundOp == BinaryOperator.ADD) {
-                        yield new UnExpr(
-                                UnaryOperator.POST_INC, lhs);
+                        yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
+                                com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_INC, lhs);
                     } else if (compoundOp == BinaryOperator.SUB) {
-                        yield new UnExpr(
-                                UnaryOperator.POST_DEC, lhs);
+                        yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
+                                com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_DEC, lhs);
                     }
                 }
                 yield new AssignExpr(lhs, assignRhs, compoundOp);
@@ -667,15 +746,15 @@ public final class ExprTranslator {
                     VarExpr var = ops.varToExpr(v);
                     Expression rhs = ops.valueToExpr(incr);
                     // x += c → 若 c == 1 则转为 x++,c == -1 转为 x--
-                    if (rhs instanceof LitExpr lr
+                    if (rhs instanceof com.bingbaihanji.bdec.ast.expr.LitExpr lr
                             && lr.value() instanceof Integer i) {
                         if (i == 1) {
-                            yield new UnExpr(
-                                    UnaryOperator.POST_INC, var);
+                            yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
+                                    com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_INC, var);
                         }
                         if (i == -1) {
-                            yield new UnExpr(
-                                    UnaryOperator.POST_DEC, var);
+                            yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
+                                    com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_DEC, var);
                         }
                     }
                     yield new AssignExpr(var, new BinExpr(BinaryOperator.ADD, var, rhs));
@@ -698,7 +777,35 @@ public final class ExprTranslator {
                     yield replaced;
                 }
                 Expression resolved = null;
-                if (ops.currentBranchBlocks() != null) {
+                if (ops.currentBranchBlocks() != null && ops.currentIr() != null) {
+                    // 按前驱顺序匹配分支上下文:多来源 PHI(如类型 switch 的
+                    // 多个 case 汇入同一 PHI)按当前 case 块所属前驱选取对应操作数.
+                    var graph = ops.currentIr().controlFlowGraph();
+                    com.bingbaihanji.bdec.cfg.BasicBlock phiBlock = null;
+                    for (var b : graph.blocks()) {
+                        if (b.id() == insn.blockId()) {
+                            phiBlock = b;
+                            break;
+                        }
+                    }
+                    if (phiBlock != null) {
+                        var preds = graph.predecessorsOf(phiBlock);
+                        int matchIdx = -1;
+                        int matches = 0;
+                        for (int i = 0; i < preds.size() && i < insn.operands().size(); i++) {
+                            if (ops.currentBranchBlocks().contains(preds.get(i).id())) {
+                                matchIdx = i;
+                                matches++;
+                            }
+                        }
+                        // 仅当当前上下文精确命中唯一前驱时按前驱取操作数;
+                        // 多个前驱都命中(整个分支区域)时交给三元重建逻辑.
+                        if (matches == 1) {
+                            resolved = ops.valueToExpr(insn.operands().get(matchIdx));
+                        }
+                    }
+                }
+                if (resolved == null && ops.currentBranchBlocks() != null) {
                     // 按"操作数来源块数"区分:
                     // 单来源(全同一块或全常量/变量)→ 分支选择(如循环/if 汇合点
                     // 的 PHI 从当前分支取值);多来源(不同块的 InstructionRef 或

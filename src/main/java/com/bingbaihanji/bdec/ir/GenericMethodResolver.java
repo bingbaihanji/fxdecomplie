@@ -22,8 +22,8 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * 泛型方法返回类型推断(轻量反射方案,替代点对点硬编码).
  *
- * <p>对 {@code java.*}/{@code javax.*} 的静态/实例方法,用反射
- * ({@link Class#forName} + {@link Method#getGenericReturnType()})
+ * <p>对 {@code java.*}/{@code javax.*} 的静态/实例方法,用非初始化反射
+ * ({@link Class#forName(String, boolean, ClassLoader)} + {@link Method#getGenericReturnType()})
  * 获取方法的泛型签名,把方法类型变量从调用点实参类型绑定,再替换进
  * 返回类型.例如:</p>
  * <ul>
@@ -54,7 +54,52 @@ public final class GenericMethodResolver {
      */
     private static final MethodSig NOT_FOUND = new MethodSig(null, null);
 
+    /**
+     * 非初始化反射加载类的候选类加载器:
+     * 本类加载器 → 系统加载器 → 平台加载器 → 引导加载器(null).
+     */
+    private static final ClassLoader[] LOADER_CANDIDATES = {
+            GenericMethodResolver.class.getClassLoader(),
+            ClassLoader.getSystemClassLoader(),
+            ClassLoader.getPlatformClassLoader(),
+            null
+    };
+
     private GenericMethodResolver() {
+    }
+
+    /**
+     * 以非初始化方式反射加载类(只读取泛型元数据,不执行目标类静态初始化器).
+     *
+     * <p>{@link Class#forName(String)} 默认会初始化目标类;在带 JavaFX 模块的
+     * JDK 上反射 {@code javafx.scene.control.Control} 会触发静态初始化并抛出
+     * {@link ExceptionInInitializerError}. 这里统一使用
+     * {@link Class#forName(String, boolean, ClassLoader)} 且 {@code initialize=false},
+     * 并按候选类加载器回退以覆盖 JDK 模块类.</p>
+     *
+     * @param className 二进制类名(点分,如 {@code java.util.Map})
+     * @return 加载到的类;所有候选类加载器都失败时返回 {@code null}
+     */
+    private static Class<?> loadClassWithoutInit(String className) {
+        for (int i = 0; i < LOADER_CANDIDATES.length; i++) {
+            ClassLoader loader = LOADER_CANDIDATES[i];
+            boolean alreadyTried = false;
+            for (int j = 0; j < i; j++) {
+                if (LOADER_CANDIDATES[j] == loader) {
+                    alreadyTried = true;
+                    break;
+                }
+            }
+            if (alreadyTried) {
+                continue;
+            }
+            try {
+                return Class.forName(className, false, loader);
+            } catch (Exception | LinkageError ignored) {
+                // 当前类加载器不可见或加载失败,继续尝试下一个候选类加载器
+            }
+        }
+        return null;
     }
 
     /**
@@ -110,7 +155,10 @@ public final class GenericMethodResolver {
             return null;
         }
         try {
-            Class<?> clazz = Class.forName(declaringClass.replace('/', '.'));
+            Class<?> clazz = loadClassWithoutInit(declaringClass.replace('/', '.'));
+            if (clazz == null) {
+                return null;
+            }
             Class<?>[] erased = toErasureClasses(erasedParamTypes);
             Method m = clazz.getMethod(methodName, erased);
             Type[] genericParams = m.getGenericParameterTypes();
@@ -129,7 +177,7 @@ public final class GenericMethodResolver {
                 }
             }
             return result;
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             return null;
         }
     }
@@ -143,9 +191,9 @@ public final class GenericMethodResolver {
             return false;
         }
         try {
-            Class<?> c = Class.forName(declaringClass.replace('/', '.'));
-            return c.getTypeParameters().length > 0;
-        } catch (Exception e) {
+            Class<?> c = loadClassWithoutInit(declaringClass.replace('/', '.'));
+            return c != null && c.getTypeParameters().length > 0;
+        } catch (Exception | LinkageError e) {
             return false;
         }
     }
@@ -167,7 +215,10 @@ public final class GenericMethodResolver {
             return false;
         }
         try {
-            Class<?> c = Class.forName(declaringClass.replace('/', '.'));
+            Class<?> c = loadClassWithoutInit(declaringClass.replace('/', '.'));
+            if (c == null) {
+                return false;
+            }
             for (java.lang.reflect.Constructor<?> ctor : c.getConstructors()) {
                 if (ctor.getParameterTypes().length != argCount) {
                     continue;
@@ -179,7 +230,7 @@ public final class GenericMethodResolver {
                 }
             }
             return false;
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             return false;
         }
     }
@@ -316,13 +367,16 @@ public final class GenericMethodResolver {
                                                             JavaType receiverType) {
         Map<String, JavaType> bindings = new HashMap<>();
         try {
-            Class<?> c = Class.forName(declaringClass.replace('/', '.'));
+            Class<?> c = loadClassWithoutInit(declaringClass.replace('/', '.'));
+            if (c == null) {
+                return bindings;
+            }
             TypeVariable<?>[] tps = c.getTypeParameters();
             int n = Math.min(tps.length, receiverType.typeArguments().size());
             for (int i = 0; i < n; i++) {
                 bindings.put(tps[i].getName(), receiverType.typeArguments().get(i));
             }
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             // 反射失败:保持空绑定
         }
         return bindings;
@@ -455,7 +509,10 @@ public final class GenericMethodResolver {
     private static MethodSig reflectSignature(String declaringClass, String methodName,
                                               JavaType[] erasedParamTypes) {
         try {
-            Class<?> clazz = Class.forName(declaringClass.replace('/', '.'));
+            Class<?> clazz = loadClassWithoutInit(declaringClass.replace('/', '.'));
+            if (clazz == null) {
+                return NOT_FOUND;
+            }
             Class<?>[] erased = toErasureClasses(erasedParamTypes);
             Method m = clazz.getMethod(methodName, erased);
             Type[] genericParams = m.getGenericParameterTypes();
@@ -464,7 +521,7 @@ public final class GenericMethodResolver {
                 paramTypes[i] = reify(genericParams[i]);
             }
             return new MethodSig(paramTypes, reify(m.getGenericReturnType()));
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             return NOT_FOUND;
         }
     }
@@ -510,21 +567,15 @@ public final class GenericMethodResolver {
             case ARRAY -> {
                 // 数组:用描述符反查(JVM 数组类),如 [Ljava.lang.Object;
                 if (t.descriptor() != null) {
-                    try {
-                        yield Class.forName(t.descriptor().replace('/', '.'));
-                    } catch (ClassNotFoundException e) {
-                        yield Object.class;
-                    }
+                    Class<?> loaded = loadClassWithoutInit(t.descriptor().replace('/', '.'));
+                    yield loaded != null ? loaded : Object.class;
                 }
                 yield Object.class;
             }
             default -> {
                 if (t.internalName() != null) {
-                    try {
-                        yield Class.forName(t.internalName().replace('/', '.'));
-                    } catch (ClassNotFoundException e) {
-                        yield Object.class;
-                    }
+                    Class<?> loaded = loadClassWithoutInit(t.internalName().replace('/', '.'));
+                    yield loaded != null ? loaded : Object.class;
                 }
                 yield Object.class;
             }

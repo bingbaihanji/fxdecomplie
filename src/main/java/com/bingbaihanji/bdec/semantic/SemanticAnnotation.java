@@ -33,6 +33,9 @@ public record SemanticAnnotation(
     /** 静态方法调用的声明类名(String 类型) */
     public static final String KEY_DECLARING_CLASS = "declaringClass";
 
+    /** boolean 参数下标列表(逗号分隔, String 类型) */
+    public static final String KEY_BOOLEAN_ARGS = "booleanArgs";
+
     // ── 工厂方法 ─────────────────────────────────────────────────
 
     /** 创建仅含标签,不含属性的语义注解 */

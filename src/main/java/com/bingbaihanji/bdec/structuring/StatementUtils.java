@@ -220,14 +220,14 @@ final class StatementUtils {
                 return new com.bingbaihanji.bdec.ast.expr.CastExpr(
                         ce.targetType(), o, ce.typeAnnotations());
             }
-        } else if (e instanceof ArrayAccessExpr aa) {
+        } else if (e instanceof com.bingbaihanji.bdec.ast.expr.ArrayAccessExpr aa) {
             Expression arr = foldPostIncInExpr(aa.array(), varName, op);
             if (arr != aa.array()) {
-                return new ArrayAccessExpr(arr, aa.index());
+                return new com.bingbaihanji.bdec.ast.expr.ArrayAccessExpr(arr, aa.index());
             }
             Expression idx = foldPostIncInExpr(aa.index(), varName, op);
             if (idx != aa.index()) {
-                return new ArrayAccessExpr(aa.array(), idx);
+                return new com.bingbaihanji.bdec.ast.expr.ArrayAccessExpr(aa.array(), idx);
             }
         } else if (e instanceof UnExpr u && u.operator() != UnaryOperator.POST_INC
                 && u.operator() != UnaryOperator.POST_DEC) {
@@ -277,12 +277,12 @@ final class StatementUtils {
     /** 判断表达式是否为(复合)赋值表达式.
      *  赋值表达式不能安全地提升为 return 表达式——其类型可能与方法返回类型不匹配. */
     static boolean isAssignExpr(Expression e) {
-        return e instanceof AssignExpr
-                || e instanceof UnExpr
-                && (((UnExpr) e).operator()
-                == UnaryOperator.POST_INC
-                || ((UnExpr) e).operator()
-                == UnaryOperator.POST_DEC);
+        return e instanceof com.bingbaihanji.bdec.ast.expr.AssignExpr
+                || e instanceof com.bingbaihanji.bdec.ast.expr.UnExpr
+                && (((com.bingbaihanji.bdec.ast.expr.UnExpr) e).operator()
+                == com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_INC
+                || ((com.bingbaihanji.bdec.ast.expr.UnExpr) e).operator()
+                == com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_DEC);
     }
 
     /** 判断语句块是否为空或仅包含空块 */
@@ -342,19 +342,19 @@ final class StatementUtils {
             out.add(v.name());
             return;
         }
-        if (e instanceof BinExpr b) {
+        if (e instanceof com.bingbaihanji.bdec.ast.expr.BinExpr b) {
             collectVarNamesInExpr(b.left(), out);
             collectVarNamesInExpr(b.right(), out);
-        } else if (e instanceof UnExpr u) {
+        } else if (e instanceof com.bingbaihanji.bdec.ast.expr.UnExpr u) {
             collectVarNamesInExpr(u.operand(), out);
-        } else if (e instanceof InvocationExpr inv) {
+        } else if (e instanceof com.bingbaihanji.bdec.ast.expr.InvocationExpr inv) {
             collectVarNamesInExpr(inv.target(), out);
             for (Expression a : inv.arguments()) {
                 collectVarNamesInExpr(a, out);
             }
-        } else if (e instanceof FieldAccessExpr fa) {
+        } else if (e instanceof com.bingbaihanji.bdec.ast.expr.FieldAccessExpr fa) {
             collectVarNamesInExpr(fa.target(), out);
-        } else if (e instanceof AssignExpr a) {
+        } else if (e instanceof com.bingbaihanji.bdec.ast.expr.AssignExpr a) {
             collectVarNamesInExpr(a.target(), out);
             collectVarNamesInExpr(a.value(), out);
         }
@@ -371,7 +371,7 @@ final class StatementUtils {
 
     /** 判断表达式是否为数值字面量 1(含 int/long/float/double). */
     static boolean isOneLiteral(Expression e) {
-        if (!(e instanceof LitExpr lit)
+        if (!(e instanceof com.bingbaihanji.bdec.ast.expr.LitExpr lit)
                 || !(lit.value() instanceof Number n)) {
             return false;
         }
@@ -390,10 +390,10 @@ final class StatementUtils {
             return null;
         }
         if (bin.operator() == BinaryOperator.ADD) {
-            return UnaryOperator.POST_INC;
+            return com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_INC;
         }
         if (bin.operator() == BinaryOperator.SUB) {
-            return UnaryOperator.POST_DEC;
+            return com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_DEC;
         }
         return null;
     }
