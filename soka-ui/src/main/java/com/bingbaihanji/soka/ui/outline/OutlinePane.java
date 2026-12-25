@@ -324,11 +324,34 @@ public final class OutlinePane extends VBox {
         }
 
         if (workspaceIndex == null || workspaceIndex == WorkspaceIndex.EMPTY) {
+            if (workspace == null || workspace.isClosed()) {
+                showUnavailable(item);
+                return;
+            }
+            // 用户显式展开方法节点时才构建索引,避免打开大型 JAR 时自动启动索引
+            WorkspaceIndexService.ensureIndexingStarted(workspace);
             updateIndexStatus();
-            item.getChildren().clear();
-            item.getChildren().add(new TreeItem<>(
+            item.getChildren().setAll(new TreeItem<>(
                     new OutlineMember(I18nUtil.getString("outline.indexing"),
                             OutlineMember.MemberType.IMPLEMENTATION, "", -1)));
+            long generation = updateGeneration.get();
+            workspace.getIndexFuture().whenComplete((index, error) -> {
+                if (error != null || index == null || index == WorkspaceIndex.EMPTY) {
+                    return;
+                }
+                Platform.runLater(() -> {
+                    if (generation != updateGeneration.get() || workspace.isClosed()
+                            || workspace.getIndex() == null
+                            || workspace.getIndex() == WorkspaceIndex.EMPTY) {
+                        return;
+                    }
+                    workspaceIndex = workspace.getIndex();
+                    updateIndexStatus();
+                    if (isInCurrentTree(item)) {
+                        loadImplementations(item);
+                    }
+                });
+            });
             return;
         }
 
@@ -356,6 +379,21 @@ public final class OutlinePane extends VBox {
                 // 不做 setExpanded(true) 避免触发重复展开事件(用户已手动展开)
             });
         });
+    }
+
+    private void showUnavailable(TreeItem<OutlineMember> item) {
+        item.getChildren().setAll(new TreeItem<>(
+                new OutlineMember(I18nUtil.getString("outline.noImplementations"),
+                        OutlineMember.MemberType.IMPLEMENTATION, "", -1)));
+    }
+
+    private boolean isInCurrentTree(TreeItem<OutlineMember> item) {
+        for (TreeItem<OutlineMember> node = item; node != null; node = node.getParent()) {
+            if (node == rootItem) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private List<OutlineMember> enrichMethodDescriptors(List<OutlineMember> members) {

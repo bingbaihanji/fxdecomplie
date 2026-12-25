@@ -4,6 +4,7 @@ import com.bingbaihanji.soka.model.workspace.Workspace;
 import com.bingbaihanji.soka.service.task.BackgroundTasks;
 import com.bingbaihanji.soka.service.workspace.WorkspaceIndexService;
 import com.bingbaihanji.soka.service.classscan.ClassGraphClassScanService;
+import com.bingbaihanji.soka.service.classscan.ClassScanOptions;
 import com.bingbaihanji.soka.service.classscan.ClassScanRequest;
 import com.bingbaihanji.soka.service.classscan.ClassScanResult;
 import com.bingbaihanji.soka.service.classscan.ClassScanService;
@@ -47,14 +48,20 @@ public final class InheritanceReferenceIndexService {
             IndexState taskState = state;
             log.info("开始构建继承引用索引: {}", workspace.getName());
             long start = System.currentTimeMillis();
-            Future<?> task = BackgroundTasks.run(BackgroundTasks.PoolType.IO,
+            Future<?> task = BackgroundTasks.run(BackgroundTasks.PoolType.INDEX,
                     "RefIndex-" + workspace.getName(), () -> {
                         try {
                             if (!workspace.isIndexReady()) {
                                 workspace.getIndexFuture().join();
                             }
+                            if (workspace.isClosed()) {
+                                throw new CancellationException("工作区已关闭");
+                            }
+                            // 继承引用只需要类级信息(父类/接口/注解),不收集字段与方法,
+                            // 避免大型 JAR 扫描时产生大量无用元数据
                             ClassScanResult scanResult = classScanService.scan(
-                                    ClassScanRequest.of(workspace));
+                                    new ClassScanRequest(workspace, null,
+                                            ClassScanOptions.CLASS_LEVEL_ONLY));
                             InheritanceReferenceIndex index = new InheritanceReferenceIndex(
                                     scanResult, buildPathMap(scanResult));
                             long elapsed = System.currentTimeMillis() - start;

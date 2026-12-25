@@ -132,6 +132,23 @@ public final class ClassIndexEntry {
         }
     }
 
+    /**
+     * 读取类字节但不写入 FileTreeNode 的字节缓存,适用于全量扫描等批处理场景
+     *
+     * @return 类文件的原始字节数组,加载失败时返回 null
+     */
+    public byte[] readBytes() {
+        if (node != null) {
+            try {
+                return node.readBytes();
+            } catch (IOException e) {
+                log.debug("加载字节失败: {}", fullPath, e);
+                return null;
+            }
+        }
+        return bytes();
+    }
+
     /** @return 已索引的方法成员列表(不可变) */
     public List<MemberIndexEntry> methods() {
         return methods;

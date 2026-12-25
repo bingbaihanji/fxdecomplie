@@ -198,7 +198,7 @@ public final class SearchController {
                     break;
                 }
                 // 优先查询 L2→L3 两级缓存(复用已打开标签页的解编译结果,避免重复解编)
-                byte[] classBytes = cls.bytes();
+                byte[] classBytes = cls.readBytes();
                 if (classBytes == null || classBytes.length == 0) {
                     log.debug("全文搜索跳过不可读类: {}", cls.fullPath());
                     continue;

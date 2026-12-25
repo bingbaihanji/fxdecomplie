@@ -1,6 +1,7 @@
 package com.bingbaihanji.soka.ui.workspace;
 
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
+import com.bingbaihanji.soka.ui.tree.FileTreeItem;
 import com.bingbaihanji.soka.ui.tree.FileTreeView;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
@@ -20,17 +21,32 @@ final class WorkspaceTreeNavigator {
         throw new AssertionError("utility class");
     }
 
-    /** 深度优先递归查找具有指定完整路径的树节点 */
+    /** 深度优先递归查找具有指定完整路径的树节点(按路径前缀剪枝,避免触发无关分支懒加载) */
     static TreeItem<FileTreeNode> findTreeItemByPath(TreeItem<FileTreeNode> parent, String fullPath) {
         if (parent == null || fullPath == null) {
             return null;
         }
+        String normalized = fullPath.replace('\\', '/');
+        return findTreeItemByNormalizedPath(parent, normalized);
+    }
+
+    private static TreeItem<FileTreeNode> findTreeItemByNormalizedPath(
+            TreeItem<FileTreeNode> parent, String targetPath) {
         FileTreeNode node = parent.getValue();
-        if (node != null && fullPath.equals(node.getFullPath())) {
-            return parent;
+        if (node != null) {
+            String nodePath = node.getFullPath();
+            if (nodePath != null) {
+                nodePath = nodePath.replace('\\', '/');
+                if (targetPath.equals(nodePath)) {
+                    return parent;
+                }
+                if (!nodePath.isEmpty() && !targetPath.startsWith(nodePath + "/")) {
+                    return null;
+                }
+            }
         }
         for (TreeItem<FileTreeNode> child : parent.getChildren()) {
-            TreeItem<FileTreeNode> found = findTreeItemByPath(child, fullPath);
+            TreeItem<FileTreeNode> found = findTreeItemByNormalizedPath(child, targetPath);
             if (found != null) {
                 return found;
             }
@@ -40,27 +56,29 @@ final class WorkspaceTreeNavigator {
 
     /** 在文件树中查找指定类名的节点 */
     static FileTreeNode findClassNode(TreeItem<FileTreeNode> item, String className) {
-        FileTreeNode data = item.getValue();
-        String searchName = className.endsWith(".class") ? className.substring(0, className.length() - 6) : className;
-        searchName = searchName.replace("\\", "/");
-        if (data != null && data.isClassFile()) {
-            String fp = data.getFullPath();
-            String name = fp.endsWith(".class") ? fp.substring(0, fp.length() - 6) : fp;
-            if (name.equals(searchName)) {
-                return data;
-            }
+        if (item == null || className == null || className.isBlank()) {
+            return null;
         }
-        for (TreeItem<FileTreeNode> child : item.getChildren()) {
-            FileTreeNode found = findClassNode(child, className);
-            if (found != null) {
-                return found;
-            }
+        String path = className.replace('\\', '/');
+        if (!path.endsWith(".class")) {
+            path = path + ".class";
+        }
+        TreeItem<FileTreeNode> found = findTreeItemByPath(item, path);
+        if (found != null && found.getValue() != null && found.getValue().isClassFile()) {
+            return found.getValue();
         }
         return null;
     }
 
-    /** 递归折叠树节点 */
+    /** 递归折叠树节点(懒加载树只折叠已加载的子树) */
     static void collapseAll(TreeItem<FileTreeNode> item) {
+        if (item == null) {
+            return;
+        }
+        if (item instanceof FileTreeItem fileTreeItem) {
+            fileTreeItem.collapseLoadedSubtree();
+            return;
+        }
         item.setExpanded(false);
         item.getChildren().forEach(WorkspaceTreeNavigator::collapseAll);
     }

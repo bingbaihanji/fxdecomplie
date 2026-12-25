@@ -117,7 +117,7 @@ public final class WorkspaceLoader {
                 Workspace workspace = load(file);
                 long totalElapsed = System.currentTimeMillis() - loadStart;
                 log.info("文件加载完成: {} ({}ms)", name, totalElapsed);
-                // ---- 在 UI 线程上通知 UI(完整索引由控制器在打开后预热) ----
+                // ---- 在 UI 线程上通知 UI(完整索引由搜索/用法/继承等功能按需触发) ----
                 uiExecutor.execute(() -> {
                     try {
                         if (onSuccess != null) {

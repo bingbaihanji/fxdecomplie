@@ -189,9 +189,6 @@ final class TreeContextMenuHelper {
     }
 
     private static void collapseAll(TreeItem<FileTreeNode> item) {
-        if (item != null && !item.isLeaf()) {
-            item.setExpanded(false);
-            item.getChildren().forEach(TreeContextMenuHelper::collapseAll);
-        }
+        WorkspaceTreeNavigator.collapseAll(item);
     }
 }

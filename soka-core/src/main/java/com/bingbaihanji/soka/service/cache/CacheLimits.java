@@ -14,7 +14,7 @@ public final class CacheLimits {
 
     public static final long INDEX_BYTES = 200L * 1024 * 1024;
 
-    public static final long SNAPSHOT_BYTES = 256L * 1024 * 1024;
+    public static final long SNAPSHOT_BYTES = 128L * 1024 * 1024;
 
     public static final double EVICTION_TARGET_RATIO = 0.7d;
 

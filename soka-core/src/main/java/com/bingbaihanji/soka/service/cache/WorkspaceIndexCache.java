@@ -191,7 +191,7 @@ public final class WorkspaceIndexCache {
             Path tempDir = cacheDir.getParent() == null ? cacheDir : cacheDir.getParent();
             tmp = Files.createTempFile(tempDir, fingerprint + "-",
                     CACHE_FILE_SUFFIX + ".tmp");
-            writeTo(tmp, CachedIndex.from(index));
+            writeTo(tmp, index);
             moveAtomically(tmp, target);
             deleteLegacyCache(fingerprint);
             quotaGuard().onWrite();
@@ -247,10 +247,9 @@ public final class WorkspaceIndexCache {
                 || name.endsWith(CACHE_FILE_SUFFIX + ".tmp");
     }
 
-    private static void writeTo(Path target, CachedIndex cached) throws IOException {
-        List<CachedClassEntry> classes = cached.classes == null ? List.of() : cached.classes;
-        List<CachedResourceEntry> resources =
-                cached.resources == null ? List.of() : cached.resources;
+    private static void writeTo(Path target, WorkspaceIndex index) throws IOException {
+        List<ClassIndexEntry> classes = index.classes();
+        List<ResourceIndexEntry> resources = index.resources();
         try (DataOutputStream out = new DataOutputStream(new GZIPOutputStream(
                 new BufferedOutputStream(Files.newOutputStream(target), GZIP_BUFFER_SIZE),
                 GZIP_BUFFER_SIZE))
@@ -258,39 +257,39 @@ public final class WorkspaceIndexCache {
             out.writeInt(MAGIC);
             out.writeInt(FORMAT_VERSION);
             out.writeInt(classes.size());
-            for (CachedClassEntry entry : classes) {
+            for (ClassIndexEntry entry : classes) {
                 writeClass(out, entry);
             }
             out.writeInt(resources.size());
-            for (CachedResourceEntry resource : resources) {
-                out.writeUTF(resource.fullPath == null ? "" : resource.fullPath);
-                byte[] bytes = resource.bytes == null ? new byte[0] : resource.bytes;
+            for (ResourceIndexEntry resource : resources) {
+                out.writeUTF(resource.fullPath() == null ? "" : resource.fullPath());
+                byte[] bytes = resource.bytes() == null ? new byte[0] : resource.bytes();
                 out.writeInt(bytes.length);
                 out.write(bytes);
             }
         }
     }
 
-    private static void writeClass(DataOutputStream out, CachedClassEntry entry)
+    private static void writeClass(DataOutputStream out, ClassIndexEntry entry)
             throws IOException {
-        out.writeUTF(entry.fullPath == null ? "" : entry.fullPath);
-        out.writeUTF(entry.internalName == null ? "" : entry.internalName);
-        out.writeUTF(entry.simpleName == null ? "" : entry.simpleName);
-        out.writeUTF(entry.superName == null ? "" : entry.superName);
-        List<String> interfaces = entry.interfaces == null ? List.of() : entry.interfaces;
+        out.writeUTF(entry.fullPath() == null ? "" : entry.fullPath());
+        out.writeUTF(entry.internalName() == null ? "" : entry.internalName());
+        out.writeUTF(entry.simpleName() == null ? "" : entry.simpleName());
+        out.writeUTF(entry.superName() == null ? "" : entry.superName());
+        List<String> interfaces = entry.interfaces() == null ? List.of() : entry.interfaces();
         out.writeInt(interfaces.size());
         for (String itf : interfaces) {
             out.writeUTF(itf);
         }
-        List<CachedMemberEntry> methods = entry.methods == null ? List.of() : entry.methods;
+        List<MemberIndexEntry> methods = entry.methods() == null ? List.of() : entry.methods();
         out.writeInt(methods.size());
-        for (CachedMemberEntry method : methods) {
+        for (MemberIndexEntry method : methods) {
             out.writeUTF(method.name() == null ? "" : method.name());
             out.writeUTF(method.descriptor() == null ? "" : method.descriptor());
         }
-        List<CachedMemberEntry> fields = entry.fields == null ? List.of() : entry.fields;
+        List<MemberIndexEntry> fields = entry.fields() == null ? List.of() : entry.fields();
         out.writeInt(fields.size());
-        for (CachedMemberEntry field : fields) {
+        for (MemberIndexEntry field : fields) {
             out.writeUTF(field.name() == null ? "" : field.name());
             out.writeUTF(field.descriptor() == null ? "" : field.descriptor());
         }
@@ -424,21 +423,6 @@ public final class WorkspaceIndexCache {
 
         public List<CachedResourceEntry> resources;
 
-        static CachedIndex from(WorkspaceIndex index) {
-            CachedIndex cached = new CachedIndex();
-            List<ClassIndexEntry> classEntries = index.classes();
-            cached.classes = new ArrayList<>(classEntries.size());
-            for (ClassIndexEntry entry : classEntries) {
-                cached.classes.add(CachedClassEntry.from(entry));
-            }
-            List<ResourceIndexEntry> resources = index.resources();
-            cached.resources = new ArrayList<>(resources.size());
-            for (ResourceIndexEntry resource : resources) {
-                cached.resources.add(CachedResourceEntry.from(resource));
-            }
-            return cached;
-        }
-
         public WorkspaceIndex toWorkspaceIndex(Workspace workspace) {
             List<ClassIndexEntry> classEntries =
                     new ArrayList<>(classes == null ? 0 : classes.size());
@@ -536,13 +520,6 @@ public final class WorkspaceIndexCache {
         public String fullPath;
 
         public byte[] bytes;
-
-        static CachedResourceEntry from(ResourceIndexEntry entry) {
-            CachedResourceEntry re = new CachedResourceEntry();
-            re.fullPath = entry.fullPath();
-            re.bytes = entry.bytes();
-            return re;
-        }
 
         ResourceIndexEntry toResourceIndexEntry() {
             return new ResourceIndexEntry(fullPath, bytes, true);

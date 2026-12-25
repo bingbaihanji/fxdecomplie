@@ -3,7 +3,6 @@ package com.bingbaihanji.soka.ui.workspace;
 import com.bingbaihanji.soka.model.comment.CommentScope;
 import com.bingbaihanji.soka.model.workspace.Workspace;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
-import com.bingbaihanji.soka.service.workspace.WorkspaceIndexService;
 import com.bingbaihanji.soka.service.reference.InheritanceReferenceIndexService;
 import com.bingbaihanji.soka.ui.code.CodeEditorTab;
 import com.bingbaihanji.soka.ui.comment.CommentListPane;
@@ -55,6 +54,10 @@ final class WorkspaceToolWindowController {
 
         double dividerPosition = 0.72;
 
+        /** 代码标签页或工具标签页变化后,刷新当前可见的工具面板 */
+        Runnable refreshActiveTool = () -> {
+        };
+
         WorkspaceTools(SplitPane editorSplitPane, Node toolContainer, TabPane toolTabPane,
                        Tab outlineTab, Tab inheritanceTab, Tab commentsTab) {
             this.editorSplitPane = editorSplitPane;
@@ -68,11 +71,10 @@ final class WorkspaceToolWindowController {
 
     /** 根据代码标签页当前选中的类刷新继承面板 */
     static void refreshInheritanceForCurrentSelection(Workspace workspace, TabPane codeTabPane,
-                                                      InheritanceReferencePane inheritancePane,
-                                                      boolean startIndexIfNeeded) {
+                                                      InheritanceReferencePane inheritancePane) {
         Tab selected = codeTabPane.getSelectionModel().getSelectedItem();
         if (selected instanceof CodeEditorTab codeTab) {
-            refreshInheritancePane(workspace, codeTabPane, inheritancePane, codeTab, startIndexIfNeeded);
+            refreshInheritancePane(workspace, codeTabPane, inheritancePane, codeTab);
         } else {
             inheritancePane.clear();
         }
@@ -81,23 +83,21 @@ final class WorkspaceToolWindowController {
     /** 加载指定类的继承信息到继承面板,索引未就绪时显示等待状态 */
     private static void refreshInheritancePane(Workspace workspace, TabPane codeTabPane,
                                                InheritanceReferencePane inheritancePane,
-                                               CodeEditorTab codeTab,
-                                               boolean startIndexIfNeeded) {
+                                               CodeEditorTab codeTab) {
         if (workspace == null || inheritancePane == null || codeTab == null
                 || codeTab.getOpenFile() == null) {
             return;
         }
         String selectedPath = codeTab.getOpenFile().fullPath();
         byte[] classBytes = codeTab.getClassBytes();
-        inheritancePane.load(workspace, selectedPath, classBytes);
-        if (!startIndexIfNeeded) {
+        var readyIndex = InheritanceReferenceIndexService.getIfReady(workspace);
+        if (readyIndex != null && !readyIndex.scanResult().getAllClasses().isEmpty()) {
+            // 索引已就绪时只构建一次引用树,避免 future 完成回调再重复构建
+            inheritancePane.load(workspace, selectedPath, classBytes);
             return;
         }
-
-        if (!workspace.isIndexBuildStarted()) {
-            WorkspaceIndexService.ensureIndexingStarted(workspace);
-        }
         InheritanceReferenceIndexService.getOrStart(workspace);
+        inheritancePane.load(workspace, selectedPath, classBytes);
         var future = InheritanceReferenceIndexService.getFuture(workspace);
         if (future != null) {
             future.whenComplete((index, error) -> Platform.runLater(() -> {
@@ -136,9 +136,9 @@ final class WorkspaceToolWindowController {
         }
     }
 
-    /** 根据当前代码标签页刷新大纲 继承和注释面板 */
+    /** 只刷新当前选中的工具面板,未显示的继承/注释面板保持按需加载 */
     static void refreshToolWindowsForTab(Workspace workspace, TabPane codeTabPane,
-                                         TabPane sideTabPane, Tab inheritTab,
+                                         TabPane sideTabPane,
                                          OutlinePane outlinePane,
                                          InheritanceReferencePane inheritancePane,
                                          CommentListPane commentListPane,
@@ -149,35 +149,26 @@ final class WorkspaceToolWindowController {
             commentListPane.clear();
             return;
         }
-        String sourceCode = codeTab.getOpenFile().sourceCode();
-
-        // 必须在 update 之前设置上下文(update 内的 rebuildMaster 依赖 isInterface/isAbstract)
-        String fullPath = codeTab.getOpenFile().fullPath();
-        String internalName = resolveInternalName(fullPath, codeTab.getClassBytes());
-        boolean isInterface = OutlineParser.isInterface(sourceCode);
-        boolean isAbstract = OutlineParser.isAbstractClass(sourceCode);
-        if ((isInterface || isAbstract) && workspace != null && !workspace.isIndexReady()) {
-            WorkspaceIndexService.ensureIndexingStarted(workspace);
-            workspace.getIndexFuture().whenComplete((index, error) -> {
-                if (error != null) {
-                    return;
-                }
-                Platform.runLater(() -> {
-                    if (codeTabPane.getSelectionModel().getSelectedItem() == codeTab) {
-                        refreshToolWindowsForTab(workspace, codeTabPane, sideTabPane, inheritTab,
-                                outlinePane, inheritancePane, commentListPane, codeTab);
-                    }
-                });
-            });
+        Tab activeTool = sideTabPane.getSelectionModel().getSelectedItem();
+        if (activeTool == null) {
+            return;
         }
-        outlinePane.setWorkspaceContext(workspace, internalName, isInterface, isAbstract);
-
-        outlinePane.update(sourceCode);
-
-        boolean inheritanceSelected = sideTabPane.getSelectionModel().getSelectedItem() == inheritTab;
-        refreshInheritancePane(workspace, codeTabPane, inheritancePane, codeTab, inheritanceSelected);
-        String wsHash = CommentScope.of(workspace, "").workspaceHash();
-        commentListPane.load(wsHash, codeTab.getOpenFile().fullPath());
+        Object content = activeTool.getContent();
+        if (content == outlinePane) {
+            String sourceCode = codeTab.getOpenFile().sourceCode();
+            String fullPath = codeTab.getOpenFile().fullPath();
+            String internalName = resolveInternalName(fullPath, codeTab.getClassBytes());
+            boolean isInterface = OutlineParser.isInterface(sourceCode);
+            boolean isAbstract = OutlineParser.isAbstractClass(sourceCode);
+            // 必须在 update 之前设置上下文(update 内的 rebuildMaster 依赖 isInterface/isAbstract)
+            outlinePane.setWorkspaceContext(workspace, internalName, isInterface, isAbstract);
+            outlinePane.update(sourceCode);
+        } else if (content == inheritancePane) {
+            refreshInheritancePane(workspace, codeTabPane, inheritancePane, codeTab);
+        } else if (content == commentListPane) {
+            String wsHash = CommentScope.of(workspace, "").workspaceHash();
+            commentListPane.load(wsHash, codeTab.getOpenFile().fullPath());
+        }
     }
 
     private static String resolveInternalName(String fullPath, byte[] classBytes) {
@@ -205,11 +196,17 @@ final class WorkspaceToolWindowController {
             case INHERITANCE -> tools.inheritanceTab;
             case COMMENTS -> tools.commentsTab;
         };
+        boolean wasHidden = !tools.editorSplitPane.getItems().contains(tools.toolContainer);
         if (!tools.toolTabPane.getTabs().contains(tab)) {
             tools.toolTabPane.getTabs().add(tab);
         }
-        showToolWindow(tools);
+        // 先选中标签页再显示容器:隐藏期间选择事件不会触发刷新,
+        // 显示后统一刷新一次,避免空白面板或重复加载
         tools.toolTabPane.getSelectionModel().select(tab);
+        showToolWindow(tools);
+        if (wasHidden) {
+            tools.refreshActiveTool.run();
+        }
     }
 
     /** 将底部工具窗口重新放回纵向 SplitPane */

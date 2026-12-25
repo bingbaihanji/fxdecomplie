@@ -15,11 +15,6 @@ public final class FileTreeModelConverter {
         if (model == null) {
             return null;
         }
-        TreeItem<FileTreeNode> item = new TreeItem<>(model.getValue());
-        item.setExpanded(model.isExpanded());
-        for (FileTreeModel child : model.getChildren()) {
-            item.getChildren().add(toTreeItem(child));
-        }
-        return item;
+        return new FileTreeItem(model);
     }
 }

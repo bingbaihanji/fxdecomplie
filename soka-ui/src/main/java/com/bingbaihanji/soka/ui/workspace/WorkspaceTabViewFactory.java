@@ -19,6 +19,7 @@ import com.bingbaihanji.soka.ui.tree.FileTreeView;
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
 import javafx.geometry.Orientation;
 import javafx.scene.Cursor;
+import javafx.scene.Node;
 import javafx.scene.control.SplitPane;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
@@ -119,6 +120,7 @@ final class WorkspaceTabViewFactory {
         sideTabPane.getStyleClass().add("bottom-tool-window");
         sideTabPane.setTabClosingPolicy(TabPane.TabClosingPolicy.ALL_TABS);
         sideTabPane.getTabs().addAll(outlineTab, inheritTab, commentsTab);
+        sideTabPane.getSelectionModel().select(outlineTab);
         sideTabPane.setMinHeight(0);
         sideTabPane.setPrefHeight(228);
         sideTabPane.setMaxHeight(Double.MAX_VALUE);
@@ -139,28 +141,25 @@ final class WorkspaceTabViewFactory {
         SplitPane splitPane = new SplitPane(treeView, editorSplitPane);
         splitPane.setDividerPositions(0.25);
 
-        // 代码标签页切换时更新大纲 继承和注释面板
+        Runnable refreshActiveTool = () -> refreshActiveToolIfVisible(workspace, codeTabPane,
+                sideTabPane, editorSplitPane, bottomToolContainer,
+                outlinePane, inheritancePane, commentListPane);
+
+        // 代码标签页切换时只更新当前可见且选中的工具面板
         codeTabPane.getSelectionModel().selectedItemProperty().addListener((obs, oldTab, newTab) -> {
             if (newTab instanceof CodeEditorTab codeTab) {
                 codeTab.setOnContentUpdated(() -> {
                     if (codeTabPane.getSelectionModel().getSelectedItem() == codeTab) {
-                        WorkspaceToolWindowController.refreshToolWindowsForTab(workspace, codeTabPane,
-                                sideTabPane, inheritTab, outlinePane, inheritancePane, commentListPane, codeTab);
+                        refreshActiveTool.run();
                     }
                 });
-                WorkspaceToolWindowController.refreshToolWindowsForTab(workspace, codeTabPane,
-                        sideTabPane, inheritTab, outlinePane, inheritancePane, commentListPane, codeTab);
-            } else {
-                outlinePane.clear();
-                inheritancePane.clear();
-                commentListPane.clear();
             }
+            refreshActiveTool.run();
         });
 
         sideTabPane.getSelectionModel().selectedItemProperty().addListener((obs, oldTab, newTab) -> {
-            if (newTab == inheritTab) {
-                WorkspaceToolWindowController.refreshInheritanceForCurrentSelection(
-                        workspace, codeTabPane, inheritancePane, true);
+            if (newTab != null) {
+                refreshActiveTool.run();
             }
         });
 
@@ -203,7 +202,7 @@ final class WorkspaceTabViewFactory {
         inheritancePane.setRefreshAction(() -> {
             InheritanceReferenceIndexService.invalidate(workspace);
             WorkspaceToolWindowController.refreshInheritanceForCurrentSelection(
-                    workspace, codeTabPane, inheritancePane, true);
+                    workspace, codeTabPane, inheritancePane);
         });
 
         // 绑定继承引用双击打开
@@ -254,8 +253,23 @@ final class WorkspaceTabViewFactory {
         WorkspaceToolWindowController.WorkspaceTools tools =
                 new WorkspaceToolWindowController.WorkspaceTools(
                         editorSplitPane, bottomToolContainer, sideTabPane, outlineTab, inheritTab, commentsTab);
+        tools.refreshActiveTool = refreshActiveTool;
         WorkspaceView view = new WorkspaceView(workspace, treeView, splitEditorPane, tab, navigationService);
         return new CreatedTab(tab, view, tools);
+    }
+
+    /** 底部工具窗口隐藏时跳过刷新,等重新显示时再按当前代码标签页加载 */
+    private static void refreshActiveToolIfVisible(Workspace workspace, TabPane codeTabPane,
+                                                   TabPane sideTabPane, SplitPane editorSplitPane,
+                                                   Node toolContainer, OutlinePane outlinePane,
+                                                   InheritanceReferencePane inheritancePane,
+                                                   CommentListPane commentListPane) {
+        if (!editorSplitPane.getItems().contains(toolContainer)) {
+            return;
+        }
+        CodeEditorTab codeTab = getCurrentCodeTab(codeTabPane);
+        WorkspaceToolWindowController.refreshToolWindowsForTab(workspace, codeTabPane,
+                sideTabPane, outlinePane, inheritancePane, commentListPane, codeTab);
     }
 
     /** 根据树节点类型(类文件/文本文件)打开对应的标签页 */

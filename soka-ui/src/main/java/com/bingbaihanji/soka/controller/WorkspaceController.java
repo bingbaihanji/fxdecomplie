@@ -8,18 +8,15 @@ import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
 import com.bingbaihanji.soka.service.export.ExportService;
 import com.bingbaihanji.soka.service.workspace.ProjectFileManager;
-import com.bingbaihanji.soka.service.workspace.WorkspaceIndexService;
 import com.bingbaihanji.soka.ui.workspace.WorkspaceView;
 import com.bingbaihanji.soka.ui.code.CodeEditorTab;
 import com.bingbaihanji.soka.ui.code.CodeOnlyWindow;
 import com.bingbaihanji.soka.ui.quickopen.QuickOpenDialog;
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
-import javafx.animation.PauseTransition;
 import javafx.application.Platform;
 import javafx.scene.control.Tab;
 import javafx.stage.DirectoryChooser;
 import javafx.stage.FileChooser;
-import javafx.util.Duration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -326,17 +323,7 @@ public final class WorkspaceController {
                 (node, codeTabPane) -> owner.classTabOpener().openFileInHexView(
                         node, workspace, codeTabPane));
 
-        // 打开后后台预热索引：延迟 500ms，仅当该工作区仍为当前活动工作区时启动，
-        // 避免为已切走的工作区占用独立索引线程
-        PauseTransition preheatDelay = new PauseTransition(Duration.millis(500));
-        preheatDelay.setOnFinished(event -> {
-            WorkspaceView current = owner.tabManager().currentWorkspaceView();
-            if (current != null && workspace.equals(current.workspace())
-                    && !workspace.isClosed()) {
-                WorkspaceIndexService.ensureIndexingStarted(workspace);
-            }
-        });
-        preheatDelay.play();
+        // 工作区索引改为按需触发（搜索/用法/继承/反混淆等），打开大型 JAR 时不再后台预热.
         owner.refreshToolbarState();
         log.info("工作区标签页已附加: {} ({})", workspace.getName(),
                 workspace.getSourceFile().getAbsolutePath());

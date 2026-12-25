@@ -90,7 +90,7 @@ public final class UsageSearchService {
      */
     private static void scanClass(ClassIndexEntry cls, Target target,
                                   List<UsageResult> results, Set<String> seen) {
-        byte[] bytes = cls.bytes();
+        byte[] bytes = cls.readBytes();
         if (bytes == null) {
             return;
         }

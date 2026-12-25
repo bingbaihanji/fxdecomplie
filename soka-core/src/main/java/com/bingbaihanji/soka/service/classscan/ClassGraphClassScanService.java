@@ -1,7 +1,5 @@
 package com.bingbaihanji.soka.service.classscan;
 
-import com.bingbaihanji.classgraph.metadata.ClassInfo;
-import com.bingbaihanji.classgraph.metadata.ClassInfoList;
 import com.bingbaihanji.soka.model.workspace.ClassIndexEntry;
 import com.bingbaihanji.soka.model.workspace.Workspace;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
@@ -16,6 +14,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Predicate;
 
@@ -32,25 +31,29 @@ public class ClassGraphClassScanService implements ClassScanService {
 
     private static byte[] readBytes(ClassIndexEntry entry) {
         try {
-            return entry.bytes();
+            // 扫描只读取当前类字节做 ASM 解析,不写入 FileTreeNode 的字节缓存,
+            // 避免全量扫描时把大量 class 字节保留在内存中
+            return entry.readBytes();
         } catch (Exception e) {
             log.warn("Failed to read class bytes: {}", entry.fullPath(), e);
             return null;
         }
     }
 
-    private static RawClassMetadata parseClassBytes(byte[] bytes, String fullPath) {
+    private static RawClassMetadata parseClassBytes(byte[] bytes, String fullPath,
+                                                    ClassScanOptions options) {
         try {
             ClassReader reader = new ClassReader(bytes);
-            RawVisitor visitor = new RawVisitor();
+            RawVisitor visitor = new RawVisitor(options.enableFieldInfo(),
+                    options.enableMethodInfo(), options.enableAnnotationInfo());
             reader.accept(visitor,
                     ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
             return new RawClassMetadata(
                     visitor.name, visitor.access, visitor.superName,
                     List.copyOf(visitor.interfaces),
-                    List.copyOf(visitor.fieldMetas),
-                    List.copyOf(visitor.methodMetas),
-                    List.copyOf(visitor.annotations),
+                    visitor.fieldMetas == null ? List.of() : List.copyOf(visitor.fieldMetas),
+                    visitor.methodMetas == null ? List.of() : List.copyOf(visitor.methodMetas),
+                    visitor.annotations == null ? List.of() : List.copyOf(visitor.annotations),
                     visitor.sourceFile, fullPath
             );
         } catch (Exception e) {
@@ -59,62 +62,27 @@ public class ClassGraphClassScanService implements ClassScanService {
         }
     }
 
-    private static ClassInfo getOrCreateClassInfo(String name, int modifiers,
-                                                  Map<String, ClassInfo> map) {
-        return map.computeIfAbsent(name, n -> new ClassInfo(n, modifiers));
-    }
-
-    // ─── 内部实现 ───
-
-    private static void linkRelations(ClassInfo ci, RawClassMetadata raw,
-                                      Map<String, ClassInfo> classInfoByName) {
-        // superclass
-        if (raw.superName != null && !"java/lang/Object".equals(raw.superName)) {
-            ClassInfo superClass = classInfoByName.computeIfAbsent(raw.superName,
-                    n -> {
-                        ClassInfo ext = new ClassInfo(n, 0);
-                        ext.setExternalClass(true);
-                        return ext;
-                    });
-            ci.setSuperclass(superClass);
-            superClass.addSubclass(ci);
-        }
-
-        // interfaces
-        ClassInfoList interfaceList = new ClassInfoList();
-        for (String itfName : raw.interfaces) {
-            ClassInfo itfInfo = classInfoByName.computeIfAbsent(itfName, n -> {
-                ClassInfo ext = new ClassInfo(n, Opcodes.ACC_INTERFACE);
-                ext.setExternalClass(true);
-                return ext;
-            });
-            interfaceList.add(itfInfo);
-            itfInfo.addImplementingClass(ci);
-        }
-        ci.setInterfaces(interfaceList);
-    }
-
-    private static ClassMetadata convertToMetadata(ClassInfo ci, RawClassMetadata raw,
+    private static ClassMetadata convertToMetadata(RawClassMetadata raw,
                                                    ClassScanOptions options) {
         List<FieldMetadata> fields = List.of();
         List<MethodMetadata> methods = List.of();
         List<AnnotationMetadata> annotations = List.of();
 
-        if (options.enableFieldInfo()) {
-            fields = new ArrayList<>();
+        if (options.enableFieldInfo() && raw.fields != null) {
+            List<FieldMetadata> converted = new ArrayList<>(raw.fields.size());
             for (RawFieldData fd : raw.fields) {
-                fields.add(new FieldMetadata(
+                converted.add(new FieldMetadata(
                         fd.name, fd.descriptor, fd.signature,
                         fd.access, fd.constantValue, List.of()
                 ));
             }
-            fields = List.copyOf(fields);
+            fields = List.copyOf(converted);
         }
 
-        if (options.enableMethodInfo()) {
-            methods = new ArrayList<>();
+        if (options.enableMethodInfo() && raw.methods != null) {
+            List<MethodMetadata> converted = new ArrayList<>(raw.methods.size());
             for (RawMethodData md : raw.methods) {
-                methods.add(new MethodMetadata(
+                converted.add(new MethodMetadata(
                         md.name, md.descriptor, md.signature,
                         md.access,
                         parseParameterTypes(md.descriptor),
@@ -122,37 +90,33 @@ public class ClassGraphClassScanService implements ClassScanService {
                         List.of()
                 ));
             }
-            methods = List.copyOf(methods);
+            methods = List.copyOf(converted);
         }
 
-        if (options.enableAnnotationInfo()) {
-            annotations = new ArrayList<>();
+        if (options.enableAnnotationInfo() && raw.annotations != null) {
+            List<AnnotationMetadata> converted = new ArrayList<>(raw.annotations.size());
             for (String annName : raw.annotations) {
-                annotations.add(new AnnotationMetadata(annName, Map.of()));
+                converted.add(new AnnotationMetadata(annName, Map.of()));
             }
-            annotations = List.copyOf(annotations);
+            annotations = List.copyOf(converted);
         }
 
-        // 使用 raw metadata 获取接口和父类关系(避免 ClassInfo.getInterfaces()/getSuperclass()
-        // 内部依赖 ScanResult 导致 NPE)
-        List<String> interfaceNames = raw.interfaces != null
-                ? raw.interfaces : List.of();
-
+        List<String> interfaceNames = raw.interfaces != null ? raw.interfaces : List.of();
         return new ClassMetadata(
-                ci.getName(), ci.getModifiers(),
-                raw.superName, // 直接使用 raw metadata 中的父类名
+                raw.name, raw.access,
+                raw.superName,
                 interfaceNames, fields, methods, annotations,
-                ci.getFullPath(), ci.isExternalClass()
+                raw.fullPath, false
         );
     }
 
-    private static ClassMetadata convertExternalToMetadata(ClassInfo ci) {
+    private static ClassMetadata externalMetadata(String name, int modifiers) {
         // 外部类只有基本信息,没有字段/方法/注解/关系细节
         return new ClassMetadata(
-                ci.getName(), ci.getModifiers(),
-                null, // 外部类的父类名无法从 ClassInfo 获取(需要 ScanResult)
+                name, modifiers,
+                null,
                 List.of(), List.of(), List.of(), List.of(),
-                ci.getFullPath(), true
+                null, true
         );
     }
 
@@ -166,6 +130,9 @@ public class ClassGraphClassScanService implements ClassScanService {
         }
         org.objectweb.asm.Type methodType = org.objectweb.asm.Type.getMethodType(descriptor);
         org.objectweb.asm.Type[] argTypes = methodType.getArgumentTypes();
+        if (argTypes.length == 0) {
+            return List.of();
+        }
         List<String> result = new ArrayList<>(argTypes.length);
         for (org.objectweb.asm.Type t : argTypes) {
             result.add(t.getInternalName());
@@ -202,10 +169,15 @@ public class ClassGraphClassScanService implements ClassScanService {
 
         long start = System.currentTimeMillis();
         int skippedFileCount = 0;
+        int scannedCount = 0;
+        Map<String, ClassMetadata> result = new LinkedHashMap<>();
 
-        // Phase 1: ASM 解析所有类,提取元数据
-        List<RawClassMetadata> rawMetadatas = new ArrayList<>();
+        // 单遍解析并直接转换为项目 DTO,避免 RawClassMetadata / ClassInfo / ClassMetadata
+        // 三套中间结构同时驻留内存;外部类按首次引用先登记占位,若后续扫描到同名类则覆盖.
         for (ClassIndexEntry entry : index.classes()) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new CancellationException("Class scan interrupted");
+            }
             String internalName = entry.internalName();
             if (classFilter != null && !classFilter.test(internalName)) {
                 continue;
@@ -215,57 +187,23 @@ public class ClassGraphClassScanService implements ClassScanService {
                 skippedFileCount++;
                 continue;
             }
-            RawClassMetadata raw = parseClassBytes(bytes, entry.fullPath());
+            RawClassMetadata raw = parseClassBytes(bytes, entry.fullPath(), options);
             if (raw == null) {
                 skippedFileCount++;
                 continue;
             }
-            rawMetadatas.add(raw);
-        }
+            scannedCount++;
+            result.put(raw.name, convertToMetadata(raw, options));
 
-        // Phase 2: 构建 ClassInfo 图(用于继承/接口/注解关系链接)
-        Map<String, ClassInfo> classInfoByName = new LinkedHashMap<>();
-        for (RawClassMetadata raw : rawMetadatas) {
-            ClassInfo ci = getOrCreateClassInfo(raw.name, raw.access, classInfoByName);
-            ci.setScannedClass(true);
-            ci.setExternalClass(false);
-            ci.setFullPath(raw.fullPath);
-            if (raw.sourceFile != null) {
-                ci.setSourceFile(raw.sourceFile);
+            for (String itfName : raw.interfaces) {
+                result.putIfAbsent(itfName, externalMetadata(itfName, Opcodes.ACC_INTERFACE));
             }
-        }
-
-        // Phase 3: 链接继承/接口关系
-        for (RawClassMetadata raw : rawMetadatas) {
-            ClassInfo ci = classInfoByName.get(raw.name);
-            if (ci == null) {
-                continue;
+            if (raw.superName != null && !"java/lang/Object".equals(raw.superName)) {
+                result.putIfAbsent(raw.superName, externalMetadata(raw.superName, 0));
             }
-            linkRelations(ci, raw, classInfoByName);
-        }
-
-        // Phase 4: 转换为项目 DTO(合并 ClassInfo 关系 + RawClassMetadata 字段/方法细节)
-        Map<String, ClassMetadata> result = new LinkedHashMap<>();
-        Map<String, RawClassMetadata> rawByName = new LinkedHashMap<>();
-        for (RawClassMetadata raw : rawMetadatas) {
-            rawByName.put(raw.name, raw);
-        }
-
-        for (ClassInfo ci : classInfoByName.values()) {
-            RawClassMetadata raw = rawByName.get(ci.getName());
-            ClassMetadata metadata;
-            if (raw != null) {
-                // 扫描到的类:从 RawClassMetadata 获取字段/方法/注解细节
-                metadata = convertToMetadata(ci, raw, options);
-            } else {
-                // 外部类(仅作为超类/接口被引用):只有基本信息
-                metadata = convertExternalToMetadata(ci);
-            }
-            result.put(ci.getName(), metadata);
         }
 
         long elapsed = System.currentTimeMillis() - start;
-        int scannedCount = rawMetadatas.size();
         int totalCount = result.size();
         int externalCount = totalCount - scannedCount;
 
@@ -316,11 +254,15 @@ public class ClassGraphClassScanService implements ClassScanService {
 
         final List<String> interfaces = new ArrayList<>();
 
-        final List<String> annotations = new ArrayList<>();
+        final List<String> annotations;
 
-        final List<RawFieldData> fieldMetas = new ArrayList<>();
+        final List<RawFieldData> fieldMetas;
 
-        final List<RawMethodData> methodMetas = new ArrayList<>();
+        final List<RawMethodData> methodMetas;
+
+        final boolean collectFields;
+
+        final boolean collectMethods;
 
         String name;
 
@@ -330,8 +272,13 @@ public class ClassGraphClassScanService implements ClassScanService {
 
         String sourceFile;
 
-        RawVisitor() {
+        RawVisitor(boolean collectFields, boolean collectMethods, boolean collectAnnotations) {
             super(Opcodes.ASM9);
+            this.collectFields = collectFields;
+            this.collectMethods = collectMethods;
+            this.annotations = collectAnnotations ? new ArrayList<>() : null;
+            this.fieldMetas = collectFields ? new ArrayList<>() : null;
+            this.methodMetas = collectMethods ? new ArrayList<>() : null;
         }
 
         @Override
@@ -352,6 +299,9 @@ public class ClassGraphClassScanService implements ClassScanService {
 
         @Override
         public org.objectweb.asm.AnnotationVisitor visitAnnotation(String desc, boolean visible) {
+            if (annotations == null) {
+                return null;
+            }
             org.objectweb.asm.Type t = org.objectweb.asm.Type.getType(desc);
             String n = t.getInternalName();
             if (n != null && !n.isBlank()) {
@@ -364,7 +314,9 @@ public class ClassGraphClassScanService implements ClassScanService {
         public org.objectweb.asm.FieldVisitor visitField(int access, String name,
                                                          String desc, String sig,
                                                          Object value) {
-            fieldMetas.add(new RawFieldData(name, desc, sig, access, value));
+            if (fieldMetas != null) {
+                fieldMetas.add(new RawFieldData(name, desc, sig, access, value));
+            }
             return null;
         }
 
@@ -372,7 +324,9 @@ public class ClassGraphClassScanService implements ClassScanService {
         public org.objectweb.asm.MethodVisitor visitMethod(int access, String name,
                                                            String desc, String sig,
                                                            String[] exceptions) {
-            methodMetas.add(new RawMethodData(name, desc, sig, access));
+            if (methodMetas != null) {
+                methodMetas.add(new RawMethodData(name, desc, sig, access));
+            }
             return null;
         }
     }

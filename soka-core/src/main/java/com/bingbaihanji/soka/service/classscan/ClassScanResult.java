@@ -15,14 +15,17 @@ public final class ClassScanResult {
 
     private final Map<String, ClassMetadata> classes;
 
+    private final List<ClassMetadata> allClasses;
+
     private final ScanStatistics statistics;
 
     public ClassScanResult(Map<String, ClassMetadata> classes, ScanStatistics statistics) {
         this.classes = Collections.unmodifiableMap(
                 new LinkedHashMap<>(classes != null ? classes : Map.of())
         );
+        this.allClasses = List.copyOf(this.classes.values());
         this.statistics = statistics != null ? statistics
-                : new ScanStatistics(classes != null ? classes.size() : 0, 0, 0, 0, 0);
+                : new ScanStatistics(this.classes.size(), 0, 0, 0, 0);
     }
 
     public ClassScanResult(Map<String, ClassMetadata> classes) {
@@ -46,7 +49,7 @@ public final class ClassScanResult {
     }
 
     public List<ClassMetadata> getAllClasses() {
-        return List.copyOf(classes.values());
+        return allClasses;
     }
 
     public int size() {
