@@ -1,6 +1,12 @@
 target/
 /bin/
 /fxdecomplie/
+/soka/
+/soka-core/soka/
+/soka-ui/soka/
+/plugin-soka/*/soka/
+/soka-plugin/soka/
+/soka-api/soka/
 /dependency-reduced-pom.xml
 !.mvn/wrapper/maven-wrapper.jar
 !**/src/main/**/target/
