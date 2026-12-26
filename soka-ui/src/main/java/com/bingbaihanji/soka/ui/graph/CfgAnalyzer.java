@@ -119,8 +119,18 @@ public final class CfgAnalyzer {
     /** 从工作区选中的原始 DEX 构图, 不依赖 JVM 转换结果. */
     public static Graph analyzeDex(Workspace workspace, String owner, String name, String descriptor)
             throws IOException {
-        var flow = DexDisassembly.method(workspace, owner, name, actual -> matches(descriptor, actual))
+        return analyzeDex(owner, name, dexMethod(workspace, owner, name, descriptor));
+    }
+
+    /** 同一份指令快照同时用于源码映射和构图, 避免再次解码 DEX. */
+    public static MethodFlow dexMethod(Workspace workspace, String owner, String name, String descriptor)
+            throws IOException {
+        return DexDisassembly.method(workspace, owner, name, actual -> matches(descriptor, actual))
                 .orElseThrow(() -> new UnavailableException(Problem.NOT_FOUND));
+    }
+
+    /** 使用已解码的原始指令生成控制流图. */
+    public static Graph analyzeDex(String owner, String name, MethodFlow flow) {
         return build(ClassNameUtil.normalizeInternalName(owner), name, flow, true);
     }
 

@@ -2,10 +2,13 @@ package com.bingbaihanji.soka.controller;
 
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.soka.api.util.ClassNameUtil;
+import com.bingbaihanji.soka.config.DecompilerOptions;
 import com.bingbaihanji.soka.decompiler.DecompilerFactory;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
+import com.bingbaihanji.soka.rename.RenameService;
+import com.bingbaihanji.soka.service.decompile.DecompilerRunner;
 import com.bingbaihanji.soka.service.navigation.JavaSymbolResolver;
 import com.bingbaihanji.soka.service.task.BackgroundTasks;
 import com.bingbaihanji.soka.ui.code.CodeEditorTab;
@@ -13,6 +16,8 @@ import com.bingbaihanji.soka.ui.code.CodeViewContext;
 import com.bingbaihanji.soka.ui.code.CodeViewPanel;
 import com.bingbaihanji.soka.ui.code.SmaliContentPanel;
 import com.bingbaihanji.soka.ui.graph.CfgAnalyzer;
+import com.bingbaihanji.soka.ui.graph.CfgSourceMap;
+import com.bingbaihanji.soka.ui.graph.DexCfgNavigation;
 import com.bingbaihanji.soka.ui.graph.GraphDialog;
 import com.bingbaihanji.soka.ui.graph.GraphService;
 import com.bingbaihanji.soka.ui.inheritance.InheritanceService;
@@ -31,6 +36,7 @@ import org.slf4j.LoggerFactory;
 
 import java.lang.ref.WeakReference;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -221,51 +227,47 @@ public final class EngineController {
             dialog.showMessage(I18nUtil.getString("cfg.outside"));
             return;
         }
-        String source = raw == null ? area.getText() : null;
+        var sourceArea = raw == null ? area : view.getSourceCodeArea();
+        String source = sourceArea == null ? "" : sourceArea.getText();
+        long revision = view == null ? -1 : view.sourceRevision();
         String unresolved = dex ? "cfg.dexUnresolved" : "cfg.unresolved";
         var work = BackgroundTasks.run("CFG", () -> {
             try {
-                String ownerName = ClassNameUtil.normalizeInternalName(context.classInternalName());
-                JavaSymbolResolver.Symbol method;
                 var index = context.workspaceIndex();
-                if (raw != null) {
-                    method = new JavaSymbolResolver.Symbol(ownerName, raw.name(), raw.descriptor());
-                } else {
+                if (raw == null) {
                     var current = owner.searchController().awaitWorkspaceIndex(context.workspace());
                     if (current != WorkspaceIndex.EMPTY || index == null) {
                         index = current;
                     }
-                    var target = JavaSymbolResolver.enclosingMethod(source, index, position.index() + 1,
-                            position.offset(), context.workspaceHash());
-                    if (target == null || target.symbol() == null) {
-                        cfgMessage(dialog, target != null && target.local() == null ? "cfg.outside" : unresolved);
+                }
+                if (dex) {
+                    var symbol = raw == null ? null : new JavaSymbolResolver.Symbol(
+                            ClassNameUtil.normalizeInternalName(context.classInternalName()),
+                            raw.name(), raw.descriptor());
+                    showDexCfg(context, dialog, origin, source, revision, index, position, symbol);
+                    return;
+                }
+                var target = JavaSymbolResolver.enclosingMethod(source, index, position.index() + 1,
+                        position.offset(), context.workspaceHash());
+                if (target == null || target.symbol() == null) {
+                    cfgMessage(dialog, target != null && target.local() == null ? "cfg.outside" : unresolved);
+                    return;
+                }
+                var method = target.symbol();
+                byte[] bytes = owner.classBytesForContext(context);
+                boolean sameClass = bytes != null && bytes.length > 0
+                        && method.owner().equals(new ClassReader(bytes).getClassName());
+                if (!sameClass) {
+                    bytes = index.getClassBytes(method.owner());
+                    if (bytes == null || !method.owner().equals(new ClassReader(bytes).getClassName())) {
+                        cfgMessage(dialog, unresolved);
                         return;
                     }
-                    method = target.symbol();
                 }
                 if (Thread.currentThread().isInterrupted()) {
                     return;
                 }
-                boolean sameClass;
-                CfgAnalyzer.Graph graph;
-                if (dex) {
-                    sameClass = method.owner().equals(ownerName);
-                    graph = CfgAnalyzer.analyzeDex(context.workspace(), method.owner(), method.name(),
-                            method.descriptor());
-                } else {
-                    byte[] bytes = owner.classBytesForContext(context);
-                    sameClass = bytes != null && bytes.length > 0
-                            && method.owner().equals(new ClassReader(bytes).getClassName());
-                    // 外层页可能内联了成员类或匿名类. 不对外层的同名方法构图.
-                    if (!sameClass) {
-                        bytes = index.getClassBytes(method.owner());
-                        if (bytes == null || !method.owner().equals(new ClassReader(bytes).getClassName())) {
-                            cfgMessage(dialog, unresolved);
-                            return;
-                        }
-                    }
-                    graph = CfgAnalyzer.analyze(bytes, method.name(), method.descriptor());
-                }
+                var graph = CfgAnalyzer.analyze(bytes, method.name(), method.descriptor());
                 String key = method.name() + graph.descriptor();
                 showCfgResult(dialog, graph, method.owner(), key, sameClass, origin, new WeakReference<>(context));
             } catch (CfgAnalyzer.UnavailableException e) {
@@ -281,6 +283,53 @@ public final class EngineController {
             }
         }, rejected -> cfgMessage(dialog, "graph.busy"));
         dialog.setOnHidden(e -> BackgroundTasks.cancel(work));
+    }
+
+    // 源码入口按光标确定方法, Smali 入口始终以原始签名为准, 不要求 Java 语义分析成功.
+    private void showDexCfg(CodeViewContext context, GraphDialog dialog, WeakReference<CodeViewPanel> origin,
+                            String source, long revision, WorkspaceIndex index, TextPos position,
+                            JavaSymbolResolver.Symbol raw) throws java.io.IOException {
+        var java = JavaSymbolResolver.flowSource(source, index, position.index() + 1, position.offset(),
+                context.workspaceHash(), raw);
+        var target = java.target();
+        if (raw == null && (target == null || target.symbol() == null)) {
+            cfgMessage(dialog, target != null && target.local() == null ? "cfg.outside" : "cfg.dexUnresolved");
+            return;
+        }
+        var method = raw != null ? raw : target.symbol();
+        if (Thread.currentThread().isInterrupted()) {
+            return;
+        }
+        String path = context.classInternalName();
+        String ownerName = ClassNameUtil.normalizeInternalName(path);
+        var flow = CfgAnalyzer.dexMethod(context.workspace(), method.owner(), method.name(), method.descriptor());
+        var graph = CfgAnalyzer.analyzeDex(method.owner(), method.name(), flow);
+        String key = method.name() + graph.descriptor();
+        var links = new CfgSourceMap(graph);
+        if (!source.isBlank() && !DecompilerRunner.isFailureOutput(source)) {
+            try {
+                var engine = context.openFile().engine();
+                var options = DecompilerOptions.forEngine(owner.config(), engine);
+                DecompilerRunner.dexSourceMap(context.workspace(), path, engine, options).ifPresent(map -> {
+                    String generated = RenameService.applyRenames(map.source(), context.workspaceHash(), ownerName);
+                    links.addPositions(flow, method.owner(), key, source, generated, map.positions());
+                });
+            } catch (RuntimeException | LinkageError ex) {
+                log.debug("忽略不可用的引擎位置: {}", path, ex);
+            }
+            links.addStructure(flow, java);
+        }
+        var request = new WeakReference<>(context);
+        boolean sameClass = ownerName.equals(method.owner());
+        Platform.runLater(() -> {
+            if (!dialog.isShowing()) {
+                return;
+            }
+            dialog.setTitle("CFG - " + method.owner().replace('/', '.') + "." + key);
+            var navigation = new DexCfgNavigation(dialog, graph, key, links, origin, request, revision,
+                    sameClass ? null : (panel, ready) -> showNestedSmali(panel, method.owner(), ready));
+            navigation.show(raw != null, position.index());
+        });
     }
 
     // 图可以独立于标签存在, 不通过回调长期保留工作区和编辑器.
@@ -302,16 +351,14 @@ public final class EngineController {
                 }
                 if (sameClass) {
                     panel.getDeck().showInstructions(key, range.start(), range.end());
-                } else if (graph.dex()) {
-                    showNestedSmali(panel, context, className, key, range);
                 }
             });
         });
     }
 
     // 反编译源码可能内联匿名类. 在来源分屏打开真正拥有该方法的类, 不向外层类套用其行号.
-    private void showNestedSmali(CodeViewPanel panel, CodeViewContext context, String className, String key,
-                                 CfgAnalyzer.Range range) {
+    private void showNestedSmali(CodeViewPanel panel, String className, Consumer<CodeViewPanel> ready) {
+        var context = panel.getContextMenuContext();
         var workspace = context.workspace();
         if (workspace.isClosed()) {
             return;
@@ -327,7 +374,7 @@ public final class EngineController {
                         owner.lineNumbersEnabled(), tab -> {
                             if (tab.isSelected() && tab.getTabPane() == pane && !workspace.isClosed()
                                     && path.equals(tab.getOpenFile().fullPath())) {
-                                tab.getCodeViewPanel().getDeck().showInstructions(key, range.start(), range.end());
+                                ready.accept(tab.getCodeViewPanel());
                             }
                         });
             }

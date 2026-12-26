@@ -168,10 +168,25 @@ public final class JavaSymbolResolver {
         return analyze(source, index, line, column, null, workspaceHash, null, true);
     }
 
+    /** 从 Java 光标或 Smali 的原始方法签名解析当前方法及语句, 只运行一次 javac. */
+    public static JavaFlowSource flowSource(String source, WorkspaceIndex index, int line, int column,
+                                             String workspaceHash, Symbol wanted) {
+        var points = new ArrayList<JavaFlowSource.Point>();
+        var target = analyze(source, index, line, column, wanted, workspaceHash, null, wanted == null, points);
+        return new JavaFlowSource(target, List.copyOf(points));
+    }
+
     /** 每次请求独占编译上下文, 不跨工作区保留符号或字节码. */
     private static Target analyze(String source, WorkspaceIndex index, int line, int column,
                                   Symbol wanted, String workspaceHash, UsageResult.Site site,
                                   boolean enclosing) {
+        return analyze(source, index, line, column, wanted, workspaceHash, site, enclosing, null);
+    }
+
+    // 只为 CFG 收集目标方法的语句位置, 普通导航不创建额外列表.
+    private static Target analyze(String source, WorkspaceIndex index, int line, int column,
+                                  Symbol wanted, String workspaceHash, UsageResult.Site site,
+                                  boolean enclosing, List<JavaFlowSource.Point> points) {
         if (source == null || source.isBlank() || Thread.currentThread().isInterrupted()) {
             return null;
         }
@@ -208,6 +223,19 @@ public final class JavaSymbolResolver {
                 }
                 task.analyze();
                 var scanner = new Scanner(task, unit, masked, offset, wanted, names);
+                if (points != null) {
+                    Target target;
+                    if (enclosing) {
+                        target = scanner.enclosingMethod();
+                    } else {
+                        scanner.scan(unit, null);
+                        target = scanner.result();
+                    }
+                    if (target != null && target.local() != null && scanner.matchPath != null) {
+                        JavaFlowSource.collect(unit, scanner.trees, scanner.matchPath.getLeaf(), points);
+                    }
+                    return target;
+                }
                 if (enclosing) {
                     return scanner.enclosingMethod();
                 }

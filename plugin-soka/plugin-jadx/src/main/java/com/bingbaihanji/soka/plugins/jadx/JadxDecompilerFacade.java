@@ -1,6 +1,7 @@
 package com.bingbaihanji.soka.plugins.jadx;
 
 import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
+import jadx.api.ICodeInfo;
 import jadx.api.JadxArgs;
 import jadx.api.JavaClass;
 import jadx.core.dex.attributes.AType;
@@ -10,6 +11,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * Soka 到jadx 内核的稳定边界 
@@ -78,6 +80,12 @@ public final class JadxDecompilerFacade {
 
     // 原生输入只解析包含目标类的 DEX, 不读转换后的 class.
     private JadxDecompilerResult decompileResult(JadxDecompilerRequest request, DexDecompiler.Input dex) {
+        return decompileResult(request, dex, null);
+    }
+
+    // 可选的元数据读取在关闭 JADX 前完成. 只读定位请求不得回写项目重命名.
+    JadxDecompilerResult decompileResult(JadxDecompilerRequest request, DexDecompiler.Input dex,
+                                         Consumer<ICodeInfo> positions) {
         long start = System.currentTimeMillis();
         String typeName = request == null ? "" : request.typeName();
         try {
@@ -120,7 +128,9 @@ public final class JadxDecompilerFacade {
                             new JadxDiagnostic(JadxResultStatus.PARTIAL, "errors in target class",
                                     inputPlan.targetType(), elapsed));
                 }
-                if (args.isDeobfuscationOn()) {
+                if (positions != null) {
+                    positions.accept(targetClass.getCodeInfo());
+                } else if (args.isDeobfuscationOn()) {
                     JadxProjectRenameSynchronizer.syncDeobfAliases(
                             request.context().workspaceHash(), classes);
                 }

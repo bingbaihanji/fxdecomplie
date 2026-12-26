@@ -189,6 +189,7 @@ final class DotGraphRenderer {
         for (LayoutNode ln : layout.values()) {
             var box = createNodeView(ln);
             if (cfg) {
+                box.getStyleClass().add("cfg-block");
                 box.setId("cfg-" + ln.node().id());
                 box.setCursor(Cursor.HAND);
                 box.setOnMouseClicked(event -> {

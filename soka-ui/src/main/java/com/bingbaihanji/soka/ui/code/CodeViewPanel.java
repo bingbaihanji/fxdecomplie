@@ -22,6 +22,14 @@ public class CodeViewPanel extends VBox {
 
     private final CodeContentDeck deck;
 
+    // 即使上下文未替换, 增删注释也可能改变 Java 行号.
+    private long sourceRevision;
+
+    /** 当前显示源码的版本号, 供异步定位校验. */
+    public long sourceRevision() {
+        return sourceRevision;
+    }
+
     private final EditorSearchBar searchBar;
 
     private final CheckBox splitToggle;
@@ -267,6 +275,7 @@ public class CodeViewPanel extends VBox {
      * @param sourcePanel 已应用主题的新 SourcePanel
      */
     public void replaceSourcePanel(String newSource, SourceContentPanel sourcePanel) {
+        sourceRevision++;
         deck.replaceSourcePanel(newSource, sourcePanel);
         bindSearchBar();
         installContextMenuOnCurrentSource();
@@ -278,6 +287,7 @@ public class CodeViewPanel extends VBox {
      * @param newSource 新的反编译源码文本
      */
     public void refreshWithNewSource(String newSource) {
+        sourceRevision++;
         deck.updateSource(newSource);
         bindSearchBar();
         installContextMenuOnCurrentSource();
@@ -285,6 +295,7 @@ public class CodeViewPanel extends VBox {
 
     /** 只刷新 Code 视图显示文本 */
     public void refreshDisplayedSource(String displaySource) {
+        sourceRevision++;
         deck.updateDisplayedSource(displaySource);
         bindSearchBar();
         installContextMenuOnCurrentSource();

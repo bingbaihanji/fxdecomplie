@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.Future;
@@ -296,6 +297,33 @@ public final class DecompilerRunner {
     /** 兼容仅持有展示文本的调用方 */
     public static boolean isFailureOutput(String source) {
         return DecompileOutcome.classify(source, null).isFailure();
+    }
+
+    /** 位置查询不读取转换后的 class, 不触发引擎回退, 失败时仍可使用原始 Smali. */
+    public static Optional<DexDecompiler.SourceMap> dexSourceMap(Workspace workspace, String path,
+                                                               DecompilerTypeEnum engine, Map<String, String> options) {
+        Future<Optional<DexDecompiler.SourceMap>> work = null;
+        try {
+            if (!ClassSourceService.usesDex(workspace, engine)) {
+                return Optional.empty();
+            }
+            var input = workspace.dexInput(path).orElseThrow();
+            var context = DecompilerContext.withOptions(options, CommentScope.workspaceHash(workspace));
+            work = executor.submit(() -> {
+                var plugin = (DexDecompiler) DecompilerFactory.getDecompiler(engine);
+                return plugin.sourceMap(path, input, context);
+            });
+            return work.get(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception | LinkageError e) {
+            log.debug("DEX 源码位置不可用: {}", path, e);
+        } finally {
+            if (work != null && !work.isDone()) {
+                work.cancel(true);
+            }
+        }
+        return Optional.empty();
     }
 
     // 原生失败时普通浏览可尝试转换后的 class. 严格对比与取消请求均禁止切换输入.

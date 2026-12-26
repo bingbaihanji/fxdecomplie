@@ -33,6 +33,7 @@ import javax.imageio.ImageIO;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
 
@@ -100,6 +101,9 @@ public class GraphDialog extends Dialog<Void> {
 
     // 完整 CFG 画布, 不包含滚动条和指令列表.
     private Node cfgCanvas;
+    private HBox cfgHeader;
+    private ListView<String> cfgListing;
+    private ScrollPane cfgScroll;
     private Button exportPng;
 
     /**
@@ -306,6 +310,7 @@ public class GraphDialog extends Dialog<Void> {
     private Node cfgView(DotGraphParser.DotGraph parsed, CfgAnalyzer.Graph graph,
                          Consumer<CfgAnalyzer.Range> navigate) {
         var listing = new ListView<String>();
+        cfgListing = listing;
         listing.setId("cfg-instructions");
         listing.setStyle(DOT_STYLE + "-fx-selection-bar-non-focused:#31597a;");
         listing.setFixedCellSize(22);
@@ -322,15 +327,70 @@ public class GraphDialog extends Dialog<Void> {
         });
         if (canvas instanceof ScrollPane scroll) {
             cfgCanvas = scroll.getContent();
+            cfgScroll = scroll;
             exportPng.setVisible(true);
         }
-        var header = new Label(I18nUtil.getString(graph.dex() ? "tab.smali" : "tab.jvmInstructions"));
-        var details = new VBox(4, header, listing);
+        var header = new Label(I18nUtil.getString(graph.dex() ? "cfg.instructions" : "tab.jvmInstructions"));
+        cfgHeader = new HBox(12, header);
+        cfgHeader.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
+        var details = new VBox(4, cfgHeader, listing);
         VBox.setVgrow(listing, Priority.ALWAYS);
         var split = new SplitPane(canvas, details);
         split.setOrientation(Orientation.VERTICAL);
         split.setDividerPositions(0.72);
         return split;
+    }
+
+    // Android 定位控件仅挂载到 CFG 视图, 不影响普通图和导出画布.
+    void installNavigation(Node controls) {
+        if (cfgCanvas != null) {
+            cfgHeader.getChildren().add(controls);
+        }
+    }
+
+    // 从编辑器反查时只更新图和列表, 不再触发正向跳转.
+    void revealBlocks(CfgAnalyzer.Graph graph, List<CfgAnalyzer.Range> matches) {
+        if (cfgCanvas == null || !isShowing()) {
+            return;
+        }
+        if (currentGraphView != null && !contentStack.getChildren().contains(currentGraphView)) {
+            toggleView();
+        }
+        cfgListing.getSelectionModel().clearSelection();
+        for (var range : matches) {
+            cfgListing.getSelectionModel().selectRange(range.start(), range.end());
+        }
+        if (!matches.isEmpty()) {
+            cfgListing.scrollTo(matches.getFirst().start());
+        }
+        for (Node box : cfgCanvas.lookupAll(".cfg-block")) {
+            var range = graph.blocks().get(box.getId().substring("cfg-".length()));
+            if (range != null) {
+                box.setEffect(matches.contains(range) ? new javafx.scene.effect.DropShadow(12,
+                        javafx.scene.paint.Color.web("#70c5ff")) : null);
+                if (!matches.isEmpty() && range.equals(matches.getFirst())) {
+                    Platform.runLater(() -> centerBlock(box));
+                }
+            }
+        }
+    }
+
+    // 通过场景坐标换算到缩放后的画布, 让当前块在可视范围内居中.
+    private void centerBlock(Node box) {
+        if (cfgCanvas == null || box.getScene() == null || !isShowing()) {
+            return;
+        }
+        var location = cfgCanvas.sceneToLocal(box.localToScene(box.getBoundsInLocal()));
+        var viewport = cfgScroll.getViewportBounds();
+        var content = cfgCanvas.getLayoutBounds();
+        if (content.getHeight() > viewport.getHeight()) {
+            cfgScroll.setVvalue(Math.clamp((location.getCenterY() - viewport.getHeight() / 2)
+                    / (content.getHeight() - viewport.getHeight()), 0, 1));
+        }
+        if (content.getWidth() > viewport.getWidth()) {
+            cfgScroll.setHvalue(Math.clamp((location.getCenterX() - viewport.getWidth() / 2)
+                    / (content.getWidth() - viewport.getWidth()), 0, 1));
+        }
     }
 
     // 使用已展示的 DOT 快照, 选择文件后异步写盘.
@@ -433,6 +493,9 @@ public class GraphDialog extends Dialog<Void> {
             dotArea.setEditable(false);
         }
         cfgCanvas = null;
+        cfgListing = null;
+        cfgScroll = null;
+        cfgHeader = null;
         exportPng.setVisible(false);
         dotArea.setWrapText(wrap);
         dotArea.setStyle(DOT_STYLE);

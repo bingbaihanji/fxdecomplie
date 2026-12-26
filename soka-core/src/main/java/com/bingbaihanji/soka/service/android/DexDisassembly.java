@@ -11,6 +11,7 @@ import com.googlecode.d2j.DexLabel;
 import com.googlecode.d2j.Method;
 import com.googlecode.d2j.node.DexClassNode;
 import com.googlecode.d2j.node.DexCodeNode;
+import com.googlecode.d2j.node.DexDebugNode.DexDebugOpNode.LineNumber;
 import com.googlecode.d2j.node.DexMethodNode;
 import com.googlecode.d2j.node.insn.DexLabelStmtNode;
 import com.googlecode.d2j.node.insn.DexStmtNode;
@@ -115,34 +116,61 @@ public final class DexDisassembly {
             return Optional.of(new MethodFlow(descriptor, List.of(), Map.of(), List.of()));
         }
         // 仅输出所选方法的操作数, 控制转移始终来自指令节点, 不解析 Smali 文本.
-        var listing = dump(type, selected);
-        return Optional.of(flow(selected.codeNode, descriptor, listing.lines().get(name + descriptor),
-                listing.text().lines().toList()));
+        return Optional.of(flow(type, selected));
     }
 
     // 标签指向下一条真实指令. packed/sparse 数据表和数组数据不是可执行的节点.
-    private static MethodFlow flow(DexCodeNode code, String descriptor, int[] rows, List<String> text)
-            throws IOException {
+    private static MethodFlow flow(DexClassNode type, DexMethodNode method) throws IOException {
+        var code = method.codeNode;
+        String descriptor = method.method.getDesc();
+        var offsets = new HashMap<Integer, Integer>();
+        var debugLines = new HashMap<DexLabel, Integer>();
+        if (code.debugNode != null && code.debugNode.debugNodes != null) {
+            for (var debug : code.debugNode.debugNodes) {
+                if (debug instanceof LineNumber line) {
+                    debugLines.put(line.label, line.line);
+                }
+            }
+        }
+        var lineStarts = new HashMap<Integer, Integer>();
         var labels = new HashMap<DexLabel, Integer>();
         var statements = new ArrayList<DexStmtNode>();
         for (var stmt : code.stmts) {
             if (stmt instanceof DexLabelStmtNode label) {
-                labels.put(label.label, statements.size());
+                int index = statements.size();
+                labels.put(label.label, index);
+                if (debugLines.containsKey(label.label)) {
+                    lineStarts.put(index, debugLines.get(label.label));
+                }
+                // d2j 在反汇编前以 L<十六进制代码单元偏移> 表示原始标签. 用它校正跳过的数据段和死代码.
+                String raw = label.label.toString();
+                if (label.label.displayName == null && raw.startsWith("L") && raw.length() > 1 && raw.length() <= 9
+                        && raw.chars().skip(1).allMatch(c -> Character.digit(c, 16) >= 0)) {
+                    offsets.put(index, Integer.parseUnsignedInt(raw, 1, raw.length(), 16));
+                }
             } else {
                 statements.add(stmt);
             }
         }
+        var listing = dump(type, method);
+        var rows = listing.lines().get(method.method.getName() + descriptor);
+        var text = listing.text().lines().toList();
         if (rows == null || rows.length != statements.size()) {
             throw new IOException("Smali 指令行数不匹配");
         }
         var instructions = new ArrayList<Instruction>(rows.length);
         var transfers = new HashMap<Integer, List<Target>>();
+        int offset = 0;
+        int debugLine = -1;
         for (int i = 0; i < rows.length; i++) {
             var stmt = statements.get(i);
             if (stmt.op == Op.BAD_OP || rows[i] < 0 || rows[i] >= text.size()) {
                 throw new IOException("无效 DEX 指令: " + i);
             }
-            instructions.add(new Instruction(stmt.op.displayName, text.get(rows[i]).strip()));
+            offset = offsets.getOrDefault(i, offset);
+            debugLine = lineStarts.getOrDefault(i, debugLine);
+            instructions.add(new Instruction(stmt.op.displayName, text.get(rows[i]).strip(), offset, debugLine));
+            offset += stmt.op.format.size;
             if (stmt instanceof JumpStmtNode jump) {
                 transfers.put(i, MethodFlow.jump(i, target(labels, jump.label), jump.op.canContinue()));
             } else if (stmt instanceof PackedSwitchStmtNode table) {
@@ -159,9 +187,9 @@ public final class DexDisassembly {
         if (code.tryStmts != null) {
             for (var region : code.tryStmts) {
                 for (int i = 0; i < region.handler.length; i++) {
-                    String type = region.type[i] == null ? null : DexClassProvider.internalName(region.type[i]);
+                    String exception = region.type[i] == null ? null : DexClassProvider.internalName(region.type[i]);
                     handlers.add(new Handler(target(labels, region.start), target(labels, region.end),
-                            target(labels, region.handler[i]), type));
+                            target(labels, region.handler[i]), exception));
                 }
             }
         }

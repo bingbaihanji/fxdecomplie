@@ -4,8 +4,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.StringJoiner;
 import java.util.function.IntUnaryOperator;
+import java.util.stream.Collectors;
 
 /** 方法内的原始指令与控制转移. 位置统一为可执行指令序号, 不使用源码行或字节偏移. */
 public record MethodFlow(String descriptor, List<Instruction> instructions,
@@ -17,11 +17,26 @@ public record MethodFlow(String descriptor, List<Instruction> instructions,
         handlers = List.copyOf(handlers);
     }
 
-    /** 原始助记符与带操作数的显示文本. */
-    public record Instruction(String opcode, String text) { }
+    /** 原始指令和显示文本. DEX 偏移以 16 位代码单元计, 原始调试行未知时为 -1. */
+    public record Instruction(String opcode, String text, int dexOffset, int debugLine) {
+        /** JVM 指令没有 DEX 代码单元地址. */
+        public Instruction(String opcode, String text) {
+            this(opcode, text, -1, -1);
+        }
+    }
 
     /** 跳转的目标指令和分支说明. */
-    public record Target(int index, String label) { }
+    public record Target(int index, String label, List<Integer> cases, boolean fallback) {
+        /** 保持分支键与图快照一致. */
+        public Target {
+            cases = List.copyOf(cases);
+        }
+
+        /** 普通跳转不含 switch 键. */
+        public Target(int index, String label) {
+            this(index, label, List.of(), false);
+        }
+    }
 
     /** 异常保护范围为 [start,end), handler 指向处理器首条指令. */
     public record Handler(int start, int end, int handler, String type) { }
@@ -34,14 +49,17 @@ public record MethodFlow(String descriptor, List<Instruction> instructions,
 
     /** 合并指向同一指令的分支, 保留每个键值和默认目标. */
     public static List<Target> cases(int count, IntUnaryOperator key, IntUnaryOperator target, int fallback) {
-        var groups = new LinkedHashMap<Integer, StringJoiner>();
+        var groups = new LinkedHashMap<Integer, List<Integer>>();
         for (int i = 0; i < count; i++) {
-            groups.computeIfAbsent(target.applyAsInt(i), _ -> new StringJoiner(", ", "case ", ""))
-                    .add(Integer.toString(key.applyAsInt(i)));
+            groups.computeIfAbsent(target.applyAsInt(i), _ -> new ArrayList<>()).add(key.applyAsInt(i));
         }
-        groups.computeIfAbsent(fallback, _ -> new StringJoiner(", ")).add("default");
+        groups.putIfAbsent(fallback, List.of());
         var result = new ArrayList<Target>(groups.size());
-        groups.forEach((index, label) -> result.add(new Target(index, label.toString())));
+        groups.forEach((index, keys) -> {
+            String text = keys.isEmpty() ? "default" : keys.stream().map(String::valueOf)
+                    .collect(Collectors.joining(", ", "case ", index == fallback ? ", default" : ""));
+            result.add(new Target(index, text, keys, index == fallback));
+        });
         return List.copyOf(result);
     }
 }

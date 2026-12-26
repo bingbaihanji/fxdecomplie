@@ -137,6 +137,12 @@ public class SmaliContentPanel extends AbstractCodeContentPanel {
         return null;
     }
 
+    /** 仅真实指令行可反查, 标签, 调试行和数据表不就近吸附到其他指令. */
+    public int instructionAt(String method, int row) {
+        int[] rows = lines.get(method);
+        return rows == null ? -1 : java.util.Arrays.binarySearch(rows, row);
+    }
+
     // 精确选中目标基本块, 反向选择使光标和滚动位置停在入口.
     void selectInstructions(String method, int start, int end) {
         int[] rows = lines.get(method);
