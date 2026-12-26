@@ -162,7 +162,16 @@ public final class SplitEditorPane extends StackPane {
                     }
                 }
                 if (change.wasRemoved()) {
-                    Platform.runLater(() -> checkCollapseCell(pane));
+                    var removed = List.copyOf(change.getRemoved());
+                    Platform.runLater(() -> {
+                        // 拖到其它分屏或窗口时会先 remove 再 add, 只释放未被重新挂载的编辑器.
+                        for (Tab tab : removed) {
+                            if (tab instanceof CodeEditorTab editor && tab.getTabPane() == null) {
+                                editor.getCodeViewPanel().dispose();
+                            }
+                        }
+                        checkCollapseCell(pane);
+                    });
                 }
             }
         });

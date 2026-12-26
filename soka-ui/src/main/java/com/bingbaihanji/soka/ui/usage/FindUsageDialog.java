@@ -62,6 +62,12 @@ public final class FindUsageDialog {
      */
     public static void show(Window owner, WorkspaceIndex index, JumpCallback onJump,
                             String initialQuery) {
+        showSites(owner, index, hit -> onJump.jump(hit.sourcePath(), hit.lineNumber()), initialQuery);
+    }
+
+    /** 保留原始调用点, 由目标编辑器在反编译完成后解析位置. */
+    public static void showSites(Window owner, WorkspaceIndex index, java.util.function.Consumer<UsageResult> onJump,
+                                 String initialQuery) {
         Stage dialog = new Stage();
         dialog.initOwner(owner);
         dialog.initStyle(StageStyle.UTILITY);
@@ -89,7 +95,8 @@ public final class FindUsageDialog {
                 } else {
                     setText(result.sourcePath().isBlank()
                             ? result.displayText()
-                            : result.sourcePath() + ":" + result.lineNumber()
+                            : result.sourcePath() + (result.site() != null && result.site().bytecodeLine() > 0
+                            ? "  [LineNumberTable: " + result.site().bytecodeLine() + "]" : "")
                             + "  " + result.displayText());
                 }
             }
@@ -142,7 +149,7 @@ public final class FindUsageDialog {
                 if (selected != null && selected.isLeaf() && selected.getValue() != null
                         && !selected.getValue().sourcePath().isBlank()) {
                     UsageResult result = selected.getValue();
-                    onJump.jump(result.sourcePath(), result.lineNumber());
+                    onJump.accept(result);
                 }
             }
         });

@@ -43,6 +43,16 @@ public interface CodeActionHandler {
         goToDeclaration(context, line, token, column);
     }
 
+    /** 从事件源确定实际窗口. 默认实现保持原有编辑器回调兼容. */
+    default void navigateFrom(javafx.scene.Node source, CodeViewContext context, int line, String token,
+                              int column, boolean implementation) {
+        if (implementation) {
+            goToImplementation(context, line, token, column);
+        } else {
+            goToDeclaration(context, line, token, column);
+        }
+    }
+
     /** 打开指定类的指定行 */
     void openClass(String fullPath, int line);
 

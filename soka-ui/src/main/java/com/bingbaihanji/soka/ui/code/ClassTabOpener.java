@@ -261,7 +261,8 @@ public final class ClassTabOpener {
     /** 现有标签立即定位, 加载中标签只保留最后一次定位请求. */
     public void openClassAt(FileTreeNode node, Workspace workspace, TabPane pane, DecompilerTypeEnum engine,
                             boolean lineNumbers, Consumer<CodeEditorTab> callback) {
-        openClassTab(node, workspace, pane, engine, lineNumbers);
+        // 独立窗口请求不取消主窗口或其它窗口的在途反编译.
+        openClassTab(node, workspace, pane, engine, lineNumbers, !CodeOnlyWindow.isCodeOnlyTarget(pane), true);
         Tab tab = pane.getSelectionModel().getSelectedItem();
         if (tab instanceof CodeEditorTab editor && editor.isSourceReady()) {
             callback.accept(editor);
@@ -312,7 +313,7 @@ public final class ClassTabOpener {
     public void openClassTab(FileTreeNode node, Workspace workspace, TabPane codeTabPane,
                              DecompilerTypeEnum engine, boolean lineNumbersEnabled,
                              boolean cancelPrevious, boolean replaceDifferentEngine) {
-        Tab existingTab = findOrRemoveOpenClassTab(codeTabPane, node, engine, replaceDifferentEngine);
+        Tab existingTab = findOrRemoveOpenClassTab(codeTabPane, workspace, node, engine, replaceDifferentEngine);
         if (existingTab != null) {
             codeTabPane.getSelectionModel().select(existingTab);
             if (onTabReady != null) {
@@ -333,6 +334,7 @@ public final class ClassTabOpener {
 
         Tab loadingTab = viewFactory.createLoadingTab(node, engine);
         loadingTab.setUserData(node.getFullPath());
+        loadingTab.getProperties().put("workspace", workspace);
         AtomicReference<Future<?>> taskRef = new AtomicReference<>();
         // 必须在添加到 TabPane 之前注册 onClosed,避免用户快速关闭时
         // 触发无 handler 的关闭事件导致后台任务泄漏
@@ -456,7 +458,6 @@ public final class ClassTabOpener {
                     pendingTab.setOnClosed(null);
                     pendingTab.updateDecompiledContent(openFile, metadata, completedNavigate);
                     pendingTab.setSourceReady(true);
-                    codeTabPane.getSelectionModel().select(pendingTab);
                     if (onTabReady != null) {
                         onTabReady.run();
                     }
@@ -701,11 +702,16 @@ public final class ClassTabOpener {
     }
 
     /** 查找已打开的同名 class 标签页,移除不同引擎的重复标签页 */
-    private Tab findOrRemoveOpenClassTab(TabPane codeTabPane, FileTreeNode node,
+    private Tab findOrRemoveOpenClassTab(TabPane codeTabPane, Workspace workspace, FileTreeNode node,
                                          DecompilerTypeEnum engine,
                                          boolean removeDifferentEngine) {
         List<Tab> toRemove = new ArrayList<>();
         for (Tab tab : codeTabPane.getTabs()) {
+            // 跨窗口拖入的同路径标签可能属于另一份 JAR.
+            Object bound = tab.getProperties().get("workspace");
+            if (bound != null && bound != workspace) {
+                continue;
+            }
             // CodeEditorTab: 通过 OpenFile.fullPath 匹配
             if (tab instanceof CodeEditorTab codeTab
                     && codeTab.getOpenFile().fullPath().equals(node.getFullPath())) {

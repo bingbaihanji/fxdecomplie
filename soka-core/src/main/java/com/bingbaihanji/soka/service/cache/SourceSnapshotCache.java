@@ -7,8 +7,7 @@ import com.bingbaihanji.soka.util.cache.LruCache;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.HashMap;
 
 /**
  * 全局全文搜索快照缓存 — 保存重命名后的显示源码.
@@ -23,31 +22,32 @@ public final class SourceSnapshotCache {
 
     private static final String STATS_NAME = "source-snapshots";
 
-    private final LruCache<String, Map<String, String>> cache;
+    private final LruCache<String, Snapshot> cache;
 
-    private final ConcurrentHashMap<String, AtomicLong> generations = new ConcurrentHashMap<>();
+    /** 发布前计算权重, 避免在淘汰或失效时持锁遍历整个工作区. */
+    private record Snapshot(Map<String, String> sources, int weight) { }
+
+    // 仅保留活动工作区, 单调令牌防止同一路径重新打开时接受上一会话的结果.
+    private final Map<String, Long> generations = new HashMap<>();
+    private long sequence;
 
     public SourceSnapshotCache() {
         this((int) CacheLimits.SNAPSHOT_BYTES);
     }
 
     public SourceSnapshotCache(int maxBytes) {
-        this.cache = new LruCache<String, Map<String, String>>(maxBytes) {
-
+        this.cache = new LruCache<String, Snapshot>(maxBytes) {
             @Override
-            protected int sizeOf(String key, Map<String, String> value) {
-                long bytes = 0L;
-                for (Map.Entry<String, String> entry : value.entrySet()) {
-                    bytes += (entry.getKey().length() + entry.getValue().length()) * 2L;
-                }
-                return (int) Math.min(Integer.MAX_VALUE, bytes);
+            protected int sizeOf(String key, Snapshot value) {
+                return value.weight();
             }
         };
     }
 
     /** 当前工作区代数；每次失效递增 */
-    public long generation(Workspace workspace) {
-        return generationFor(CacheKeys.workspaceId(workspace));
+    public synchronized long generation(Workspace workspace) {
+        return workspace.isClosed() ? -1
+                : generations.computeIfAbsent(CacheKeys.workspaceId(workspace), k -> ++sequence);
     }
 
     /** 读取当前代数下的快照 */
@@ -57,30 +57,51 @@ public final class SourceSnapshotCache {
     }
 
     /** 读取指定代数下的快照；代数已变化时返回 null */
-    public Map<String, String> get(Workspace workspace, DecompilerTypeEnum engine,
-                                   Map<String, String> options, long expectedGeneration) {
-        if (generation(workspace) != expectedGeneration) {
+    public synchronized Map<String, String> get(Workspace workspace, DecompilerTypeEnum engine,
+                                                Map<String, String> options, long expectedGeneration) {
+        if (!current(workspace, expectedGeneration)) {
             return null;
         }
-        return cache.get(key(workspace, engine, options, expectedGeneration));
+        Snapshot snapshot = cache.get(key(workspace, engine, options, expectedGeneration));
+        return snapshot == null ? null : snapshot.sources();
     }
 
     /** 仅当代数未变时发布快照；返回是否发布 */
     public boolean putIfCurrent(Workspace workspace, DecompilerTypeEnum engine,
                                 Map<String, String> options, long expectedGeneration,
                                 Map<String, String> snapshot) {
-        if (snapshot == null || generation(workspace) != expectedGeneration) {
+        if (snapshot == null || snapshot.isEmpty() || workspace.isClosed()) {
             return false;
         }
+        // 在锁外拷贝和估算, 单个超预算工作区不应清空其它工作区的热数据.
         Map<String, String> immutable = Collections.unmodifiableMap(new LinkedHashMap<>(snapshot));
-        cache.put(key(workspace, engine, options, expectedGeneration), immutable);
-        return true;
+        long bytes = 0;
+        for (var entry : immutable.entrySet()) {
+            bytes += (entry.getKey().length() + (long) entry.getValue().length()) * 2L;
+            if (bytes > cache.maxSize()) {
+                return false;
+            }
+        }
+        String key = key(workspace, engine, options, expectedGeneration);
+        synchronized (this) {
+            if (!current(workspace, expectedGeneration)) {
+                return false;
+            }
+            cache.put(key, new Snapshot(immutable, (int) Math.max(1L, bytes)));
+            return true;
+        }
+    }
+
+    // 校验不创建新令牌, 失效和最终发布由同一把锁串行化.
+    private boolean current(Workspace workspace, long expected) {
+        return !workspace.isClosed() && expected > 0
+                && generations.getOrDefault(CacheKeys.workspaceId(workspace), 0L) == expected;
     }
 
     /** 失效一个工作区的全部快照并递增其代数 */
-    public void invalidateWorkspace(Workspace workspace) {
+    public synchronized void invalidateWorkspace(Workspace workspace) {
         String workspaceId = CacheKeys.workspaceId(workspace);
-        generationRef(workspaceId).incrementAndGet();
+        generations.remove(workspaceId);
         String prefix = workspaceId + "|";
         cache.snapshot().keySet().stream()
                 .filter(key -> key.startsWith(prefix))
@@ -88,27 +109,19 @@ public final class SourceSnapshotCache {
     }
 
     /** 失效全部快照；递增所有已知工作区代数，使在途写回失效 */
-    public void invalidateAll() {
-        generations.values().forEach(AtomicLong::incrementAndGet);
+    public synchronized void invalidateAll() {
+        generations.clear();
         cache.evictAll();
     }
 
-    /** 清空快照但不改变代数（应用关闭时使用） */
+    /** 应用关闭时释放快照和令牌. */
     public void clear() {
-        cache.evictAll();
+        invalidateAll();
     }
 
     public CacheStats stats() {
         return new CacheStats(STATS_NAME, cache.snapshot().size(), cache.size(),
                 cache.hitCount(), cache.missCount());
-    }
-
-    private long generationFor(String workspaceId) {
-        return generationRef(workspaceId).get();
-    }
-
-    private AtomicLong generationRef(String workspaceId) {
-        return generations.computeIfAbsent(workspaceId, ignored -> new AtomicLong());
     }
 
     private String key(Workspace workspace, DecompilerTypeEnum engine,

@@ -157,7 +157,7 @@ public class SourceContentPanel extends AbstractCodeContentPanel {
             linkHoverHighlighter.dispose();
             linkHoverHighlighter = null;
         }
-        getChildren().clear();
+        releaseEditor();
         buildCodeArea();
         if (onCodeAreaRebuilt != null) {
             onCodeAreaRebuilt.run();
@@ -296,6 +296,8 @@ public class SourceContentPanel extends AbstractCodeContentPanel {
             linkHoverHighlighter.dispose();
             linkHoverHighlighter = null;
         }
+        onCodeAreaRebuilt = null;
+        onTokenNavigate = null;
         codeArea = null;
     }
 }

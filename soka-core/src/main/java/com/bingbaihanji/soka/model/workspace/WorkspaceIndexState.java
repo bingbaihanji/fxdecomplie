@@ -18,6 +18,9 @@ public final class WorkspaceIndexState {
     /** 工作区索引,用于全局搜索 字节码搜索和后续分析 */
     private volatile WorkspaceIndex index;
 
+    // 关闭后不允许迟到的后台结果重新持有类索引.
+    private boolean closed;
+
     /** 异步索引构建结果,供 UI 等待,避免在 JavaFX 线程兜底同步构建 */
     private volatile CompletableFuture<WorkspaceIndex> indexFuture = new CompletableFuture<>();
 
@@ -43,6 +46,9 @@ public final class WorkspaceIndexState {
 
     /** 更新工作区索引(用于异步构建完成后替换) */
     public synchronized void setIndex(WorkspaceIndex index) {
+        if (closed) {
+            return;
+        }
         WorkspaceIndex next = index == null ? WorkspaceIndex.EMPTY : index;
         this.index = next;
         if (next != WorkspaceIndex.EMPTY) {
@@ -76,7 +82,7 @@ public final class WorkspaceIndexState {
      * @return 是否成功标记;已有非空索引或已开始构建时返回 false
      */
     public synchronized boolean markBuildStarted() {
-        if (index != WorkspaceIndex.EMPTY || indexBuildStarted.get()) {
+        if (closed || index != WorkspaceIndex.EMPTY || indexBuildStarted.get()) {
             return false;
         }
         if (indexFuture.isDone()) {
@@ -94,7 +100,14 @@ public final class WorkspaceIndexState {
     }
 
     /** 取消异步索引构建,用于工作区关闭 */
-    public void cancel() {
-        indexFuture.cancel(true);
+    public synchronized void cancel() {
+        closed = true;
+        index = WorkspaceIndex.EMPTY;
+        indexBuildStarted.set(false);
+        // 已完成的 future 无法通过 cancel 清除结果, 必须同时解除对它的引用.
+        if (!indexFuture.cancel(true)) {
+            indexFuture = new CompletableFuture<>();
+            indexFuture.cancel(false);
+        }
     }
 }

@@ -183,7 +183,7 @@ public class CodeViewPanel extends VBox {
         }
 
         sourcePanel.setPositionNavigator((line, token, column) ->
-                contextMenuHandler.goToDeclaration(contextMenuContext, line, token, column));
+                contextMenuHandler.navigateFrom(area, contextMenuContext, line, token, column, false));
         CodeAreaContextMenu menu = new CodeAreaContextMenu(area, contextMenuContext, contextMenuHandler);
         area.setContextMenu(menu);
         area.setOnContextMenuRequested(e -> {
@@ -200,7 +200,8 @@ public class CodeViewPanel extends VBox {
                 var caret = area.getCaretPosition();
                 String token = CodeLinkHandler.navigationTokenAt(area.getText(), caret);
                 if (!token.isBlank()) {
-                    contextMenuHandler.goToImplementation(contextMenuContext, caret.index() + 1, token, caret.offset());
+                    contextMenuHandler.navigateFrom(area, contextMenuContext, caret.index() + 1,
+                            token, caret.offset(), true);
                 }
                 e.consume();
                 return;
@@ -338,6 +339,9 @@ public class CodeViewPanel extends VBox {
         if (findKeyArea != null && findKeyHandler != null) {
             findKeyArea.removeEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, findKeyHandler);
         }
+        contextMenuContext = null;
+        contextMenuHandler = null;
+        onSplitToggled = null;
         deck.dispose();
     }
 

@@ -7,6 +7,8 @@ import com.bingbaihanji.soka.service.cache.CacheManager;
 import com.bingbaihanji.soka.service.workspace.WorkspaceSessionRegistry;
 import com.bingbaihanji.soka.ui.DialogHelper;
 import com.bingbaihanji.soka.ui.code.StatusBar;
+import com.bingbaihanji.soka.ui.code.CodeOnlyWindow;
+import com.bingbaihanji.soka.service.reference.InheritanceReferenceIndexService;
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
 import javafx.scene.control.Alert;
 import javafx.scene.control.ButtonType;
@@ -175,8 +177,11 @@ final class WorkspaceTabLifecycle {
 
         // 清理内部代码标签页,释放内存,阻止已排队的 Platform.runLater 继续操作
         if (view != null) {
+            view.navigationService().clear();
+            CodeOnlyWindow.releaseWorkspace(view.workspace());
+            InheritanceReferenceIndexService.invalidate(view.workspace());
             for (TabPane pane : view.splitEditorPane().allTabPanes()) {
-                pane.getTabs().clear();
+                CodeOnlyWindow.releaseTabs(pane, null);
                 pane.getSelectionModel().clearSelection();
             }
             // 释放该工作区占用的 RenameService 内存缓存与锁条目

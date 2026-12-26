@@ -19,7 +19,6 @@ import com.bingbaihanji.soka.service.comment.CommentExportDecorator;
 import com.bingbaihanji.soka.service.comment.CommentManager;
 import com.bingbaihanji.soka.config.DecompilerOptions;
 import com.bingbaihanji.soka.service.cache.CacheManager;
-import com.bingbaihanji.soka.service.reference.InheritanceReferenceIndexService;
 import com.bingbaihanji.soka.ui.DialogHelper;
 import com.bingbaihanji.soka.ui.workspace.WorkspaceTabManager;
 import com.bingbaihanji.soka.ui.workspace.WorkspaceView;
@@ -520,16 +519,16 @@ public class MainWindow implements MainMenuBar.Actions, CodeActionHandler {
         if (tabManager == null) {
             return;
         }
-        tabManager.getWorkspaceViews().values().forEach(view -> {
-            if (view != null && view.workspace() != null) {
-                InheritanceReferenceIndexService.invalidate(view.workspace());
-                if (workspaceSessions != null) {
-                    workspaceSessions.unregister(view.workspace());
-                }
-                view.workspace().close();
-            }
-        });
-        tabManager.getWorkspaceViews().clear();
+        classTabOpener.cancelCurrentTask();
+        for (Tab tab : java.util.List.copyOf(tabManager.getWorkspaceViews().keySet())) {
+            tabManager.closeWorkspaceTab(tab);
+        }
+        // 会话注册表由应用持有, 不允许监听器在退出后继续持有整个窗口.
+        workspaceSessions.setOnOpened(null);
+        workspaceSessions.setOnClosed(null);
+        workspaceSessions.setOnActiveChanged(null);
+        workspaceSessions.setOnClassViewRequested(null);
+        workspaceSessions.setOnEngineChangeRequested(null);
     }
 
     /** 复制选中文本 */
@@ -629,6 +628,12 @@ public class MainWindow implements MainMenuBar.Actions, CodeActionHandler {
     @Override
     public void goToDeclaration(CodeViewContext context, int lineNumber, String token, int column) {
         navigationController.goToDeclaration(context, lineNumber, token, column);
+    }
+
+    @Override
+    public void navigateFrom(javafx.scene.Node source, CodeViewContext context, int line, String token,
+                             int column, boolean implementation) {
+        navigationController.forEditor(source).navigate(context, line, token, column, implementation);
     }
 
     @Override

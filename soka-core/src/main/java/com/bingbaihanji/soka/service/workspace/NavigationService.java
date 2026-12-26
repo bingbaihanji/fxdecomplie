@@ -39,7 +39,7 @@ public final class NavigationService {
     /** 仅在目标定位成功时记录跳转, 同文件的不同位置也是独立条目. */
     public synchronized void recordJump(Workspace workspace, FileTreeNode from, int line, int column,
                                         FileTreeNode to, int targetLine, int targetColumn) {
-        if (from == null || to == null) {
+        if (workspace == null || workspace.isClosed() || from == null || to == null) {
             return;
         }
         backStack.push(new Location(classPath(workspace, from), line, column));
@@ -48,6 +48,13 @@ public final class NavigationService {
         }
         forwardStack.clear();
         currentPath = new Location(classPath(workspace, to), targetLine, targetColumn);
+    }
+
+    /** 释放两侧历史中的工作区和文件节点. */
+    public synchronized void clear() {
+        backStack.clear();
+        forwardStack.clear();
+        currentPath = null;
     }
 
     /** @return 包装工作区和类文件的路径节点链,用于导航跟踪 */

@@ -50,7 +50,7 @@ public class DecompileCache implements CodeCacheStore {
     @Override
     public void save(CodeCacheKey key, String source) {
         Objects.requireNonNull(key, "key");
-        if (source != null && !source.isBlank()) {
+        if (source != null && source.length() <= cache.maxSize() / 2 && !source.isBlank()) {
             cache.put(key.compositeKey(), source);
         }
     }

@@ -147,9 +147,8 @@ public final class SearchController {
             return;
         }
         withWorkspaceIndex(view.workspace(), index ->
-                FindUsageDialog.show(owner.stage(), index,
-                        (fullPath, lineNumber) -> owner.navigationController()
-                                .openClassByPath(view, fullPath, lineNumber)));
+                FindUsageDialog.showSites(owner.stage(), index,
+                        hit -> owner.navigationController().openUsage(view, index, hit), ""));
     }
 
     /**
@@ -304,13 +303,8 @@ public final class SearchController {
             return;
         }
         withWorkspaceIndex(workspace, index ->
-                FindUsageDialog.show(owner.stage(), index,
-                        (fullPath, lineNumber) -> {
-                            WorkspaceView view = owner.tabManager().currentWorkspaceView();
-                            if (view != null) {
-                                owner.navigationController().openClassByPath(view, fullPath, lineNumber);
-                            }
-                        },
+                FindUsageDialog.showSites(owner.stage(), index,
+                        hit -> owner.navigationController().openUsage(owner.workspaceViewFor(workspace), index, hit),
                         (node.getFullPath().endsWith(".class") ? node.getFullPath()
                                 .substring(0, node.getFullPath().length() - 6) : node.getFullPath())));
     }

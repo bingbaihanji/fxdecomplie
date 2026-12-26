@@ -161,6 +161,22 @@ public abstract class AbstractCodeContentPanel extends StackPane {
     /** 释放资源,子类可重写以清理 CodeArea 监听器等 */
     public void dispose() {
         cancelToken = new Object();
+        onContentCreated = null;
+        releaseEditor();
+    }
+
+    // JavaFX 25 的 VFlow 即使离开 Scene 也会继续播放光标动画. 先停闪烁再摘除皮肤.
+    protected final void releaseEditor() {
+        for (var child : getChildren()) {
+            if (child instanceof jfx.incubator.scene.control.richtext.CodeArea area) {
+                area.setCaretBlinkPeriod(javafx.util.Duration.ZERO);
+                area.setContextMenu(null);
+                area.setOnContextMenuRequested(null);
+                com.bingbaihanji.soka.ui.CodeLinkHandler.uninstall(area);
+                area.setSkin(null);
+            }
+        }
+        getChildren().clear();
     }
 
     /** 加载中占位 */

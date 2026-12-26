@@ -144,11 +144,14 @@ final class ClassTabViewFactory {
                     BackgroundTasks.cancel(taskRef.get());
                     opener.clearCurrentPendingTab(pendingTab);
                 });
+                boolean selected = loadingTab.isSelected();
                 if (!replaceLoadingTab(codeTabPane, loadingTab, pendingTab)) {
                     created.complete(null);
                     return;
                 }
-                codeTabPane.getSelectionModel().select(pendingTab);
+                if (selected) {
+                    codeTabPane.getSelectionModel().select(pendingTab);
+                }
                 Runnable onTabReady = opener.onTabReady();
                 if (onTabReady != null) {
                     onTabReady.run();
@@ -238,18 +241,23 @@ final class ClassTabViewFactory {
 
     /** 绑定光标位置到状态栏(先移除旧监听器避免累积) */
     void bindCaretPosition(CodeEditorTab codeTab) {
-        // 移除旧的光标监听器(存储在 tab 的 userData 中)
-        Object oldListener = codeTab.getUserData();
-        if (oldListener instanceof ChangeListener<?> cl) {
-            codeTab.getCodeArea().caretPositionProperty().removeListener(
-                    (ChangeListener) cl);
+        // JavaFX 的最后一个渲染单元可能仍持有 CodeArea, 监听器的强引用只保存在标签上.
+        var position = codeTab.getCodeArea().caretPositionProperty();
+        if (codeTab.getUserData() instanceof CaretBinding previous) {
+            previous.position().removeListener(previous.weak());
         }
         ChangeListener<TextPos> listener = (obs, oldPos, newPos) -> {
             if (newPos != null) {
                 opener.statusBar().setCursorPosition(newPos.index() + 1, newPos.offset() + 1);
             }
         };
-        codeTab.setUserData(listener);
-        codeTab.getCodeArea().caretPositionProperty().addListener(listener);
+        var weak = new javafx.beans.value.WeakChangeListener<>(listener);
+        codeTab.setUserData(new CaretBinding(position, listener, weak));
+        position.addListener(weak);
     }
+
+    /** 编辑器重建时从原始位置属性解绑, 不在替换后的 CodeArea 上查找旧监听器. */
+    private record CaretBinding(javafx.beans.value.ObservableValue<TextPos> position,
+                                ChangeListener<TextPos> listener,
+                                javafx.beans.value.WeakChangeListener<TextPos> weak) { }
 }

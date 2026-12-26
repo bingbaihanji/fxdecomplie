@@ -11,6 +11,7 @@ import com.bingbaihanji.soka.model.workspace.OpenFile;
 import com.bingbaihanji.soka.model.workspace.Workspace;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.soka.service.task.BackgroundTasks;
+import com.bingbaihanji.soka.service.workspace.NavigationService;
 import com.bingbaihanji.soka.service.comment.CommentExportDecorator;
 import com.bingbaihanji.soka.config.DecompilerOptions;
 import com.bingbaihanji.soka.service.decompile.DecompilerRunner;
@@ -120,6 +121,9 @@ public final class CodeOnlyWindow {
     private final TabPane tabPane;
 
     private final Stage stage;
+
+    // 以工作区实例而非文件名隔离拖入同一窗口的不同会话.
+    private final Map<Workspace, NavigationService> histories = new java.util.IdentityHashMap<>();
 
     private CodeOnlyWindow(AppConfig config, Stage stage) {
         this.config = config;
@@ -430,7 +434,7 @@ public final class CodeOnlyWindow {
         installCloseCleanup(tab);
     }
 
-    private static boolean isCodeOnlyTarget(TabPane pane) {
+    public static boolean isCodeOnlyTarget(TabPane pane) {
         return pane != null && Boolean.TRUE.equals(pane.getProperties().get(CODE_ONLY_TARGET));
     }
 
@@ -779,13 +783,69 @@ public final class CodeOnlyWindow {
 
         updateTitle();
         stage.setScene(scene);
-        stage.setOnHidden(event -> cancelAllEngineSwitchTasks());
+        stage.getProperties().put(CodeOnlyWindow.class, this);
+        stage.setOnHidden(event -> {
+            histories.clear();
+            for (var pane : splitEditorPane.allTabPanes()) {
+                releaseTabs(pane, null);
+            }
+            stage.getProperties().remove(CodeOnlyWindow.class);
+        });
         stage.show();
         DefaultWindowTheme.applyWindowDarkMode(stage);
     }
 
-    private void cancelAllEngineSwitchTasks() {
-        splitEditorPane.forEachTab(CodeOnlyWindow::cancelEngineSwitch);
+    /** 在发送点击事件的窗口内查找编辑区, 不依赖主窗口当前标签. */
+    public static CodeOnlyWindow of(Node source) {
+        if (source == null || source.getScene() == null || source.getScene().getWindow() == null) {
+            return null;
+        }
+        return (CodeOnlyWindow) source.getScene().getWindow().getProperties().get(CodeOnlyWindow.class);
+    }
+
+    /** 返回事件源所在的分屏. */
+    public TabPane paneFor(Node source) {
+        for (TabPane pane : splitEditorPane.allTabPanes()) {
+            if (pane.getSelectionModel().getSelectedItem() instanceof CodeEditorTab editor
+                    && editor.getCodeArea() == source) {
+                return pane;
+            }
+        }
+        return null;
+    }
+
+    /** 窗口拥有历史, 关闭时无需全局注册表参与回收. */
+    public NavigationService history(Workspace workspace) {
+        return histories.computeIfAbsent(workspace, ignored -> new NavigationService());
+    }
+
+    /** 主工作区关闭时移除关联副本, 不影响同窗中其它工作区的标签. */
+    public static void releaseWorkspace(Workspace workspace) {
+        for (var stage : List.copyOf(javafx.stage.Window.getWindows())) {
+            if (stage.getProperties().get(CodeOnlyWindow.class) instanceof CodeOnlyWindow window) {
+                window.histories.remove(workspace);
+                for (var pane : window.splitEditorPane.allTabPanes()) {
+                    releaseTabs(pane, workspace);
+                }
+                if (window.splitEditorPane.allTabPanes().stream().allMatch(p -> p.getTabs().isEmpty())) {
+                    stage.hide();
+                }
+            }
+        }
+    }
+
+    /** 程序移除 Tab 不会触发 CLOSED_EVENT, 因此显式取消任务并释放高亮和查找监听器. */
+    public static void releaseTabs(TabPane pane, Workspace workspace) {
+        for (var tab : List.copyOf(pane.getTabs())) {
+            if (workspace != null && tab.getProperties().get("workspace") != workspace) {
+                continue;
+            }
+            pane.getTabs().remove(tab);
+            javafx.event.Event.fireEvent(tab, new javafx.event.Event(Tab.CLOSED_EVENT));
+            if (tab instanceof CodeEditorTab editor) {
+                cancelEngineSwitch(editor);
+            }
+        }
     }
 
     private void updateTitle() {

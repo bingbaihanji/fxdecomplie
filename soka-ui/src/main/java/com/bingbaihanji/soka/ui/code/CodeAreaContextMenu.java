@@ -130,7 +130,7 @@ public class CodeAreaContextMenu extends ContextMenu {
         TextPos pos = actionPosition != null ? actionPosition : codeArea.getCaretPosition();
         int line = currentLine();
         int column = pos == null ? -1 : Math.max(0, pos.offset());
-        actionHandler.goToDeclaration(context, line, tokenAtActionPosition(), column);
+        actionHandler.navigateFrom(codeArea, context, line, tokenAtActionPosition(), column, false);
     }
 
     /** 显示当前类的继承关系图 */
