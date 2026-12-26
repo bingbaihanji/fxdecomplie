@@ -9,19 +9,19 @@ import com.googlecode.d2j.node.DexMethodNode;
 import com.googlecode.d2j.node.insn.DexLabelStmtNode;
 import com.googlecode.d2j.node.insn.DexStmtNode;
 import com.googlecode.dex2jar.ir.IrMethod;
+import com.googlecode.dex2jar.ir.expr.AbstractInvokeExpr;
 import com.googlecode.dex2jar.ir.stmt.LabelStmt;
 import com.googlecode.dex2jar.ir.stmt.Stmt;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
-import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.LineNumberNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -84,7 +84,7 @@ public final class DexInstructionOrigins {
         }
         var replay = replay(type.methods.getFirst(), flow);
         if (Thread.currentThread().isInterrupted()
-                || !Arrays.equals(normalize(selector.selected), normalize(replay))) {
+                || !DexReplayVerifier.matches(owner, selector.selected, replay)) {
             return Map.of();
         }
         return match(replay, flow, offsets);
@@ -134,6 +134,7 @@ public final class DexInstructionOrigins {
         var ir = converter.dex2ir(method);
 
         var markers = new IdentityHashMap<Stmt, Integer>();
+        var calls = new IdentityHashMap<AbstractInvokeExpr, Integer>();
         var extra = new ArrayList<LabelStmt>();
         int marker = 0;
         for (var stmt : ir.stmts) {
@@ -145,6 +146,9 @@ public final class DexInstructionOrigins {
                 label.lineNumber = marker > 0 ? original[marker] : -1;
             } else {
                 markers.put(stmt, marker);
+                if (stmt.st == Stmt.ST.ASSIGN && stmt.getOp2() instanceof AbstractInvokeExpr call) {
+                    calls.put(call, marker);
+                }
             }
         }
         // 必须先撤掉人工标签, 否则优化器可能改变分支合并和临时变量分配.
@@ -160,28 +164,14 @@ public final class DexInstructionOrigins {
                 var label = new LabelStmt();
                 // 合成语句显式截断上一条的来源, 不按优化后的顺序猜测.
                 label.lineNumber = markers.getOrDefault(stmt, 0);
+                // 未使用的返回值被优化成独立调用时, 语句被替换但调用表达式本身仍可追溯.
+                if (stmt.st == Stmt.ST.VOID_INVOKE && stmt.getOp() instanceof AbstractInvokeExpr call) {
+                    label.lineNumber = calls.getOrDefault(call, label.lineNumber);
+                }
                 ir.stmts.insertBefore(stmt, label);
             }
         }
         return ir;
-    }
-
-    // 用相同的空常量池重编码指令, 校验操作数和跳转目标, 忽略调试行, 帧和不参与跳转的标签.
-    private static byte[] normalize(MethodNode method) {
-        var writer = new ClassWriter(0);
-        writer.visit(Opcodes.V17, 0, "Trace", null, "java/lang/Object", null);
-        var visitor = writer.visitMethod(0, "trace", "()V", null, null);
-        visitor.visitCode();
-        method.tryCatchBlocks.forEach(block -> block.accept(visitor));
-        for (var instruction : method.instructions) {
-            if (!(instruction instanceof LineNumberNode)) {
-                instruction.accept(visitor);
-            }
-        }
-        visitor.visitMaxs(0, 0);
-        visitor.visitEnd();
-        writer.visitEnd();
-        return writer.toByteArray();
     }
 
     // 只认每个存活 IR 语句的末指令, 内联到该语句中的操作数可能来自其他 DEX 指令.
@@ -199,6 +189,12 @@ public final class DexInstructionOrigins {
             } else if (instruction.getOpcode() >= 0) {
                 if (--index < 0) {
                     return Map.of();
+                }
+                // bdec 以调用本身为语句来源, 跳过紧随其后用于丢弃返回值的 POP 或 POP2.
+                int opcode = instruction.getOpcode();
+                if ((opcode == Opcodes.POP || opcode == Opcodes.POP2)
+                        && instruction.getPrevious() instanceof MethodInsnNode) {
+                    continue;
                 }
                 if (last < 0) {
                     last = offsets.get(index);

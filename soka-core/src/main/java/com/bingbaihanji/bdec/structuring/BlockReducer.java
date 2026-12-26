@@ -2,6 +2,7 @@ package com.bingbaihanji.bdec.structuring;
 
 import com.bingbaihanji.bdec.ast.expr.AssignExpr;
 import com.bingbaihanji.bdec.ast.expr.Expression;
+import com.bingbaihanji.bdec.ast.expr.LitExpr;
 import com.bingbaihanji.bdec.ast.expr.UnExpr;
 import com.bingbaihanji.bdec.ast.expr.VarExpr;
 import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
@@ -488,6 +489,14 @@ public final class BlockReducer implements ReducerOps {
                 // 不包装为 Java 循环——这是模式匹配 switch 的重试机制.
                 if (loopBodyContainsSwitch(loopInfo, switchAnns, ir)) {
                     s = translateGroup(group, ir);
+                } else if (group.blocks().size() == 1 && loopInfo.body().size() == 1
+                        && loopInfo.latches().contains(loopInfo.header())
+                        && !loopInfo.header().instructions().isEmpty()
+                        && LoopAnalyzer.isPureGotoBlock(loopInfo.header())) {
+                    // 纯 goto 自环没有可发射的体语句, 但回边本身就是不可删除的无限循环.
+                    var loop = new LoopStatement(LoopStatement.LoopKind.WHILE,
+                            new LitExpr(true, JavaType.BOOLEAN), new BlockStatement(List.of()));
+                    s = StatementUtils.trace(loop, ir, loopInfo.header().endOffset());
                 } else if (group.blocks().size() == 1
                         && group.first() == loopInfo.header()) {
                     // 未折叠的循环(体内含 continue/break 内部分支):
@@ -497,7 +506,7 @@ public final class BlockReducer implements ReducerOps {
                             consumed, graph, postDom);
                     if (body != null && !StatementUtils.isEmptyBlock(body)) {
                         Expression loopCond = infiniteWhileHeader
-                                ? new com.bingbaihanji.bdec.ast.expr.LitExpr(true, JavaType.BOOLEAN)
+                                ? new LitExpr(true, JavaType.BOOLEAN)
                                 : extractCondition(group, ir);
                         s = LoopTranslator.wrapLoopStatement(this, loopInfo, body, loopCond,
                                 !infiniteWhileHeader);

@@ -96,7 +96,7 @@ public final class LoopAnalyzer {
     }
 
     /** 基本块是否为空或仅含无条件 goto(无实际 IR 语句). */
-    private static boolean isPureGotoBlock(BasicBlock b) {
+    static boolean isPureGotoBlock(BasicBlock b) {
         if (b.instructions().isEmpty()) {
             return true;
         }
