@@ -1,5 +1,6 @@
 package com.bingbaihanji.soka.ui.uml;
 
+import com.bingbaihanji.soka.api.util.ClassNameUtil;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
 
 import java.util.ArrayDeque;
@@ -15,7 +16,7 @@ import java.util.Set;
 /**
  * 从目标类出发 BFS 构建「聚焦」UML 类图(继承/实现层级).
  *
- * <p>向上:父类链(GENERALIZATION)+ 接口及其父接口(REALIZATION),均带成员;
+ * <p>向上:父类链(GENERALIZATION)+ 接口实现(REALIZATION)及接口继承(GENERALIZATION),均带成员;
  * 向下:仅目标类的直接子类 / 目标接口的实现者,各带成员.
  * 字段类型补充为关联(ASSOCIATION),方法参数/返回值与注解补充为依赖(DEPENDENCY).
  * JDK 类型不建节点;解析不到的类建「仅类名」标记框.</p>
@@ -47,14 +48,20 @@ public final class UmlDiagramBuilder {
         if (targetInternalName == null || targetInternalName.isBlank()) {
             return null;
         }
-        String target = normalize(targetInternalName);
+        String requested = ClassNameUtil.normalizeInternalName(targetInternalName);
         byte[] rootBytes = (targetBytes == null || targetBytes.length == 0)
-                ? (index == null ? null : index.getClassBytes(target))
+                ? (index == null ? null : index.getClassBytes(requested))
                 : targetBytes;
         if (rootBytes == null || rootBytes.length == 0) {
             return null;
         }
 
+        // 编辑器传入的可能是 BOOT-INF/classes/...class. 节点, 关系和布局必须共用 this_class.
+        var root = UmlClassExtractor.extract(requested, rootBytes);
+        if (root == null) {
+            return null;
+        }
+        String target = root.internalName();
         Map<String, UmlClass> byName = new LinkedHashMap<>();
         List<UmlRelation> relations = new ArrayList<>();
         Set<String> seenRelations = new LinkedHashSet<>();
@@ -73,10 +80,8 @@ public final class UmlDiagramBuilder {
             }
             int d = depth.getOrDefault(name, 0);
 
-            byte[] bytes = name.equals(target) && rootBytes != null
-                    ? rootBytes
-                    : (index == null ? null : index.getClassBytes(name));
-            UmlClass uml = UmlClassExtractor.extract(name, bytes);
+            UmlClass uml = name.equals(target) ? root
+                    : UmlClassExtractor.extract(name, index == null ? null : index.getClassBytes(name));
             if (uml == null) {
                 byName.put(name, marker(name));
                 continue;
@@ -91,12 +96,14 @@ public final class UmlDiagramBuilder {
                 addRelation(relations, seenRelations, name, uml.superName(), RelationType.GENERALIZATION, null, null);
                 enqueue(uml.superName(), d + 1, queued, queue, depth);
             }
-            // 向上:接口(实现,含父接口链)
+            // 仅类到接口是实现. 子接口到父接口与类继承一样是泛化.
+            RelationType interfaceEdge = uml.kind() == ClassKind.INTERFACE || uml.kind() == ClassKind.ANNOTATION
+                    ? RelationType.GENERALIZATION : RelationType.REALIZATION;
             for (String itf : uml.interfaces()) {
                 if (UmlTypeNameUtil.isJdk(itf)) {
                     continue;
                 }
-                addRelation(relations, seenRelations, name, itf, RelationType.REALIZATION, null, null);
+                addRelation(relations, seenRelations, name, itf, interfaceEdge, null, null);
                 enqueue(itf, d + 1, queued, queue, depth);
             }
             if (d <= MAX_MEMBER_RELATION_DEPTH) {
@@ -108,10 +115,7 @@ public final class UmlDiagramBuilder {
                     if (UmlTypeNameUtil.isJdk(child) || child.equals(name)) {
                         continue;
                     }
-                    RelationType rt = (uml.kind() == ClassKind.INTERFACE || uml.kind() == ClassKind.ANNOTATION)
-                            ? RelationType.REALIZATION
-                            : RelationType.GENERALIZATION;
-                    addRelation(relations, seenRelations, child, name, rt, null, null);
+                    // 在处理子节点时按其真实类型建立边, 不根据父节点猜测.
                     enqueue(child, d + 1, queued, queue, depth);
                 }
             }
@@ -122,12 +126,32 @@ public final class UmlDiagramBuilder {
          * 作为悬空连线输出。
          */
         Set<String> nodeNames = byName.keySet();
+        // getter/setter 和字段指向同一类时保留关联, 不再叠加一条方法依赖.
+        Set<Endpoints> structural = new LinkedHashSet<>();
+        Set<Endpoints> many = new LinkedHashSet<>();
+        for (var relation : relations) {
+            var pair = new Endpoints(relation.from(), relation.to());
+            if (relation.type() != RelationType.DEPENDENCY) {
+                structural.add(pair);
+            }
+            if ("*".equals(relation.toCardinality())) {
+                many.add(pair);
+            }
+        }
         List<UmlRelation> validRelations = relations.stream()
                 .filter(r -> nodeNames.contains(r.from()) && nodeNames.contains(r.to()))
+                .filter(r -> r.type() != RelationType.DEPENDENCY
+                        || !structural.contains(new Endpoints(r.from(), r.to())))
+                .filter(r -> r.type() != RelationType.ASSOCIATION || r.toCardinality() != null
+                        || !many.contains(new Endpoints(r.from(), r.to())))
                 .toList();
         return new UmlDiagram(target, List.copyOf(byName.values()), validRelations);
     }
 
+    /** 方向参与去重, 双向字段引用仍然是两条独立的关系. */
+    private record Endpoints(String from, String to) { }
+
+    // 字段持有类型属于关联, 仅出现在方法签名或注解中的类型属于依赖.
     private static void addMemberRelations(UmlClass uml, int d, String target, WorkspaceIndex index,
                                            List<UmlRelation> relations, Set<String> seenRelations,
                                            Set<String> queued, Deque<String> queue,
@@ -137,14 +161,15 @@ public final class UmlDiagramBuilder {
         }
         String source = uml.internalName();
         for (UmlField field : uml.fields()) {
-            for (String related : relationTargets(field.type(), index)) {
-                if (related.equals(source)) {
+            var targets = new LinkedHashSet<FieldTarget>();
+            collectFieldTargets(field.type(), index, false, targets);
+            for (var related : targets) {
+                if (related.name().equals(source)) {
                     continue;
                 }
-                String cardinality = UmlTypeNameUtil.isCollectionOrArray(field.type()) ? "*" : null;
-                addRelation(relations, seenRelations, source, related,
-                        RelationType.ASSOCIATION, null, cardinality);
-                enqueueRelated(related, d + 1, target, queued, queue, depth);
+                addRelation(relations, seenRelations, source, related.name(), related.kind(), null,
+                        related.many() ? "*" : null);
+                enqueueRelated(related.name(), d + 1, target, queued, queue, depth);
             }
         }
         for (UmlMethod method : uml.methods()) {
@@ -161,6 +186,50 @@ public final class UmlDiagramBuilder {
                 addRelation(relations, seenRelations, source, related,
                         RelationType.DEPENDENCY, null, null);
                 enqueueRelated(related, d + 1, target, queued, queue, depth);
+            }
+        }
+    }
+
+    /** 容器基数只传给直接持有的元素, 不是所有嵌套泛型参数. */
+    private record FieldTarget(String name, RelationType kind, boolean many) { }
+
+    // List<Box<Foo>> 持有多个 Box, 仅依赖 Foo. Optional<List<Foo>> 仍然持有多个 Foo.
+    private static void collectFieldTargets(String type, WorkspaceIndex index, boolean multiple,
+                                            Set<FieldTarget> targets) {
+        String value = type.trim().replaceFirst("^\\? (?:extends|super) ", "");
+        String raw = rawType(value);
+        boolean many = multiple || value.endsWith("[]");
+        String direct = resolveType(raw, index);
+        if (direct != null && !isTypeVariableName(raw)) {
+            targets.add(new FieldTarget(direct, RelationType.ASSOCIATION, many));
+        }
+        int start = value.indexOf('<');
+        if (start < 0) {
+            return;
+        }
+        boolean collection = UmlTypeNameUtil.isCollectionType(raw);
+        if (!collection && !raw.equals("java.util.Optional")) {
+            for (String parameter : relationTargets(value, index)) {
+                if (!parameter.equals(direct)) {
+                    targets.add(new FieldTarget(parameter, RelationType.DEPENDENCY, false));
+                }
+            }
+            return;
+        }
+        int depth = 0;
+        int first = start + 1;
+        for (int i = first; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (depth == 0 && (ch == ',' || ch == '>')) {
+                collectFieldTargets(value.substring(first, i), index, many || collection, targets);
+                if (ch == '>') {
+                    break;
+                }
+                first = i + 1;
+            } else if (ch == '<') {
+                depth++;
+            } else if (ch == '>') {
+                depth--;
             }
         }
     }
@@ -193,9 +262,29 @@ public final class UmlDiagramBuilder {
         return List.copyOf(targets);
     }
 
+    // 删除泛型实参但保留内部类的二进制名称, 例如 Outer<T>$Inner<U>.
+    private static String rawType(String type) {
+        var result = new StringBuilder();
+        int depth = 0;
+        for (int i = 0; i < type.length(); i++) {
+            char ch = type.charAt(i);
+            if (ch == '<') {
+                depth++;
+            } else if (ch == '>') {
+                depth--;
+            } else if (depth == 0 && ch != '[' && ch != ']') {
+                result.append(ch);
+            }
+        }
+        return result.toString();
+    }
+
     private static List<String> typeCandidates(String type) {
         String normalized = type.replace("[]", "");
         List<String> result = new ArrayList<>();
+        if (normalized.contains(">$")) {
+            result.add(rawType(normalized));
+        }
         StringBuilder token = new StringBuilder();
         for (int i = 0; i < normalized.length(); i++) {
             char ch = normalized.charAt(i);

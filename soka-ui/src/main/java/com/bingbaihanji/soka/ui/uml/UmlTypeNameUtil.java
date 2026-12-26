@@ -88,13 +88,30 @@ public final class UmlTypeNameUtil {
         return lastComma < 0 ? inner : inner.substring(lastComma + 1);
     }
 
-    /** 当类型是数组或泛型(集合/映射)时返回 true */
+    /** 数组和真实集合是多值关系, Optional 或普通泛型类不是集合. */
     public static boolean isCollectionOrArray(String type) {
         if (type == null) {
             return false;
         }
-        String t = type.trim();
-        return t.endsWith("[]") || t.indexOf('<') >= 0;
+        String value = type.trim();
+        int generic = value.indexOf('<');
+        return value.endsWith("[]") || isCollectionType(generic < 0 ? value : value.substring(0, generic));
+    }
+
+    // 仅识别已知 JDK 容器, 不加载工作区中的任何类.
+    static boolean isCollectionType(String raw) {
+        if ("java.lang.Iterable".equals(raw)) {
+            return true;
+        }
+        String name = raw.replaceFirst("^java\\.util\\.(?:concurrent\\.)?", "");
+        return switch (name) {
+            case "Iterable", "Collection", "List", "ArrayList", "LinkedList", "Set", "SortedSet", "NavigableSet",
+                    "HashSet", "LinkedHashSet", "TreeSet", "EnumSet", "Queue", "Deque", "ArrayDeque", "PriorityQueue",
+                    "Map", "SortedMap", "NavigableMap", "HashMap", "LinkedHashMap", "TreeMap", "EnumMap", "WeakHashMap",
+                    "ConcurrentMap", "ConcurrentHashMap", "CopyOnWriteArrayList", "CopyOnWriteArraySet",
+                    "Vector", "Stack", "Hashtable", "BlockingQueue", "ConcurrentLinkedQueue" -> true;
+            default -> false;
+        };
     }
 
     /** 去掉包名前缀,保留元素类型的简单名称 */
@@ -104,17 +121,13 @@ public final class UmlTypeNameUtil {
         return dot >= 0 ? base.substring(dot + 1) : base;
     }
 
-    /**
-     * 当元素类型是非 JDK 的类,值得建立关系时返回 true.
-     * 注意:JAVA_CORE 简单名白名单意味着用户自定义的名为 String/List/Date 等的类也会被排除
-     * (继承自参考项目的启发式判定).
-     */
+    /** 只对未限定的名称使用简单名过滤, 不能误删业务包中的 Date 或 List. */
     public static boolean isUMLClassType(String type) {
         String simple = getSimpleName(type);
         if (simple.isEmpty()) {
             return false;
         }
-        if (JAVA_CORE.contains(simple)) {
+        if (JAVA_CORE.contains(getElementType(type))) {
             return false;
         }
         String base = getElementType(type);

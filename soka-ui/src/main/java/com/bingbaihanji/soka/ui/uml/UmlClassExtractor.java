@@ -9,9 +9,7 @@ import org.objectweb.asm.signature.SignatureVisitor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -41,7 +39,7 @@ public final class UmlClassExtractor {
         try {
             ClassReader reader = new ClassReader(classBytes);
             UmlClassVisitor visitor = new UmlClassVisitor(internalName);
-            reader.accept(visitor, 0);
+            reader.accept(visitor, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
             return visitor.build();
         } catch (RuntimeException e) {
             log.debug("UML 类提取失败: {}", internalName, e);
@@ -125,9 +123,9 @@ public final class UmlClassExtractor {
 
     /** 渲染纯类型签名(如 {@code Ljava/util/List<Lcom/Order;>;})为可读点分文本 */
     private static String renderTypeSignature(String signature) {
-        SigBuilder builder = new SigBuilder();
-        new SignatureReader(signature).acceptType(builder);
-        return builder.toString();
+        var result = new StringBuilder();
+        new SignatureReader(signature).acceptType(new SigBuilder(result::append));
+        return result.toString();
     }
 
     // ======================== 泛型签名渲染 ========================
@@ -257,247 +255,89 @@ public final class UmlClassExtractor {
         }
     }
 
-    /** 将一段类型签名渲染为 Java 风格文本;数组元素由独立子构建器负责并在 visitEnd 补 "[]" */
-    private static class SigBuilder extends SignatureVisitor {
+    /** 每个类型独立收集数组维度和泛型参数, 不依赖基元或类型变量的 visitEnd 回调. */
+    private static final class SigBuilder extends SignatureVisitor {
+        private final StringBuilder text = new StringBuilder();
+        private final Consumer<String> sink;
+        private int dimensions;
+        private boolean arguments;
 
-        private final StringBuilder sb = new StringBuilder();
-
-        private final Deque<Frame> frames = new ArrayDeque<>();
-
-        SigBuilder() {
+        SigBuilder(Consumer<String> sink) {
             super(Opcodes.ASM9);
-        }
-
-        @Override
-        public void visitFormalTypeParameter(String name) {
-            // 忽略类型参数声明
-        }
-
-        @Override
-        public SignatureVisitor visitClassBound() {
-            return NO_OP;
-        }
-
-        @Override
-        public SignatureVisitor visitInterfaceBound() {
-            return NO_OP;
-        }
-
-        @Override
-        public void visitBaseType(char descriptor) {
-            sb.append(baseTypeName(descriptor));
-        }
-
-        @Override
-        public void visitTypeVariable(String name) {
-            sb.append(name);
-        }
-
-        @Override
-        public void visitClassType(String name) {
-            sb.append(name.replace('/', '.'));
-            frames.push(new Frame());
-        }
-
-        @Override
-        public void visitInnerClassType(String name) {
-            sb.append('$').append(name);
-        }
-
-        @Override
-        public void visitTypeArgument() {
-            typeArgStart();
-            sb.append('?');
-        }
-
-        @Override
-        public SignatureVisitor visitTypeArgument(char wildcard) {
-            typeArgStart();
-            if (wildcard == SignatureVisitor.EXTENDS) {
-                sb.append("? extends ");
-            } else if (wildcard == SignatureVisitor.SUPER) {
-                sb.append("? super ");
-            }
-            return this;
-        }
-
-        private void typeArgStart() {
-            Frame f = frames.peek();
-            if (f == null) {
-                return;
-            }
-            if (f.args > 0) {
-                sb.append(", ");
-            } else {
-                sb.append('<');
-                f.angleOpened = true;
-            }
-            f.args++;
-        }
-
-        @Override
-        public void visitEnd() {
-            Frame f = frames.peek();
-            if (f != null) {
-                if (f.angleOpened) {
-                    sb.append('>');
-                }
-                frames.pop();
-            }
+            this.sink = sink;
         }
 
         @Override
         public SignatureVisitor visitArrayType() {
-            return new SignatureVisitor(Opcodes.ASM9) {
-
-                private final SigBuilder element = new SigBuilder();
-
-                @Override
-                public void visitBaseType(char d) {
-                    element.visitBaseType(d);
-                }
-
-                @Override
-                public void visitTypeVariable(String n) {
-                    element.visitTypeVariable(n);
-                }
-
-                @Override
-                public SignatureVisitor visitArrayType() {
-                    return new SignatureVisitor(Opcodes.ASM9) {
-
-                        private final SigBuilder inner = new SigBuilder();
-
-                        @Override
-                        public void visitBaseType(char d) {
-                            inner.visitBaseType(d);
-                        }
-
-                        @Override
-                        public void visitTypeVariable(String n) {
-                            inner.visitTypeVariable(n);
-                        }
-
-                        @Override
-                        public SignatureVisitor visitArrayType() {
-                            return new SignatureVisitor(Opcodes.ASM9) {
-
-                                private final SigBuilder inner2 = new SigBuilder();
-
-                                @Override
-                                public void visitBaseType(char d) {
-                                    inner2.visitBaseType(d);
-                                }
-
-                                @Override
-                                public void visitTypeVariable(String n) {
-                                    inner2.visitTypeVariable(n);
-                                }
-
-                                @Override
-                                public SignatureVisitor visitArrayType() {
-                                    return this;
-                                }
-
-                                @Override
-                                public void visitClassType(String n) {
-                                    inner2.visitClassType(n);
-                                }
-
-                                @Override
-                                public void visitInnerClassType(String n) {
-                                    inner2.visitInnerClassType(n);
-                                }
-
-                                @Override
-                                public void visitTypeArgument() {
-                                    inner2.visitTypeArgument();
-                                }
-
-                                @Override
-                                public SignatureVisitor visitTypeArgument(char w) {
-                                    return inner2.visitTypeArgument(w);
-                                }
-
-                                @Override
-                                public void visitEnd() {
-                                    sb.append(inner2).append("[]");
-                                }
-                            };
-                        }
-
-                        @Override
-                        public void visitClassType(String n) {
-                            inner.visitClassType(n);
-                        }
-
-                        @Override
-                        public void visitInnerClassType(String n) {
-                            inner.visitInnerClassType(n);
-                        }
-
-                        @Override
-                        public void visitTypeArgument() {
-                            inner.visitTypeArgument();
-                        }
-
-                        @Override
-                        public SignatureVisitor visitTypeArgument(char w) {
-                            return inner.visitTypeArgument(w);
-                        }
-
-                        @Override
-                        public void visitEnd() {
-                            sb.append(inner).append("[]");
-                        }
-                    };
-                }
-
-                @Override
-                public void visitClassType(String n) {
-                    element.visitClassType(n);
-                }
-
-                @Override
-                public void visitInnerClassType(String n) {
-                    element.visitInnerClassType(n);
-                }
-
-                @Override
-                public void visitTypeArgument() {
-                    element.visitTypeArgument();
-                }
-
-                @Override
-                public SignatureVisitor visitTypeArgument(char w) {
-                    return element.visitTypeArgument(w);
-                }
-
-                @Override
-                public void visitEnd() {
-                    sb.append(element).append("[]");
-                }
-            };
+            dimensions++;
+            return this;
         }
 
         @Override
-        public String toString() {
-            return sb.toString();
+        public void visitBaseType(char descriptor) {
+            finish(baseTypeName(descriptor));
         }
 
-        private static final class Frame {
+        @Override
+        public void visitTypeVariable(String name) {
+            finish(name);
+        }
 
-            boolean angleOpened;
+        @Override
+        public void visitClassType(String name) {
+            text.append(name.replace('/', '.'));
+        }
 
-            int args;
+        @Override
+        public void visitInnerClassType(String name) {
+            closeArguments();
+            text.append('$').append(name);
+        }
+
+        @Override
+        public void visitTypeArgument() {
+            startArgument();
+            text.append('?');
+        }
+
+        @Override
+        public SignatureVisitor visitTypeArgument(char wildcard) {
+            startArgument();
+            if (wildcard == SignatureVisitor.EXTENDS) {
+                text.append("? extends ");
+            } else if (wildcard == SignatureVisitor.SUPER) {
+                text.append("? super ");
+            }
+            return new SigBuilder(text::append);
+        }
+
+        // 每个嵌套类可分别拥有自己的类型参数.
+        private void startArgument() {
+            text.append(arguments ? ", " : "<");
+            arguments = true;
+        }
+
+        // 在类型结束或进入嵌套类时闭合尖括号.
+        private void closeArguments() {
+            if (arguments) {
+                text.append('>');
+                arguments = false;
+            }
+        }
+
+        @Override
+        public void visitEnd() {
+            closeArguments();
+            finish(text.toString());
+        }
+
+        // 每个类型只向上层提交一次.
+        private void finish(String type) {
+            sink.accept(type + "[]".repeat(dimensions));
         }
     }
 
-    /**
-     * 解析方法签名,逐个收集参数类型与返回类型.
-     * 注意:ASM 对类型变量({@code TT;})与基元类型不会回调 visitEnd,
-     * 因此依赖 {@link CaptureBuilder} 在「顶层类型完成」时收集.
-     */
+    /** 分别收集方法参数和返回值, 不将类型参数声明当成方法参数. */
     private static final class MethodSigParser extends SignatureVisitor {
 
         private final List<String> params = new ArrayList<>();
@@ -525,12 +365,12 @@ public final class UmlClassExtractor {
 
         @Override
         public SignatureVisitor visitParameterType() {
-            return new CaptureBuilder(params::add);
+            return new SigBuilder(params::add);
         }
 
         @Override
         public SignatureVisitor visitReturnType() {
-            return new CaptureBuilder(s -> returnType = s);
+            return new SigBuilder(s -> returnType = s);
         }
 
         List<String> params() {
@@ -539,159 +379,6 @@ public final class UmlClassExtractor {
 
         String returnType() {
             return returnType;
-        }
-    }
-
-    /** 类型渲染构建器:在顶层类型完成时(含无 visitEnd 的类型变量/基元类型/数组)向 sink 回调渲染文本 */
-    private static final class CaptureBuilder extends SigBuilder {
-
-        private final Consumer<String> sink;
-
-        private int depth;
-
-        CaptureBuilder(Consumer<String> sink) {
-            super();
-            this.sink = sink;
-        }
-
-        @Override
-        public void visitBaseType(char descriptor) {
-            super.visitBaseType(descriptor);
-            if (depth == 0) {
-                sink.accept(toString());
-            }
-        }
-
-        @Override
-        public void visitTypeVariable(String name) {
-            super.visitTypeVariable(name);
-            if (depth == 0) {
-                sink.accept(toString());
-            }
-        }
-
-        @Override
-        public void visitClassType(String name) {
-            depth++;
-            super.visitClassType(name);
-        }
-
-        @Override
-        public void visitEnd() {
-            super.visitEnd();
-            if (depth > 0) {
-                depth--;
-            }
-            if (depth == 0) {
-                sink.accept(toString());
-            }
-        }
-
-        @Override
-        public SignatureVisitor visitArrayType() {
-            // 注意:基元/类型变量的数组元素 ASM 不回调 visitEnd,将回退到描述符路径
-            SignatureVisitor element = super.visitArrayType();
-            return new DelegatingSignatureVisitor(element) {
-
-                @Override
-                public void visitEnd() {
-                    super.visitEnd();
-                    if (depth == 0) {
-                        sink.accept(toString());
-                    }
-                }
-            };
-        }
-    }
-
-    /** 通用转发访问器:将全部签名事件原样转发给委托访问器,用于在数组子访问器外再包一层钩子 */
-    private static class DelegatingSignatureVisitor extends SignatureVisitor {
-
-        private final SignatureVisitor delegate;
-
-        DelegatingSignatureVisitor(SignatureVisitor delegate) {
-            super(Opcodes.ASM9);
-            this.delegate = delegate;
-        }
-
-        @Override
-        public void visitFormalTypeParameter(String name) {
-            delegate.visitFormalTypeParameter(name);
-        }
-
-        @Override
-        public SignatureVisitor visitClassBound() {
-            return delegate.visitClassBound();
-        }
-
-        @Override
-        public SignatureVisitor visitInterfaceBound() {
-            return delegate.visitInterfaceBound();
-        }
-
-        @Override
-        public SignatureVisitor visitSuperclass() {
-            return delegate.visitSuperclass();
-        }
-
-        @Override
-        public SignatureVisitor visitInterface() {
-            return delegate.visitInterface();
-        }
-
-        @Override
-        public SignatureVisitor visitParameterType() {
-            return delegate.visitParameterType();
-        }
-
-        @Override
-        public SignatureVisitor visitReturnType() {
-            return delegate.visitReturnType();
-        }
-
-        @Override
-        public SignatureVisitor visitExceptionType() {
-            return delegate.visitExceptionType();
-        }
-
-        @Override
-        public void visitBaseType(char descriptor) {
-            delegate.visitBaseType(descriptor);
-        }
-
-        @Override
-        public void visitTypeVariable(String name) {
-            delegate.visitTypeVariable(name);
-        }
-
-        @Override
-        public SignatureVisitor visitArrayType() {
-            return new DelegatingSignatureVisitor(delegate.visitArrayType());
-        }
-
-        @Override
-        public void visitClassType(String name) {
-            delegate.visitClassType(name);
-        }
-
-        @Override
-        public void visitInnerClassType(String name) {
-            delegate.visitInnerClassType(name);
-        }
-
-        @Override
-        public void visitTypeArgument() {
-            delegate.visitTypeArgument();
-        }
-
-        @Override
-        public SignatureVisitor visitTypeArgument(char wildcard) {
-            return delegate.visitTypeArgument(wildcard);
-        }
-
-        @Override
-        public void visitEnd() {
-            delegate.visitEnd();
         }
     }
 }

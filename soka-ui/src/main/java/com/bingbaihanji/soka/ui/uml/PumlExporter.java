@@ -103,19 +103,7 @@ public final class PumlExporter {
             sb.append(relationshipLine(r, child, parent, theme));
         }
 
-        // 注解应用边(黄点线).当前 builder 不会把注解类型入队成图节点,
-        // 因此 alias.get(ann) 通常为 null;保留此块以对齐参考项目,属前瞻性代码.
-        String annotationSpec = theme.dark() ? "[#C9B45A,dotted]" : "[#999900,dotted]";
-        for (UmlClass c : diagram.classes()) {
-            for (String ann : c.annotationNames()) {
-                String annAlias = alias.get(ann);
-                if (annAlias != null && !annAlias.equals(alias.get(c.internalName()))) {
-                    sb.append(alias.get(c.internalName()))
-                            .append(" -").append(annotationSpec).append("- ")
-                            .append(annAlias).append('\n');
-                }
-            }
-        }
+        // 注解依赖已由类图构建器统一生成.
         sb.append("@enduml");
         return sb.toString();
     }
@@ -208,8 +196,7 @@ public final class PumlExporter {
         String spec = arrowSpec(r.type(), theme);
         String head = switch (r.type()) {
             case GENERALIZATION, REALIZATION -> "^";
-            case DEPENDENCY -> ">";
-            case ASSOCIATION -> "";
+            case DEPENDENCY, ASSOCIATION -> ">";
         };
         String fromCard = r.fromCardinality() == null ? "" : "\"" + r.fromCardinality() + "\" ";
         String toCard = r.toCardinality() == null ? "" : " \"" + r.toCardinality() + "\"";

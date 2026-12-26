@@ -691,18 +691,18 @@ public final class UmlDiagramRenderer {
         if (r.type() == RelationType.GENERALIZATION || r.type() == RelationType.REALIZATION) {
             Point2D previous = previousPoint(points, end);
             hollowArrow(pane, previous, end, color);
-        } else if (r.type() == RelationType.DEPENDENCY) {
+        } else {
             Point2D previous = previousPoint(points, end);
-            filledArrow(pane, previous, end, color);
+            openArrow(pane, previous, end, color);
         }
 
         if (r.toCardinality() != null && !r.toCardinality().isBlank()) {
-            double midX = (start.getX() + end.getX()) / 2.0;
-            double midY = (start.getY() + end.getY()) / 2.0;
+            // 多重性标在目标端而非折线外的几何中心.
+            Point2D anchor = end.add(previousPoint(points, end).subtract(end).normalize().multiply(20));
             Label card = new Label(r.toCardinality());
             card.setStyle("-fx-text-fill:" + color + ";-fx-font-size:10px;");
-            card.setLayoutX(midX + 4);
-            card.setLayoutY(midY - 10);
+            card.setLayoutX(anchor.getX() + 4);
+            card.setLayoutY(anchor.getY() - 10);
             pane.getChildren().add(card);
         }
     }
@@ -776,18 +776,18 @@ public final class UmlDiagramRenderer {
         pane.getChildren().add(tri);
     }
 
-    /** 实心小三角(依赖箭头) */
-    private static void filledArrow(Pane pane, Point2D start, Point2D end, String color) {
+    /** 使用开口箭头表示关联或依赖的目标端. */
+    private static void openArrow(Pane pane, Point2D start, Point2D end, String color) {
         double angle = Math.atan2(end.getY() - start.getY(), end.getX() - start.getX());
         double cos = Math.cos(angle);
         double sin = Math.sin(angle);
-        Polygon tri = new Polygon(
-                end.getX(), end.getY(),
+        var tri = new javafx.scene.shape.Polyline(
                 end.getX() - EDGE_ARROW * cos + EDGE_ARROW * 0.45 * sin,
                 end.getY() - EDGE_ARROW * sin - EDGE_ARROW * 0.45 * cos,
+                end.getX(), end.getY(),
                 end.getX() - EDGE_ARROW * cos - EDGE_ARROW * 0.45 * sin,
                 end.getY() - EDGE_ARROW * sin + EDGE_ARROW * 0.45 * cos);
-        tri.setFill(Color.web(color));
+        tri.setStroke(Color.web(color));
         pane.getChildren().add(tri);
     }
 
