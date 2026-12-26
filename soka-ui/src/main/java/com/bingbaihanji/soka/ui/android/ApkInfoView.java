@@ -5,7 +5,10 @@ import com.bingbaihanji.soka.model.android.ApkInfo;
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
 import javafx.geometry.Insets;
 import javafx.scene.Node;
+import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Label;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.MouseButton;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
 import javafx.scene.control.ScrollPane;
@@ -25,7 +28,7 @@ public final class ApkInfoView extends ScrollPane {
         VBox root = new VBox(12);
         root.setPadding(new Insets(16));
         root.getChildren().add(title());
-        root.getChildren().add(section(I18nUtil.getString("apk.info.basic"), basic(info)));
+        root.getChildren().add(section(I18nUtil.getString("apk.info.basic"), basic(info, openClass)));
         root.getChildren().add(section(I18nUtil.getString("apk.info.permissions"),
                 listOrEmpty(info.permissions(), I18nUtil.getString("apk.info.noData"))));
         root.getChildren().add(section(I18nUtil.getString("apk.info.components"),
@@ -42,7 +45,7 @@ public final class ApkInfoView extends ScrollPane {
         return label;
     }
 
-    private static Node basic(ApkInfo info) {
+    private static Node basic(ApkInfo info, Consumer<String> openClass) {
         GridPane grid = new GridPane();
         grid.setHgap(12);
         grid.setVgap(6);
@@ -50,8 +53,8 @@ public final class ApkInfoView extends ScrollPane {
         addRow(grid, row++, I18nUtil.getString("apk.info.package"), info.packageName());
         addRow(grid, row++, I18nUtil.getString("apk.info.version"), versionText(info));
         addRow(grid, row++, I18nUtil.getString("apk.info.sdk"), sdkText(info));
-        addRow(grid, row++, I18nUtil.getString("apk.info.application"), info.applicationClass());
-        addRow(grid, row++, I18nUtil.getString("apk.info.mainActivity"), info.mainActivity());
+        addClassRow(grid, row++, "apk.info.application", info.applicationClass(), openClass);
+        addClassRow(grid, row++, "apk.info.mainActivity", info.mainActivity(), openClass);
         addRow(grid, row++, I18nUtil.getString("apk.info.classes"),
                 Integer.toString(info.classCount()));
         addRow(grid, row++, I18nUtil.getString("apk.info.dexCount"),
@@ -59,6 +62,17 @@ public final class ApkInfoView extends ScrollPane {
         addRow(grid, row++, I18nUtil.getString("apk.info.duplicateClasses"),
                 Integer.toString(info.duplicateClasses().size()));
         return grid;
+    }
+
+    private static void addClassRow(GridPane grid, int row, String key, String name, Consumer<String> openClass) {
+        if (name == null || name.isBlank()) {
+            addRow(grid, row, I18nUtil.getString(key), name);
+            return;
+        }
+        Hyperlink link = new Hyperlink(name);
+        link.setOnAction(event -> openClass.accept(name));
+        grid.add(new Label(I18nUtil.getString(key) + ":"), 0, row);
+        grid.add(link, 1, row);
     }
 
     private static String versionText(ApkInfo info) {
@@ -82,21 +96,34 @@ public final class ApkInfoView extends ScrollPane {
         list.getItems().addAll(info.components());
         list.setPrefHeight(180);
         list.setCellFactory(view -> new ListCell<>() {
+            {
+                setOnMouseClicked(event -> {
+                    if (!isEmpty() && event.getButton() == MouseButton.PRIMARY
+                            && (event.getClickCount() == 2 || event.isShortcutDown() && event.getClickCount() == 1)) {
+                        navigate(getItem(), openClass);
+                    }
+                });
+            }
+
             @Override
             protected void updateItem(ApkComponent item, boolean empty) {
                 super.updateItem(item, empty);
                 setText(empty || item == null ? "" : componentText(item));
             }
         });
-        list.setOnMouseClicked(event -> {
-            if (event.getClickCount() == 2) {
-                ApkComponent selected = list.getSelectionModel().getSelectedItem();
-                if (selected != null && !selected.name().isBlank()) {
-                    openClass.accept(selected.name());
-                }
+        list.setOnKeyPressed(event -> {
+            if (event.getCode() == KeyCode.ENTER || event.getCode() == KeyCode.B && event.isShortcutDown()) {
+                navigate(list.getSelectionModel().getSelectedItem(), openClass);
+                event.consume();
             }
         });
         return list;
+    }
+
+    private static void navigate(ApkComponent selected, Consumer<String> openClass) {
+        if (selected != null && !selected.name().isBlank()) {
+            openClass.accept(selected.name());
+        }
     }
 
     private static String componentText(ApkComponent component) {
@@ -104,7 +131,11 @@ public final class ApkInfoView extends ScrollPane {
                 ? " " + I18nUtil.getString("apk.info.component.exported") : "")
                 + (component.enabled()
                 ? "" : " " + I18nUtil.getString("apk.info.component.disabled"));
-        return componentType(component.type()) + "  " + component.name() + flags;
+        String label = component.declaredName();
+        if (!component.name().isBlank() && !label.equals(component.name())) {
+            label += " → " + component.name();
+        }
+        return componentType(component.type()) + "  " + label + flags;
     }
 
     private static String componentType(ApkComponent.ComponentType type) {

@@ -52,12 +52,13 @@ public final class SokaPlugins {
                     () -> "Plugin load error: " + error.pluginId() + " (" + error.jarPath() + ")",
                     error.cause());
         }
+        // 扩展已经在加载期注册. onStart 启动的 MCP 线程此时就需要构造完整的引擎列表.
+        manager = pluginManager;
         try {
             pluginManager.startPlugins();
         } catch (RuntimeException e) {
             LOGGER.log(System.Logger.Level.ERROR, () -> "Failed to start plugins", e);
         }
-        manager = pluginManager;
         started = true;
     }
 

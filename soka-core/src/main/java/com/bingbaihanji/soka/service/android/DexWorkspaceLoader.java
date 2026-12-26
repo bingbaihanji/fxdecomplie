@@ -61,7 +61,9 @@ public final class DexWorkspaceLoader {
             Workspace workspace = new Workspace(dexFile.getName(), dexFile, treeRoot, false,
                     WorkspaceIndex.EMPTY, contentStamp, WorkspaceKind.DEX, null, classes);
             workspace.registerCloseable(provider);
-            provider.prefetchAll();
+            workspace.bindDexInfo(provider.dexInfos(), provider::conversionWarnings, provider::readSmali,
+                    provider::inputFor);
+            // 访问 JVM 视图或 class 引擎时才按 DEX 转换, 避免原生浏览与索引触发全包转换.
             return workspace;
         } catch (IOException e) {
             provider.close();

@@ -48,7 +48,7 @@ public class McpPlugin extends AbstractPlugin {
     public void onStart() {
         McpPluginService current = service;
         if (current != null) {
-            context().getThreadFactory().newThread(current::startIfEnabled).start();
+            context().getThreadFactory().newThread(current.startRequest()).start();
         }
     }
 

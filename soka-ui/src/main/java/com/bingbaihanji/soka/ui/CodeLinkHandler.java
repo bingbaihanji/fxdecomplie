@@ -1,6 +1,9 @@
 package com.bingbaihanji.soka.ui;
 
 import com.bingbaihanji.soka.model.workspace.CodeMetadata;
+import javafx.event.EventHandler;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyEvent;
 import javafx.scene.input.MouseButton;
 import javafx.scene.input.MouseEvent;
 import jfx.incubator.scene.control.richtext.CodeArea;
@@ -28,7 +31,7 @@ public final class CodeLinkHandler {
             "extends", "false", "final", "finally", "float", "for", "goto", "if",
             "implements", "import", "instanceof", "int", "interface", "long", "native",
             "new", "null", "package", "private", "protected", "public", "return",
-            "short", "static", "strictfp", "super", "switch", "synchronized", "this",
+            "short", "static", "strictfp", "switch", "synchronized",
             "throw", "throws", "transient", "true", "try", "void", "volatile", "while",
             "var", "record", "sealed", "permits", "yield", "module", "requires",
             "exports", "opens", "to", "uses", "provides", "with", "transitive",
@@ -62,38 +65,70 @@ public final class CodeLinkHandler {
     public static void install(CodeArea codeArea, CodeMetadata metadata,
                                BiConsumer<Integer, String> onTokenNavigate,
                                Consumer<CodeMetadata.Reference> onNavigate) {
-        if (codeArea == null) {
+        installAtPosition(codeArea, metadata, onTokenNavigate == null ? null
+                : (line, token, column) -> onTokenNavigate.accept(line, token), onNavigate);
+    }
+
+    /** 传递真实点击列, 不以同一行的第一次文本匹配替代. */
+    @FunctionalInterface
+    public interface TokenNavigator {
+        void navigate(int line, String token, int column);
+    }
+
+    private static final String KEY_HANDLER = "CODE_LINK_KEY_HANDLER";
+
+    /** 鼠标和快捷键共用同一入口. 旧视图没有位置回调时仍使用 metadata. */
+    public static void installAtPosition(CodeArea area, CodeMetadata metadata, TokenNavigator navigator,
+                                         Consumer<CodeMetadata.Reference> onNavigate) {
+        if (area == null) {
             return;
         }
-        // 先移除旧处理器
-        uninstall(codeArea);
-        javafx.event.EventHandler<javafx.scene.input.MouseEvent> handler = event -> {
-            if (event.getButton() == MouseButton.PRIMARY && event.isControlDown()) {
-                var pos = codeArea.getTextPosition(event.getScreenX(), event.getScreenY());
-                int line = pos == null ? codeArea.getCaretPosition().index() + 1 : pos.index() + 1;
-                NavigationToken navToken = navigationTokenRangeAt(codeArea.getText(), pos);
-                String token = navToken == null ? "" : navToken.token();
-                if (!isPackageNavigationContext(codeArea.getText(), navToken)) {
-                    var refs = metadata == null ? List.<CodeMetadata.Reference>of()
-                            : metadata.getRefsAtLine(line);
-                    CodeMetadata.Reference ref = selectReference(refs, token,
-                            navToken == null ? -1 : lineColumn(codeArea.getText(), navToken.startOffset()));
-                    if (ref != null && onNavigate != null) {
-                        onNavigate.accept(ref);
-                        event.consume();
-                        return;
-                    }
-                }
-
-                if (onTokenNavigate != null && !token.isBlank()) {
-                    onTokenNavigate.accept(line, token);
-                    event.consume();
-                    return;
+        installPositionHandler(area, pos -> {
+            String text = area.getText();
+            NavigationToken token = navigationTokenRangeAt(text, pos);
+            if (token == null) {
+                return;
+            }
+            int line = pos.index() + 1;
+            if (navigator != null) {
+                navigator.navigate(line, token.token(), pos.offset());
+            } else if (metadata != null && onNavigate != null && !isPackageNavigationContext(text, token)) {
+                var ref = selectReference(metadata.getRefsAtLine(line), token.token(), pos.offset());
+                if (ref != null) {
+                    onNavigate.accept(ref);
                 }
             }
+        });
+    }
+
+    /** 对非 Java 文本复用同一套鼠标与按键绑定, 不应用 Java 关键字过滤. */
+    public static void installOffsets(CodeArea area, String text, java.util.function.IntConsumer navigate) {
+        installPositionHandler(area, pos -> {
+            if (pos != null) {
+                navigate.accept(flatOffset(text, pos));
+            }
+        });
+    }
+
+    private static void installPositionHandler(CodeArea area, Consumer<TextPos> navigate) {
+        uninstall(area);
+        EventHandler<MouseEvent> mouse = event -> {
+            if (event.getButton() == MouseButton.PRIMARY && event.isShortcutDown()
+                    && !event.isAltDown() && !event.isShiftDown()) {
+                navigate.accept(area.getTextPosition(event.getScreenX(), event.getScreenY()));
+                event.consume();
+            }
         };
-        codeArea.getProperties().put(LINK_HANDLER_KEY, handler);
-        codeArea.addEventHandler(MouseEvent.MOUSE_CLICKED, handler);
+        EventHandler<KeyEvent> key = event -> {
+            if (event.getCode() == KeyCode.B && event.isShortcutDown() && !event.isAltDown() && !event.isShiftDown()) {
+                navigate.accept(area.getCaretPosition());
+                event.consume();
+            }
+        };
+        area.getProperties().put(LINK_HANDLER_KEY, mouse);
+        area.getProperties().put(KEY_HANDLER, key);
+        area.addEventHandler(MouseEvent.MOUSE_CLICKED, mouse);
+        area.addEventFilter(KeyEvent.KEY_PRESSED, key);
     }
 
     /** 移除之前在 CodeArea 上安装的导航处理器 */
@@ -102,7 +137,11 @@ public final class CodeLinkHandler {
         if (codeArea == null) {
             return;
         }
-        var handler = (javafx.event.EventHandler<javafx.scene.input.MouseEvent>)
+        var key = (EventHandler<KeyEvent>) codeArea.getProperties().remove(KEY_HANDLER);
+        if (key != null) {
+            codeArea.removeEventFilter(KeyEvent.KEY_PRESSED, key);
+        }
+        var handler = (EventHandler<MouseEvent>)
                 codeArea.getProperties().remove(LINK_HANDLER_KEY);
         if (handler != null) {
             codeArea.removeEventHandler(MouseEvent.MOUSE_CLICKED, handler);
@@ -158,15 +197,6 @@ public final class CodeLinkHandler {
             }
         }
         return bestWithColumn != null ? bestWithColumn : bestNoColumn;
-    }
-
-    private static int lineColumn(String text, int offset) {
-        if (text == null || offset < 0) {
-            return -1;
-        }
-        int bounded = Math.min(offset, text.length());
-        int lineStart = text.lastIndexOf('\n', Math.max(0, bounded - 1));
-        return bounded - (lineStart < 0 ? 0 : lineStart + 1);
     }
 
     /** 从指定文本位置提取可导航的 Java 标识符(类名或成员引用) */
@@ -356,7 +386,7 @@ public final class CodeLinkHandler {
         if (isClassNameSegment(segment)) {
             String ownerClass = ownerClassReference(ownerPrefix);
             if (!ownerClass.isBlank() && isLikelyStaticMemberSegment(segment)) {
-                return ownerClass;
+                return segment;
             }
             String classRef = qualified.substring(0, segmentEnd);
             if (looksLikeQualifiedClassReference(classRef)) {

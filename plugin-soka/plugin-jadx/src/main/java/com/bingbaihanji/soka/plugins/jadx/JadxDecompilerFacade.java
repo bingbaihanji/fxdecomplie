@@ -1,10 +1,14 @@
 package com.bingbaihanji.soka.plugins.jadx;
 
+import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
 import jadx.api.JadxArgs;
 import jadx.api.JavaClass;
+import jadx.core.dex.attributes.AType;
+import jadx.core.dex.nodes.ClassNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.HashSet;
 import java.util.List;
 
 /**
@@ -47,9 +51,17 @@ public final class JadxDecompilerFacade {
     }
 
     public String decompile(JadxDecompilerRequest request) {
-        JadxDecompilerResult result = decompileResult(request);
+        return decompile(request, null);
+    }
+
+    // 两种输入统一结果与诊断协议.
+    String decompile(JadxDecompilerRequest request, DexDecompiler.Input dex) {
+        JadxDecompilerResult result = decompileResult(request, dex);
         if (result.isSuccess()) {
             return result.source();
+        }
+        if (result.status() == JadxResultStatus.PARTIAL) {
+            return "// JADX partial: errors in target class\n" + result.source();
         }
         JadxDiagnostic diag = result.diagnostic();
         return "// jadx decompile failed: " + sanitize(diag != null ? diag.message() : "unknown error")
@@ -61,10 +73,15 @@ public final class JadxDecompilerFacade {
      * 结构化反编译,返回包含状态和诊断信息的结果对象
      */
     public JadxDecompilerResult decompileResult(JadxDecompilerRequest request) {
+        return decompileResult(request, null);
+    }
+
+    // 原生输入只解析包含目标类的 DEX, 不读转换后的 class.
+    private JadxDecompilerResult decompileResult(JadxDecompilerRequest request, DexDecompiler.Input dex) {
         long start = System.currentTimeMillis();
         String typeName = request == null ? "" : request.typeName();
         try {
-            JadxInputPlan inputPlan = inputBuilder.build(request);
+            JadxInputPlan inputPlan = dex == null ? inputBuilder.build(request) : inputBuilder.buildDex(request, dex);
             JadxArgs args = JadxArgsFactory.create(request.options());
             try (jadx.api.JadxDecompiler jadx =
                          new jadx.api.JadxDecompiler(args)
@@ -83,7 +100,9 @@ public final class JadxDecompilerFacade {
 
                 JavaClass targetClass = JadxOutputSelector.select(classes, inputPlan.targetType());
                 if (targetClass == null) {
-                    targetClass = classes.getFirst();
+                    return new JadxDecompilerResult(null, JadxResultStatus.TARGET_NOT_FOUND,
+                            new JadxDiagnostic(JadxResultStatus.TARGET_NOT_FOUND, "target class not found",
+                                    inputPlan.targetType(), System.currentTimeMillis() - start));
                 }
 
                 String source = targetClass.getCode();
@@ -96,6 +115,11 @@ public final class JadxDecompilerFacade {
                                     "empty output", inputPlan.targetType(), elapsed));
                 }
 
+                if (hasErrors(targetClass)) {
+                    return new JadxDecompilerResult(source, JadxResultStatus.PARTIAL,
+                            new JadxDiagnostic(JadxResultStatus.PARTIAL, "errors in target class",
+                                    inputPlan.targetType(), elapsed));
+                }
                 if (args.isDeobfuscationOn()) {
                     JadxProjectRenameSynchronizer.syncDeobfAliases(
                             request.context().workspaceHash(), classes);
@@ -112,7 +136,7 @@ public final class JadxDecompilerFacade {
             String message = e.getMessage() == null || e.getMessage().isBlank()
                     ? e.getClass().getSimpleName() : e.getMessage();
             if (isInterruptRelated(e)) {
-                log.debug("jadx decompile cancelled: {} ({}ms): {}", typeName, elapsed, message);
+                throw new java.util.concurrent.CancellationException("jadx cancelled: " + typeName);
             } else {
                 log.error("jadx decompile exception: {} ({}ms): {}", typeName, elapsed, message, e);
             }
@@ -120,5 +144,16 @@ public final class JadxDecompilerFacade {
                     new JadxDiagnostic(JadxResultStatus.EXCEPTION,
                             sanitize(message), typeName.isBlank() ? null : typeName, elapsed));
         }
+    }
+
+    // 只统计目标输出包含的类, 不因其他依赖的错误拒绝完整结果.
+    private static boolean hasErrors(JavaClass target) {
+        var root = target.getClassNode().getTopParentClass();
+        var classes = new HashSet<ClassNode>();
+        classes.add(root);
+        root.getInnerAndInlinedClassesRecursive(classes);
+        return classes.stream().anyMatch(cls -> cls.contains(AType.JADX_ERROR)
+                || cls.getMethods().stream().anyMatch(method -> method.contains(AType.JADX_ERROR))
+                || cls.getFields().stream().anyMatch(field -> field.contains(AType.JADX_ERROR)));
     }
 }

@@ -2,11 +2,14 @@ package com.bingbaihanji.soka.model.workspace;
 
 import com.bingbaihanji.soka.model.android.ApkInfo;
 import com.bingbaihanji.soka.model.android.DexClassInfo;
+import com.bingbaihanji.soka.model.android.DexInfo;
+import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
 import com.bingbaihanji.soka.api.util.ClassNameUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -15,6 +18,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * 工作区数据模型表示一个已打开的JAR/ZIP/目录,包含工作区身份 元数据和文件树,
@@ -178,6 +183,52 @@ public class Workspace implements AutoCloseable {
         return androidClasses;
     }
 
+    private List<DexInfo> dexInfos = List.of();
+    private volatile Supplier<List<String>> conversionWarnings = List::of;
+
+    private volatile SmaliReader smaliReader;
+    private volatile Function<String, DexDecompiler.Input> dexInputs;
+
+    /** Android 工作区的原始指令读取入口. */
+    @FunctionalInterface
+    public interface SmaliReader {
+        /** 按内部名读取指定类的 Smali. */
+        String read(String internalName) throws IOException;
+    }
+
+    /** 在工作区发布前绑定只读 DEX 摘要与运行期转换诊断. */
+    public void bindDexInfo(List<DexInfo> infos, Supplier<List<String>> warnings, SmaliReader reader,
+                            Function<String, DexDecompiler.Input> inputs) {
+        dexInfos = List.copyOf(infos);
+        conversionWarnings = Objects.requireNonNull(warnings);
+        smaliReader = Objects.requireNonNull(reader);
+        dexInputs = Objects.requireNonNull(inputs);
+    }
+
+    /** 使用与类树相同的 MultiDex 去重顺序定位 DEX, 不触发 class 转换. */
+    public Optional<DexDecompiler.Input> dexInput(String path) {
+        var inputs = dexInputs;
+        return closed || inputs == null ? Optional.empty()
+                : Optional.ofNullable(inputs.apply(ClassNameUtil.normalizeInternalName(path)));
+    }
+
+    /** 只提供原始 DEX 的反汇编, 不以 JVM 指令替代. */
+    public String readSmali(String internalName) throws IOException {
+        SmaliReader reader = smaliReader;
+        if (closed || reader == null) {
+            throw new IOException("工作区无可用的 DEX");
+        }
+        return reader.read(internalName);
+    }
+
+    public List<DexInfo> dexInfos() {
+        return dexInfos;
+    }
+
+    public List<String> conversionWarnings() {
+        return List.copyOf(conversionWarnings.get());
+    }
+
     /** 注册工作区级资源,关闭工作区时在节点 cleanup 之后关闭. */
     public void registerCloseable(AutoCloseable closeable) {
         resources.register(closeable);
@@ -266,6 +317,9 @@ public class Workspace implements AutoCloseable {
                 return;
             }
             closed = true;
+            smaliReader = null;
+            dexInputs = null;
+            conversionWarnings = List::of;
         }
         indexState.cancel();
         if (treeRoot != null) {

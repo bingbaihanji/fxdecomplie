@@ -11,6 +11,7 @@ import javafx.scene.layout.Priority;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
 
+import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -58,6 +59,11 @@ public class CodeContentDeck extends VBox {
 
     /** 类文件字节码,Smali/Bytecode 按需读取 */
     private final byte[] classBytes;
+
+    // 仅 Android 工作区绑定原始指令读取器, 首次选择 Smali 时再读取.
+    private Callable<String> smaliReader;
+    // 原生 DEX 打开时不等待转换, 仅访问 JVM 视图才读取 class.
+    private Callable<byte[]> classReader;
 
     /** 防止 setSelected→action→selectTab 死循环 */
     private boolean suppressAction;
@@ -129,6 +135,13 @@ public class CodeContentDeck extends VBox {
         };
     }
 
+    // Android 指令来自原始 DEX, 普通 class 则继续展示 JVM 助记符.
+    void bindAndroidReaders(Callable<String> reader, Callable<byte[]> bytecode) {
+        smaliReader = reader;
+        classReader = bytecode;
+        buttons[TAB_SMALI].setText(I18nUtil.getString("tab.smali"));
+    }
+
     /** 构建底部标签栏 */
     private HBox buildBottomBar() {
         HBox bar = new HBox(2);
@@ -136,7 +149,7 @@ public class CodeContentDeck extends VBox {
         bar.setMinHeight(30);
 
         addToggle(bar, 0, "tab.code");
-        addToggle(bar, 1, "tab.smali");
+        addToggle(bar, TAB_SMALI, "tab.jvmInstructions");
         addToggle(bar, 2, "tab.bytecode");
         addToggle(bar, 3, "tab.simple");
         addToggle(bar, 4, "tab.hex");
@@ -199,10 +212,10 @@ public class CodeContentDeck extends VBox {
     private AbstractCodeContentPanel createPanel(int index) {
         AbstractCodeContentPanel panel = switch (index) {
             case TAB_CODE -> new SourceContentPanel(sourceCode);
-            case TAB_SMALI -> new SmaliContentPanel(classBytes);
-            case TAB_BYTECODE -> new BytecodeContentPanel(classBytes);
+            case TAB_SMALI -> new SmaliContentPanel(classBytes, smaliReader);
+            case TAB_BYTECODE -> new BytecodeContentPanel(classBytes, classReader);
             case TAB_SIMPLE -> new SimpleContentPanel(sourceCode);
-            case TAB_HEX -> new HexContentPanel(classBytes, theme);
+            case TAB_HEX -> new HexContentPanel(classBytes, theme, classReader);
             default -> throw new IllegalArgumentException("未知面板索引: " + index);
         };
         panel.setFontSettings(fontFamily, fontSize, lineNumbersEnabled);
@@ -362,6 +375,8 @@ public class CodeContentDeck extends VBox {
 
     /** 释放所有面板资源 */
     public void dispose() {
+        smaliReader = null;
+        classReader = null;
         cancelGen.incrementAndGet();
         for (AbstractCodeContentPanel panel : panels) {
             if (panel != null) {

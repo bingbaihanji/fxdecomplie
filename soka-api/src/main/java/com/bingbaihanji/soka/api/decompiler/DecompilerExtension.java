@@ -18,6 +18,11 @@ public interface DecompilerExtension {
     /** 创建新的引擎实例(宿主负责单例缓存与初始化) */
     Decompiler createDecompiler();
 
+    /** 可处理的最高 class 主版本. 旧插件默认不限制. */
+    default int maxClassVersion() {
+        return Integer.MAX_VALUE;
+    }
+
     /** 引擎可配置参数定义 */
     default List<DecompilerParameter> parameters() {
         return List.of();

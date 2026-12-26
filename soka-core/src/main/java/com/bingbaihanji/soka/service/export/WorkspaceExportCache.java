@@ -1,6 +1,7 @@
 package com.bingbaihanji.soka.service.export;
 
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
+import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
 import com.bingbaihanji.soka.service.cache.CacheKeys;
@@ -26,6 +27,13 @@ public final class WorkspaceExportCache implements ExportSourceCache {
     public WorkspaceExportCache(Workspace workspace, DecompileCacheService cache) {
         this.workspace = Objects.requireNonNull(workspace, "workspace");
         this.cache = Objects.requireNonNull(cache, "cache");
+    }
+
+    @Override
+    public String loadDex(FileTreeNode node, DexDecompiler.Input dex,
+                          DecompilerTypeEnum engine, Map<String, String> options) {
+        String name = ClassNameUtil.normalizeInternalName(node.getFullPath());
+        return cache.load(CacheKeys.forDex(workspace, dex.sha256(), name, engine, options)).orElse(null);
     }
 
     @Override

@@ -7,6 +7,8 @@ import com.bingbaihanji.soka.ui.hex.highlight.JavaBytecodeHighlighter;
 import com.bingbaihanji.soka.ui.theme.VsCodeThemeLoader.ThemeData;
 import javafx.scene.Node;
 
+import java.util.concurrent.Callable;
+
 /**
  * HEX 内容面板,使用 {@link HexView} 以十六进制表格展示类文件原始字节,
  * 支持选择,搜索,跳转,复制和 Java 字节码结构高亮
@@ -22,6 +24,7 @@ public class HexContentPanel extends AbstractCodeContentPanel {
     }
 
     private final byte[] classBytes;
+    private final Callable<byte[]> classReader;
 
     private HexView hexView;
 
@@ -34,6 +37,12 @@ public class HexContentPanel extends AbstractCodeContentPanel {
      * @param theme      编辑器主题数据
      */
     public HexContentPanel(byte[] classBytes, ThemeData theme) {
+        this(classBytes, theme, null);
+    }
+
+    // 未预先转换的 Android 类由后台任务读取.
+    HexContentPanel(byte[] classBytes, ThemeData theme, Callable<byte[]> reader) {
+        this.classReader = reader;
         this.classBytes = classBytes == null ? null : classBytes.clone();
         this.theme = theme;
     }
@@ -51,10 +60,10 @@ public class HexContentPanel extends AbstractCodeContentPanel {
         return "hex";
     }
 
-    /** 异步构建内容:直接返回 classBytes,无耗时操作 */
+    /** 仅在后台按需读取转换后的 class. */
     @Override
-    protected Object buildContentAsync(Object cancelToken) {
-        return classBytes;
+    protected Object buildContentAsync(Object cancelToken) throws Exception {
+        return classBytes == null && classReader != null ? classReader.call() : classBytes;
     }
 
     /** 根据异步结果创建 HexView 作为显示节点 */

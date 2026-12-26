@@ -1,12 +1,14 @@
 package com.bingbaihanji.soka.controller;
 
 import com.bingbaihanji.soka.api.decompiler.DecompilerContext;
+import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.soka.model.comment.CommentScope;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.soka.rename.RenameService;
 import com.bingbaihanji.soka.config.DecompilerOptions;
+import com.bingbaihanji.soka.service.decompile.ClassSourceService;
 import com.bingbaihanji.soka.service.decompile.DecompilerRunner;
 import com.bingbaihanji.soka.service.search.SearchService;
 import com.bingbaihanji.soka.service.workspace.WorkspaceIndexService;
@@ -85,13 +87,15 @@ public final class SearchController {
 
     /** 装配所有搜索 Provider 构建源码缓存并弹出搜索对话框 */
     private void openSearchWithIndex(WorkspaceView view, WorkspaceIndex index, String initialQuery) {
-        // 从已打开标签页构建源码缓存
+        // 固定搜索引擎, 避免后台任务启动前切换引擎导致混用源码.
+        var engine = owner.currentEngine();
         Map<String, String> sourceCache = new HashMap<>();
         for (TabPane pane : view.splitEditorPane().allTabPanes()) {
             for (javafx.scene.control.Tab tab : pane.getTabs()) {
                 if (tab instanceof CodeEditorTab codeTab
-                        && codeTab.getOpenFile().engine() == owner.currentEngine()
-                        && codeTab.isSourceReady()) {
+                        && codeTab.getOpenFile().engine().equals(engine)
+                        && codeTab.isSourceReady()
+                        && !DecompilerRunner.isFailureOutput(codeTab.getOpenFile().sourceCode())) {
                     sourceCache.put(codeTab.getOpenFile().fullPath(),
                             codeTab.getOpenFile().sourceCode());
                 }
@@ -129,7 +133,7 @@ public final class SearchController {
         searchService.addProvider(new BytecodeSearchProvider(index));
 
         SearchDialog.show(owner.stage(), searchService, sourceCache,
-                () -> buildFullSourceCache(view, sourceCache),
+                () -> buildFullSourceCache(view, sourceCache, engine),
                 owner.config().search().fullSourceSearch(), owner.config().search().resultLimit(),
                 initialQuery,
                 (fullPath, lineNumber) -> owner.navigationController().openClassByPath(view, fullPath, lineNumber));
@@ -155,11 +159,17 @@ public final class SearchController {
      */
     public Map<String, String> buildFullSourceCache(WorkspaceView view,
                                                     Map<String, String> openTabSourceCache) {
+        return buildFullSourceCache(view, openTabSourceCache, owner.currentEngine());
+    }
+
+    // 打开的标签只覆盖当前查询结果, 不写入共享快照.
+    private Map<String, String> buildFullSourceCache(WorkspaceView view, Map<String, String> openTabSourceCache,
+                                                     DecompilerTypeEnum engine) {
         Map<String, String> safeOpenTabs = openTabSourceCache == null ? Map.of() : openTabSourceCache;
-        Map<String, String> engineOptions = DecompilerOptions.forEngine(owner.config(), owner.currentEngine());
+        Map<String, String> engineOptions = DecompilerOptions.forEngine(owner.config(), engine);
         SourceSnapshotCache snapshots = owner.cacheManager().sourceSnapshots();
         long snapshotGeneration = snapshots.generation(view.workspace());
-        Map<String, String> cached = snapshots.get(view.workspace(), owner.currentEngine(),
+        Map<String, String> cached = snapshots.get(view.workspace(), engine,
                 engineOptions, snapshotGeneration);
         if (cached != null) {
             Map<String, String> merged = new LinkedHashMap<>(cached);
@@ -167,15 +177,17 @@ public final class SearchController {
             return merged;
         }
 
-        Map<String, String> fullSourceCache = new LinkedHashMap<>(safeOpenTabs);
+        Map<String, String> fullSourceCache = new LinkedHashMap<>();
         String workspaceHash = CommentScope.workspaceHash(view.workspace());
         var index = awaitWorkspaceIndex(view.workspace());
         boolean indexReady = index != WorkspaceIndex.EMPTY;
         var context = DecompilerContext.of(index::getClassBytes, engineOptions, null, workspaceHash);
+        boolean nativeDex = ClassSourceService.usesDex(view.workspace(), engine);
         var classes = index.classes();
         int total = classes.size();
         int processed = 0;
         long startTime = System.currentTimeMillis();
+        // 打开的标签可能来自局部选项或回退引擎. 不把展示层文本写入跨搜索共享快照.
         boolean completed = indexReady;
         for (var cls : classes) {
             if (Thread.currentThread().isInterrupted()) {
@@ -198,22 +210,27 @@ public final class SearchController {
                     break;
                 }
                 // 优先查询 L2→L3 两级缓存(复用已打开标签页的解编译结果,避免重复解编)
-                byte[] classBytes = cls.readBytes();
-                if (classBytes == null || classBytes.length == 0) {
+                var dex = nativeDex ? view.workspace().dexInput(cls.fullPath()).orElse(null) : null;
+                byte[] classBytes = dex == null ? cls.readBytes() : null;
+                if (dex == null && (classBytes == null || classBytes.length == 0)) {
+                    completed = false;
                     log.debug("全文搜索跳过不可读类: {}", cls.fullPath());
                     continue;
                 }
-                CodeCacheKey classCacheKey = CacheKeys.forClass(view.workspace(), classBytes,
-                        cls.internalName(), owner.currentEngine(), engineOptions);
+                CodeCacheKey classCacheKey = dex == null
+                        ? CacheKeys.forClass(view.workspace(), classBytes, cls.internalName(), engine, engineOptions)
+                        : CacheKeys.forDex(view.workspace(), dex.sha256(), cls.internalName(), engine, engineOptions);
                 String source = owner.cacheManager().decompileCache()
                         .load(classCacheKey).orElse(null);
-                if (source == null) {
+                if (DecompilerRunner.isFailureOutput(source)) {
                     // 两级缓存未命中: 带超时和 JD 回退的全量解编译
-                    source = DecompilerRunner.decompileWithTimeout(
-                            cls.fullPath(), classBytes, owner.currentEngine(), context,
-                            () -> !Thread.currentThread().isInterrupted());
+                    var outcome = DecompilerRunner.run(
+                            cls.fullPath(), classBytes, engine, context,
+                            () -> !Thread.currentThread().isInterrupted(), 30, false, false, dex);
+                    source = outcome.text();
+                    completed &= outcome.cacheable() && engine.equals(outcome.engine());
                 }
-                if (!DecompilerRunner.isTransientFailureOutput(source)) {
+                if (!DecompilerRunner.isFailureOutput(source)) {
                     // 快照保存与已打开标签一致的显示源码（重命名已应用）
                     fullSourceCache.put(cls.fullPath(),
                             RenameService.applyRenames(source, workspaceHash, cls.internalName()));
@@ -221,10 +238,11 @@ public final class SearchController {
             }
         }
         fullSourceCache.values().removeIf(String::isEmpty);
-        if (completed) {
-            snapshots.putIfCurrent(view.workspace(), owner.currentEngine(),
+        if (completed && !view.workspace().isClosed()) {
+            snapshots.putIfCurrent(view.workspace(), engine,
                     engineOptions, snapshotGeneration, fullSourceCache);
         }
+        fullSourceCache.putAll(safeOpenTabs);
         return fullSourceCache;
     }
 

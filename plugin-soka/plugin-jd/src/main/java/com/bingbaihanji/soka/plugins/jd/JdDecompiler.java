@@ -86,9 +86,6 @@ public class JdDecompiler implements Decompiler {
             long elapsed = System.currentTimeMillis() - start;
             String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             log.warn("JD-Core decompile error: {} ({}ms): {}", typeName, elapsed, msg);
-            if (expectedPackage != null) {
-                return "package " + expectedPackage + ";\n\n// JD-Core Error: " + msg;
-            }
             return "// JD-Core Error: " + msg;
         }
 
@@ -96,9 +93,6 @@ public class JdDecompiler implements Decompiler {
         long elapsed = System.currentTimeMillis() - start;
         if (decompiled.isEmpty()) {
             log.warn("JD-Core decompile returned empty: {} ({}ms)", typeName, elapsed);
-            if (expectedPackage != null) {
-                return "package " + expectedPackage + ";\n\n// JD-Core decompile failed\n// Class: " + typeName;
-            }
             return "// JD-Core decompile failed\n// Class: " + typeName;
         }
         log.debug("JD-Core decompile OK: {} ({}ms, {} chars)", typeName, elapsed, decompiled.length());

@@ -5,6 +5,7 @@ import com.bingbaihanji.soka.model.android.ApkComponent;
 import com.bingbaihanji.soka.model.android.ApkInfo;
 import com.bingbaihanji.soka.model.android.DexInfo;
 import com.bingbaihanji.soka.service.workspace.WorkspaceSession;
+import com.bingbaihanji.soka.service.android.AndroidXmlLinks;
 import com.bingbaihanji.soka.model.workspace.Workspace;
 
 import java.util.ArrayList;
@@ -34,11 +35,12 @@ public final class AndroidTools {
                 "type", "object",
                 "properties", Map.of(
                         "workspaceId", Map.of("type", "string",
-                                "description", "Optional APK workspace id; active workspace is used when omitted")),
+                                "description", "Optional APK/DEX workspace id; active workspace is used when omitted")),
                 "additionalProperties", false);
         return new McpToolDefinition(
                 "get_android_info",
-                "Read-only APK summary: package/version/SDK/permissions/components/dex metadata. "
+                "APK/DEX summary: package/version/SDK/permissions/components/dex metadata. "
+                        + "Conversion diagnostics describe JVM class conversion, not native DEX input. "
                         + "List fields are capped; total/truncated fields report actual sizes.",
                 schema,
                 (context, args) -> {
@@ -47,15 +49,25 @@ public final class AndroidTools {
                         throw new McpToolException("WORKSPACE_CLOSED",
                                 "Workspace is closed", Map.of("workspaceId", session.id()));
                     }
-                    if (session.workspace().kind() != WorkspaceKind.APK) {
+                    if (!session.workspace().kind().isAndroid()) {
                         throw new McpToolException("NOT_ANDROID_WORKSPACE",
-                                "Workspace is not an APK", Map.of("workspaceId", session.id()));
+                                "Workspace is not an APK or DEX", Map.of("workspaceId", session.id()));
+                    }
+                    Workspace workspace = session.workspace();
+                    Map<String, Object> data = new LinkedHashMap<>();
+                    data.put("workspaceId", session.id());
+                    data.put("kind", workspace.kind().name());
+                    data.put("conversion", "dex2jar");
+                    data.put("conversionWarnings", limit(workspace.conversionWarnings()));
+                    if (workspace.kind() == WorkspaceKind.DEX) {
+                        data.put("dex", dexMaps(limit(workspace.dexInfos())));
+                        data.put("dexTotal", workspace.dexInfos().size());
+                        data.put("classCount", workspace.androidClasses().size());
+                        return McpToolResult.ok(data);
                     }
                     ApkInfo info = session.workspace().androidInfo().orElseThrow(
                             () -> new McpToolException("NO_ANDROID_INFO",
                                     "APK info is unavailable", Map.of("workspaceId", session.id())));
-                    Map<String, Object> data = new LinkedHashMap<>();
-                    data.put("workspaceId", session.id());
                     data.put("packageName", info.packageName());
                     data.put("versionName", info.versionName());
                     data.put("versionCode", info.versionCode());
@@ -65,9 +77,11 @@ public final class AndroidTools {
                     data.put("applicationLabel", info.applicationLabel());
                     data.put("applicationClass", info.applicationClass());
                     data.put("mainActivity", info.mainActivity());
+                    putPath(data, "applicationClassPath", workspace, info.applicationClass());
+                    putPath(data, "mainActivityClassPath", workspace, info.mainActivity());
                     data.put("permissions", limit(info.permissions()));
                     data.put("permissionsTotal", info.permissions().size());
-                    data.put("components", componentMaps(limit(info.components())));
+                    data.put("components", componentMaps(workspace, limit(info.components())));
                     data.put("componentsTotal", info.components().size());
                     data.put("dex", dexMaps(limit(info.dexInfos())));
                     data.put("dexTotal", info.dexInfos().size());
@@ -87,12 +101,21 @@ public final class AndroidTools {
         return List.copyOf(values.subList(0, MAX_ANDROID_LIST_ITEMS));
     }
 
-    private static List<Map<String, Object>> componentMaps(List<ApkComponent> components) {
+    private static void putPath(Map<String, Object> data, String key, Workspace workspace, String name) {
+        var node = AndroidXmlLinks.findClass(workspace, name);
+        if (node != null) {
+            data.put(key, node.getFullPath());
+        }
+    }
+
+    private static List<Map<String, Object>> componentMaps(Workspace workspace, List<ApkComponent> components) {
         List<Map<String, Object>> items = new ArrayList<>();
         for (ApkComponent component : components) {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("type", component.type().name());
             item.put("name", component.name());
+            item.put("declaredName", component.declaredName());
+            putPath(item, "classPath", workspace, component.name());
             item.put("exported", component.exported());
             item.put("enabled", component.enabled());
             items.add(item);

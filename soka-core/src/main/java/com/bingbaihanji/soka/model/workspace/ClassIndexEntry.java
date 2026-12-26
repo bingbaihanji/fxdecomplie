@@ -1,6 +1,7 @@
 package com.bingbaihanji.soka.model.workspace;
 
 import com.bingbaihanji.soka.model.MemberIndexEntry;
+import com.bingbaihanji.soka.model.android.DexClassInfo;
 
 import com.bingbaihanji.soka.bytecode.ClassFileParser;
 import org.objectweb.asm.ClassReader;
@@ -43,6 +44,8 @@ public final class ClassIndexEntry {
 
     private final FileTreeNode node;
 
+    private final DexClassInfo dexInfo;
+
     private volatile String bytecodeText;
 
     public ClassIndexEntry(String fullPath, String internalName, String simpleName,
@@ -74,6 +77,19 @@ public final class ClassIndexEntry {
                            String superName,
                            List<String> interfaces,
                            FileTreeNode node) {
+        this(fullPath, internalName, simpleName, byteLoader, methods, fields, superName, interfaces, node, null);
+    }
+
+    /** Android 索引保留原始签名. 只有显式请求 JVM 字节码时才调用转换器. */
+    public ClassIndexEntry(DexClassInfo info, FileTreeNode node) {
+        this(info.fullPath(), info.internalName(), info.simpleName(), node::resolveBytes,
+                info.methods(), info.fields(), info.superName(), info.interfaces(), node, info);
+    }
+
+    private ClassIndexEntry(String fullPath, String internalName, String simpleName, FileTreeNode.ByteLoader byteLoader,
+                            List<MemberIndexEntry> methods, List<MemberIndexEntry> fields, String superName,
+                            List<String> interfaces, FileTreeNode node, DexClassInfo dexInfo) {
+        this.dexInfo = dexInfo;
         this.fullPath = Objects.requireNonNull(fullPath, "fullPath");
         this.internalName = Objects.requireNonNull(internalName, "internalName");
         this.simpleName = Objects.requireNonNull(simpleName, "simpleName");
@@ -147,6 +163,11 @@ public final class ClassIndexEntry {
             }
         }
         return bytes();
+    }
+
+    /** 有完整访问标志的 DEX 元数据. 非 Android 或旧条目返回 null. */
+    public DexClassInfo dexInfo() {
+        return dexInfo != null && dexInfo.accessFlags() != -1 ? dexInfo : null;
     }
 
     /** @return 已索引的方法成员列表(不可变) */

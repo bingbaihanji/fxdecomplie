@@ -20,13 +20,35 @@ import java.util.function.BiConsumer;
 public final class NavigationService {
 
     /** 后退导航历史(LIFO 栈) */
-    private final Deque<PathNode<?>> backStack = new ArrayDeque<>();
+    private final Deque<Location> backStack = new ArrayDeque<>();
 
     /** 前进导航历史(新导航时清空) */
-    private final Deque<PathNode<?>> forwardStack = new ArrayDeque<>();
+    private final Deque<Location> forwardStack = new ArrayDeque<>();
 
     /** 当前活跃的导航路径 */
-    private PathNode<?> currentPath;
+    private Location currentPath;
+
+    /** 行 0 表示仅打开文件, 不移动该页已有光标. */
+    public record Location(PathNode<?> path, int line, int column) { }
+
+    /** 返回当前历史条目. */
+    public synchronized Location currentLocation() {
+        return currentPath;
+    }
+
+    /** 仅在目标定位成功时记录跳转, 同文件的不同位置也是独立条目. */
+    public synchronized void recordJump(Workspace workspace, FileTreeNode from, int line, int column,
+                                        FileTreeNode to, int targetLine, int targetColumn) {
+        if (from == null || to == null) {
+            return;
+        }
+        backStack.push(new Location(classPath(workspace, from), line, column));
+        if (backStack.size() > 100) {
+            backStack.removeLast();
+        }
+        forwardStack.clear();
+        currentPath = new Location(classPath(workspace, to), targetLine, targetColumn);
+    }
 
     /** @return 包装工作区和类文件的路径节点链,用于导航跟踪 */
     public PathNode<?> classPath(Workspace workspace, FileTreeNode node) {
@@ -50,7 +72,7 @@ public final class NavigationService {
     public synchronized <T> void openPath(PathNode<?> path, Workspace workspace, T codeTabTarget,
                                           BiConsumer<FileTreeNode, T> classOpener,
                                           BiConsumer<FileTreeNode, T> resourceOpener) {
-        openPath(path, workspace, codeTabTarget, classOpener, resourceOpener, true);
+        openPath(new Location(path, 0, 0), workspace, codeTabTarget, classOpener, resourceOpener, true);
     }
 
     /**
@@ -63,7 +85,7 @@ public final class NavigationService {
             return;
         }
         forwardStack.push(currentPath);
-        PathNode<?> target = backStack.pop();
+        Location target = backStack.pop();
         openPath(target, workspace, codeTabTarget, classOpener, resourceOpener, false);
     }
 
@@ -77,7 +99,7 @@ public final class NavigationService {
             return;
         }
         backStack.push(currentPath);
-        PathNode<?> target = forwardStack.pop();
+        Location target = forwardStack.pop();
         openPath(target, workspace, codeTabTarget, classOpener, resourceOpener, false);
     }
 
@@ -102,14 +124,14 @@ public final class NavigationService {
      * @param resourceOpener 打开资源文件的回调
      * @param recordHistory  是否将当前路径记录到导航历史中(手动导航时为 true,历史前进/后退时为 false)
      */
-    private <T> void openPath(PathNode<?> path, Workspace workspace, T codeTabTarget,
+    private <T> void openPath(Location path, Workspace workspace, T codeTabTarget,
                               BiConsumer<FileTreeNode, T> classOpener,
                               BiConsumer<FileTreeNode, T> resourceOpener,
                               boolean recordHistory) {
         FileTreeNode node;
         synchronized (this) {
             // ---- 路径解析: 从路径链中提取 FileTreeNode ----
-            node = path.getValueOfType(FileTreeNode.class);
+            node = path.path().getValueOfType(FileTreeNode.class);
             if (node == null) {
                 return;
             }

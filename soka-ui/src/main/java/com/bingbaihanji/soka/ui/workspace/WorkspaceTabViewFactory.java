@@ -3,6 +3,8 @@ package com.bingbaihanji.soka.ui.workspace;
 import com.bingbaihanji.soka.config.AppConfig;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
+import com.bingbaihanji.soka.service.android.AndroidXmlLinks;
+import com.bingbaihanji.soka.service.android.AndroidXmlService;
 import com.bingbaihanji.soka.model.workspace.WorkspaceKind;
 import com.bingbaihanji.soka.service.workspace.NavigationService;
 import com.bingbaihanji.soka.service.reference.InheritanceReferenceIndexService;
@@ -239,8 +241,7 @@ final class WorkspaceTabViewFactory {
         if (workspace.kind() == WorkspaceKind.APK && workspace.androidInfo().isPresent()) {
             ApkInfoView infoView = new ApkInfoView(workspace.androidInfo().orElseThrow(),
                     className -> {
-                        String fullPath = className.replace('.', '/') + ".class";
-                        FileTreeNode target = workspace.findNodeByPath(fullPath);
+                        FileTreeNode target = AndroidXmlLinks.findClass(workspace, className);
                         if (target != null) {
                             onClassClick.accept(target, codeTabPane);
                         }
@@ -288,7 +289,7 @@ final class WorkspaceTabViewFactory {
         if (node.isClassFile()) {
             navigationService.openPath(navigationService.classPath(workspace, node),
                     workspace, codeTabPane, onClassClick, onTextFileClick);
-        } else if (node.isTextFile()) {
+        } else if (node.isTextFile() || AndroidXmlService.isResource(workspace, node)) {
             navigationService.openPath(navigationService.resourcePath(workspace, node),
                     workspace, codeTabPane, onClassClick, onTextFileClick);
         }

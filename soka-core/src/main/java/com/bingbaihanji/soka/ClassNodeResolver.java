@@ -12,7 +12,6 @@ import com.bingbaihanji.soka.util.text.JavaSourceAnalyzer;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import java.util.regex.Matcher;
 
@@ -176,7 +175,7 @@ public final class ClassNodeResolver {
         return null;
     }
 
-    /** 在工作区索引中按简单类名查找节点(优先同包匹配,回退到首个匹配) */
+    /** 在工作区索引中按简单类名查找节点(优先同包匹配,歧义时不跳转) */
     private static FileTreeNode findNodeBySimpleNameInIndex(Workspace workspace, WorkspaceIndex index,
                                                             String token, String currentInternal) {
         if (workspace == null || index == null || index == WorkspaceIndex.EMPTY
@@ -186,7 +185,7 @@ public final class ClassNodeResolver {
         String normalized = token.replace('.', '/');
         String simpleToken = JavaSourceAnalyzer.tokenSimpleName(token);
         simpleToken = simpleToken.endsWith(".class") ? simpleToken.substring(0, simpleToken.length() - 6) : simpleToken;
-        FileTreeNode firstMatch = null;
+        List<FileTreeNode> matches = new ArrayList<>();
         for (var cls : index.classes()) {
             if (ClassNameUtil.sameInternalName(cls.internalName(), currentInternal)) {
                 continue;
@@ -201,15 +200,20 @@ public final class ClassNodeResolver {
                 if (node == null) {
                     continue;
                 }
-                if (firstMatch == null) {
-                    firstMatch = node;
-                }
-                if (JavaSourceAnalyzer.samePackage(currentInternal, cls.internalName())) {
-                    return node;
-                }
+                matches.add(node);
             }
         }
-        return firstMatch;
+        return uniqueMatch(matches, currentInternal);
+    }
+
+    /** 相同优先级的多个候选不能按索引遍历顺序选取. */
+    private static FileTreeNode uniqueMatch(List<FileTreeNode> matches, String current) {
+        if (matches.size() == 1) {
+            return matches.getFirst();
+        }
+        var samePackage = matches.stream().filter(node -> JavaSourceAnalyzer.samePackage(current,
+                JavaSourceAnalyzer.normalizeInternalClassName(node.getFullPath()))).toList();
+        return samePackage.size() == 1 ? samePackage.getFirst() : null;
     }
 
     /** 通过重命名/反混淆映射反向查找原类名对应的树节点 */
@@ -335,7 +339,6 @@ public final class ClassNodeResolver {
         }
         String expectedClassFile = simpleToken + ".class";
         String currentInternal = JavaSourceAnalyzer.normalizeInternalClassName(currentClassName);
-        String currentPackage = JavaSourceAnalyzer.packageName(currentInternal);
         List<FileTreeNode> matches = new ArrayList<>();
         FileTreeModel root = workspace.getTreeRoot();
         if (root == null) {
@@ -353,12 +356,7 @@ public final class ClassNodeResolver {
             }
             queue.addAll(item.getChildren());
         }
-        return matches.stream()
-                .min(Comparator.comparingInt(node ->
-                        JavaSourceAnalyzer.samePackage(currentInternal, JavaSourceAnalyzer.normalizeInternalClassName(node.getFullPath())) ? 0
-                                : JavaSourceAnalyzer.packageName(JavaSourceAnalyzer.normalizeInternalClassName(node.getFullPath()))
-                                .equals(currentPackage) ? 1 : 2))
-                .orElse(null);
+        return uniqueMatch(matches, currentInternal);
     }
 
     /** 在工作区文件树中按内部名查找类节点(含重命名回退查找) */

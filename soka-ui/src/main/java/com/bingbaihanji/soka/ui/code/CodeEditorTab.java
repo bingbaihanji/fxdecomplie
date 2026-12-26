@@ -6,7 +6,8 @@ import com.bingbaihanji.soka.model.workspace.CodeMetadata;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.OpenFile;
 import com.bingbaihanji.soka.model.workspace.Workspace;
-import com.bingbaihanji.soka.service.decompile.DecompilerRunner;
+import com.bingbaihanji.soka.decompiler.DecompileOutcome;
+import com.bingbaihanji.soka.decompiler.FailureKind;
 import com.bingbaihanji.soka.ui.DialogHelper;
 import com.bingbaihanji.soka.ui.outline.OutlineParser;
 import com.bingbaihanji.soka.ui.theme.EditorFonts;
@@ -303,7 +304,8 @@ public class CodeEditorTab extends Tab {
         sourceReady = true;
 
         // 反编译失败/超时时自动切换到字节码视图,避免用户面对纯错误文本
-        if (DecompilerRunner.isFailureOutput(source)) {
+        if (DecompileOutcome.classify(source, openFile.engine()) instanceof DecompileOutcome.Failure failure
+                && failure.kind() != FailureKind.PARTIAL) {
             codeViewPanel.getDeck().setSelected(CodeContentDeck.TAB_BYTECODE);
         }
 
@@ -421,13 +423,18 @@ public class CodeEditorTab extends Tab {
 
     /** 滚动编辑器到指定行号并选中该行 */
     public void revealLine(int lineNumber) {
+        revealPosition(lineNumber, 0);
+    }
+
+    /** 按显示文本定位, 列号为未展开制表符的字符偏移. */
+    public void revealPosition(int lineNumber, int column) {
         String text = codeArea.getText();
         if (text == null || text.isEmpty()) {
             return;
         }
-        int totalLines = codeViewPanel.getLineCount();
-        int line = Math.clamp(lineNumber, 1, totalLines);
-        TextPos pos = TextPos.ofLeading(line - 1, 0);
+        int line = Math.clamp(lineNumber, 1, codeArea.getParagraphCount());
+        int length = codeArea.getPlainText(line - 1).length();
+        TextPos pos = TextPos.ofLeading(line - 1, Math.clamp(column, 0, length));
         codeArea.select(pos, pos);
         codeArea.requestFocus();
     }

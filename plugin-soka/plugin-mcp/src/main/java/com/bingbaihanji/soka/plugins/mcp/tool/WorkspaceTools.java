@@ -276,7 +276,7 @@ public final class WorkspaceTools {
                     all.sort(java.util.Comparator.comparing(
                             item -> ((String) item.get("package"))));
                     int total = all.size();
-                    int end = Math.min(total, offset + limit);
+                    int end = (int) Math.min(total, (long) offset + limit);
                     Map<String, Object> data = new LinkedHashMap<>();
                     data.put("items", offset >= total ? List.of() : all.subList(offset, end));
                     data.put("total", total);
@@ -350,7 +350,7 @@ public final class WorkspaceTools {
                     all.sort(java.util.Comparator.comparing(
                             item -> ((String) item.get("path"))));
                     int total = all.size();
-                    int end = Math.min(total, offset + limit);
+                    int end = (int) Math.min(total, (long) offset + limit);
                     Map<String, Object> data = new LinkedHashMap<>();
                     data.put("items", offset >= total ? List.of() : all.subList(offset, end));
                     data.put("total", total);
@@ -407,7 +407,7 @@ public final class WorkspaceTools {
                     int limit = McpArgs.intValue(args, "limit", 100, 1, 500);
                     List<RenameEntry> entries = RenameService.loadAll(workspaceHash);
                     int total = entries.size();
-                    int end = Math.min(total, offset + limit);
+                    int end = (int) Math.min(total, (long) offset + limit);
                     List<Map<String, Object>> items = new ArrayList<>();
                     for (RenameEntry entry : entries.subList(Math.min(offset, total), end)) {
                         Map<String, Object> item = new LinkedHashMap<>();

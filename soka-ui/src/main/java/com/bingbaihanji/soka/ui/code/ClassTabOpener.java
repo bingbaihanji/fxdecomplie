@@ -103,7 +103,9 @@ public final class ClassTabOpener {
         this.config = config;
         this.editorTheme = editorTheme;
         this.statusBar = statusBar;
-        this.resourceTabOpener = new ResourceTabOpener(config, statusBar, this::showAlert);
+        this.resourceTabOpener = new ResourceTabOpener(config, statusBar, this::showAlert,
+                (node, workspace, pane) -> openClassTab(node, workspace, pane, config.decompiler().defaultEngine(),
+                        config.decompiler().lineNumbersEnabled()));
         this.viewFactory = new ClassTabViewFactory(this);
         this.decompilePipeline = new ClassDecompilePipeline(
                 new ClassSourceService(config, codeCache), sourceSnapshots,
@@ -254,6 +256,31 @@ public final class ClassTabOpener {
         this.onRenameStateChanged = callback;
     }
 
+    private static final Object SOURCE_CALLBACK = new Object();
+
+    /** 现有标签立即定位, 加载中标签只保留最后一次定位请求. */
+    public void openClassAt(FileTreeNode node, Workspace workspace, TabPane pane, DecompilerTypeEnum engine,
+                            boolean lineNumbers, Consumer<CodeEditorTab> callback) {
+        openClassTab(node, workspace, pane, engine, lineNumbers);
+        Tab tab = pane.getSelectionModel().getSelectedItem();
+        if (tab instanceof CodeEditorTab editor && editor.isSourceReady()) {
+            callback.accept(editor);
+        } else if (tab != null) {
+            tab.getProperties().put(SOURCE_CALLBACK, callback);
+        }
+    }
+
+    /** 处理占位页与待反编译页两个阶段注册的请求. */
+    @SuppressWarnings("unchecked")
+    private static void sourceReady(Tab loading, CodeEditorTab editor) {
+        Object early = loading.getProperties().remove(SOURCE_CALLBACK);
+        Object latest = editor.getProperties().remove(SOURCE_CALLBACK);
+        var callback = (Consumer<CodeEditorTab>) (latest == null ? early : latest);
+        if (callback != null) {
+            callback.accept(editor);
+        }
+    }
+
     /**
      * 打开 class 文件的代码标签页如果已打开则切换到已有标签页
      *
@@ -328,11 +355,38 @@ public final class ClassTabOpener {
                 if (!isRequestCurrent(requestId, cancelPrevious)) {
                     return;
                 }
-                byte[] bytes = readClassBytes(node, workspace);
+                boolean nativeDex = ClassSourceService.usesDex(workspace, engine);
+                byte[] bytes;
+                try {
+                    bytes = nativeDex ? node.getCachedBytes() : readClassBytes(node, workspace);
+                } catch (IOException e) {
+                    if (!workspace.kind().isAndroid() || workspace.isClosed() || isInterruptRelated(e)) {
+                        throw e;
+                    }
+                    // class 转换失败不应阻断原始 DEX 的查看. 保留错误页并直接打开 Smali.
+                    OpenFile failed = new OpenFile(className(node), node.getFullPath(), failedSource(node, e),
+                            DecompilerFactory.resolveAvailable(engine));
+                    CodeEditorTab tab = viewFactory.createPendingCodeTab(codeTabPane, loadingTab, node, workspace,
+                            failed, lineNumbersEnabled, null, emptyMetadata(), null, taskRef, requestId, cancelPrevious);
+                    if (tab != null) {
+                        Platform.runLater(() -> {
+                            if (!isRequestCurrent(requestId, cancelPrevious) || !isTabOpen(codeTabPane, tab)) {
+                                viewFactory.removePendingTab(codeTabPane, tab);
+                                return;
+                            }
+                            tab.setOnClosed(null);
+                            tab.setSourceReady(true);
+                            tab.getCodeViewPanel().getDeck().setSelected(CodeContentDeck.TAB_SMALI);
+                            statusBar.clearTask();
+                            sourceReady(loadingTab, tab);
+                        });
+                    }
+                    return;
+                }
                 if (!isRequestCurrent(requestId, cancelPrevious)) {
                     return;
                 }
-                if (bytes == null) {
+                if (!nativeDex && bytes == null) {
                     Platform.runLater(() -> {
                         if (!isRequestCurrent(requestId, cancelPrevious)) {
                             viewFactory.removeLoadingTab(codeTabPane, loadingTab);
@@ -355,9 +409,7 @@ public final class ClassTabOpener {
 
                 String fullPath = node.getFullPath();
                 String internalName = ClassDecompilePipeline.internalNameOf(fullPath);
-                DecompilerTypeEnum effectiveEngine =
-                        com.bingbaihanji.soka.service.decompile.ClassSourceService
-                                .effectiveEngine(bytes, engine);
+                DecompilerTypeEnum effectiveEngine = nativeDex ? engine : ClassSourceService.effectiveEngine(bytes, engine);
                 CodeMetadata emptyMetadata = emptyMetadata();
                 Consumer<CodeMetadata.Reference> pendingNavigate = createNavigationHandler(
                         workspace, codeTabPane, effectiveEngine, lineNumbersEnabled);
@@ -416,6 +468,7 @@ public final class ClassTabOpener {
                     viewFactory.bindCaretPosition(pendingTab);
                     viewFactory.installContextMenu(pendingTab, node, workspace, openFile, bytes, metadata);
                     clearCurrentPendingTab(pendingTab);
+                    sourceReady(loadingTab, pendingTab);
                 });
             } catch (Exception ex) {
                 // 用户导航到其他类时任务被取消,中断异常是预期行为,不弹窗
@@ -517,11 +570,12 @@ public final class ClassTabOpener {
                 if (!isRequestCurrent(requestId, refreshGeneration, true)) {
                     return;
                 }
-                byte[] bytes = readClassBytes(node, workspace);
+                boolean nativeDex = ClassSourceService.usesDex(workspace, engine);
+                byte[] bytes = nativeDex ? node.getCachedBytes() : readClassBytes(node, workspace);
                 if (!isRequestCurrent(requestId, refreshGeneration, true)) {
                     return;
                 }
-                if (bytes == null) {
+                if (!nativeDex && bytes == null) {
                     Platform.runLater(() -> showAlert(I18nUtil.getString("dialog.error.title"),
                             I18nUtil.getString("dialog.read.unable", fullPath)));
                     Platform.runLater(statusBar::clearTask);

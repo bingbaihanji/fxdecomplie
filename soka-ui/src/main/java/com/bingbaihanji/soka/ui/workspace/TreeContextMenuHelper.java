@@ -3,6 +3,7 @@ package com.bingbaihanji.soka.ui.workspace;
 import com.bingbaihanji.soka.model.comment.CommentScope;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
+import com.bingbaihanji.soka.service.android.AndroidXmlService;
 import com.bingbaihanji.soka.rename.RenameService;
 import com.bingbaihanji.soka.service.workspace.NavigationService;
 import com.bingbaihanji.soka.ui.tree.FileTreeView;
@@ -118,12 +119,12 @@ final class TreeContextMenuHelper {
         FileTreeNode node = item.getValue();
 
         MenuItem open = new MenuItem(I18nUtil.getString("context.open"));
-        open.setDisable(!node.isClassFile() && !node.isTextFile());
+        open.setDisable(!node.isClassFile() && !node.isTextFile() && !AndroidXmlService.isResource(workspace, node));
         open.setOnAction(e -> {
             if (node.isClassFile()) {
                 navigationService.openPath(navigationService.classPath(workspace, node),
                         workspace, codeTabPane, onClassClick, onTextFileClick);
-            } else if (node.isTextFile()) {
+            } else if (node.isTextFile() || AndroidXmlService.isResource(workspace, node)) {
                 navigationService.openPath(navigationService.resourcePath(workspace, node),
                         workspace, codeTabPane, onClassClick, onTextFileClick);
             }

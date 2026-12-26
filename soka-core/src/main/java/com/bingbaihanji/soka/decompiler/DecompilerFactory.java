@@ -3,6 +3,7 @@ package com.bingbaihanji.soka.decompiler;
 import com.bingbaihanji.soka.api.decompiler.Decompiler;
 import com.bingbaihanji.soka.api.decompiler.DecompilerExtension;
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
+import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
 import com.bingbaihanji.soka.plugin.SokaPlugins;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -70,17 +71,36 @@ public final class DecompilerFactory {
             return Optional.empty();
         }
         String candidate = value.trim();
+        // 精确名称优先, 仅在未命中时兼容历史配置和插件使用的 JD 名称.
+        DecompilerTypeEnum alias = null;
         for (DecompilerTypeEnum type : availableTypes()) {
             if (type.matchesName(candidate)) {
                 return Optional.of(type);
             }
+            if ((candidate.equalsIgnoreCase("jd") && type.matchesName("JD-Core"))
+                    || (candidate.equalsIgnoreCase("JD-Core") && type.matchesName("jd"))) {
+                alias = type;
+            }
         }
-        return Optional.empty();
+        return Optional.ofNullable(alias);
     }
 
     /** 判断引擎是否可用: bdec 始终可用,其余需要对应插件扩展. */
     public static boolean isAvailable(DecompilerTypeEnum type) {
         return type != null && findByName(type.name()).isPresent();
+    }
+
+    /** 仅在后台处理 Android 输入时探测可选接口, 不依赖具体插件名称. */
+    public static boolean supportsNativeDex(DecompilerTypeEnum engine) {
+        if (engine == null || DecompilerTypeEnum.BDEC.equals(engine) || !isAvailable(engine)) {
+            return false;
+        }
+        try {
+            return getDecompiler(engine) instanceof DexDecompiler;
+        } catch (RuntimeException | LinkageError e) {
+            log.warn("引擎原生 DEX 能力探测失败: {}", engine, e);
+            return false;
+        }
     }
 
     /** 将不可用或空的引擎请求回退到内置 bdec. */

@@ -3,6 +3,9 @@ package com.bingbaihanji.soka.ui.code;
 import com.bingbaihanji.soka.config.AppConfig;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
+import com.bingbaihanji.soka.service.android.AndroidXmlService;
+import com.bingbaihanji.soka.service.android.AndroidXmlLinks;
+import com.bingbaihanji.soka.ui.CodeLinkHandler;
 import com.bingbaihanji.soka.service.task.BackgroundTasks;
 import com.bingbaihanji.soka.service.archive.WorkspaceByteReader;
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
@@ -39,7 +42,16 @@ final class ResourceTabOpener {
     /** 错误提示回调(由 ClassTabOpener 提供 owner 窗口解析) */
     private final BiConsumer<String, String> errorAlert;
 
-    ResourceTabOpener(AppConfig config, StatusBar statusBar, BiConsumer<String, String> errorAlert) {
+    @FunctionalInterface
+    interface OpenClass {
+        void open(FileTreeNode node, Workspace workspace, TabPane pane);
+    }
+
+    private final OpenClass openClass;
+
+    ResourceTabOpener(AppConfig config, StatusBar statusBar, BiConsumer<String, String> errorAlert,
+                      OpenClass openClass) {
+        this.openClass = openClass;
         this.config = config;
         this.statusBar = statusBar;
         this.errorAlert = errorAlert;
@@ -87,8 +99,18 @@ final class ResourceTabOpener {
                     return;
                 }
                 if (kind == ResourceKind.TEXT) {
-                    String text = decodeText(bytes);
-                    Platform.runLater(() -> showTextTab(node, codeTabPane, text));
+                    boolean xml = AndroidXmlService.isResource(workspace, node);
+                    String text = xml ? AndroidXmlService.decode(workspace, node, bytes) : decodeText(bytes);
+                    var links = AndroidXmlLinks.build(workspace, node.getFullPath(), text);
+                    Platform.runLater(() -> {
+                        if (!workspace.isClosed()) {
+                            if (text == null) {
+                                showBinaryTab(ResourceKind.HEX, node, codeTabPane, bytes);
+                            } else {
+                                showTextTab(node, codeTabPane, text, workspace, links);
+                            }
+                        }
+                    });
                 } else {
                     Platform.runLater(() -> showBinaryTab(kind, node, codeTabPane, bytes));
                 }
@@ -154,7 +176,8 @@ final class ResourceTabOpener {
         statusBar.clearTask();
     }
 
-    private void showTextTab(FileTreeNode node, TabPane codeTabPane, String text) {
+    private void showTextTab(FileTreeNode node, TabPane codeTabPane, String text, Workspace workspace,
+                             AndroidXmlLinks links) {
         CodeArea codeArea = new CodeArea();
         codeArea.getStyleClass().add("code-editor");
         codeArea.setSyntaxDecorator(TextFileDecorator.instance());
@@ -166,8 +189,15 @@ final class ResourceTabOpener {
 
         Tab tab = new Tab(node.getName(), codeArea);
         tab.setUserData(node.getFullPath());
-        tab.setOnClosed(e -> {
-        }); // no cleanup needed
+        if (!links.isEmpty()) {
+            CodeLinkHandler.installOffsets(codeArea, text, offset -> {
+                var target = links.at(offset);
+                if (target != null && !workspace.isClosed()) {
+                    openClass.open(target, workspace, codeTabPane);
+                }
+            });
+            tab.setOnClosed(e -> CodeLinkHandler.uninstall(codeArea));
+        }
         codeTabPane.getTabs().add(tab);
         codeTabPane.getSelectionModel().select(tab);
 

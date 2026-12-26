@@ -46,6 +46,22 @@
             <version>${jadx.version}</version>
         </dependency>
         <dependency>
+            <groupId>io.github.skylot</groupId>
+            <artifactId>jadx-dex-input</artifactId>
+            <version>${jadx.version}</version>
+            <!-- 仅用 DEX reader, Smali 由宿主 d2j-smali 独立提供. -->
+            <exclusions>
+                <exclusion>
+                    <groupId>com.android.tools.smali</groupId>
+                    <artifactId>smali-baksmali</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>com.google.guava</groupId>
+                    <artifactId>guava</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
             <groupId>org.jetbrains</groupId>
             <artifactId>annotations</artifactId>
             <scope>provided</scope>

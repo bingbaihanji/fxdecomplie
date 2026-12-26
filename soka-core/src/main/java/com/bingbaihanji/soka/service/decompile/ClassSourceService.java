@@ -1,6 +1,8 @@
 package com.bingbaihanji.soka.service.decompile;
 
 import com.bingbaihanji.soka.config.AppConfig;
+import com.bingbaihanji.soka.decompiler.DecompileOutcome;
+import com.bingbaihanji.soka.api.decompiler.DecompilerExtension;
 import com.bingbaihanji.soka.api.decompiler.DecompilerContext;
 import com.bingbaihanji.soka.decompiler.DecompilerFactory;
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
@@ -35,9 +37,6 @@ public final class ClassSourceService {
 
     private static final Logger log = LoggerFactory.getLogger(ClassSourceService.class);
 
-    /** JD-Core 不支持的最低 class 主版本(Java 21) */
-    private static final int MIN_UNSUPPORTED_JD_CLASS_VERSION = 65;
-
     private final AppConfig config;
 
     private final DecompileCacheService cache;
@@ -57,12 +56,18 @@ public final class ClassSourceService {
     public static DecompilerTypeEnum effectiveEngine(byte[] classBytes,
                                                      DecompilerTypeEnum requestedEngine) {
         DecompilerTypeEnum resolved = DecompilerFactory.resolveAvailable(requestedEngine);
-        if (!"jd".equalsIgnoreCase(resolved.name()) || classBytes == null) {
-            return resolved;
+        // 保留未声明版本能力的旧 JD 插件兼容规则.
+        int maxVersion = DecompilerFactory.extensionFor(resolved).map(DecompilerExtension::maxClassVersion)
+                .orElse(Integer.MAX_VALUE);
+        if (maxVersion == Integer.MAX_VALUE && (resolved.matchesName("JD-Core") || resolved.matchesName("jd"))) {
+            maxVersion = 64;
         }
-        int major = classMajorVersion(classBytes);
-        if (major >= MIN_UNSUPPORTED_JD_CLASS_VERSION) {
+        int version = classMajorVersion(classBytes);
+        if (version > maxVersion) {
             return DecompilerFactory.findByName("vineflower")
+                    .filter(type -> !type.equals(resolved))
+                    .filter(type -> DecompilerFactory.extensionFor(type).map(DecompilerExtension::maxClassVersion)
+                            .orElse(Integer.MAX_VALUE) >= version)
                     .orElse(DecompilerTypeEnum.BDEC);
         }
         return resolved;
@@ -75,57 +80,86 @@ public final class ClassSourceService {
         return ((bytes[6] & 0xFF) << 8) | (bytes[7] & 0xFF);
     }
 
+    /** 只在 Android 工作区的后台加载路径探测原生能力. 不按插件名称猜测. */
+    public static boolean usesDex(Workspace workspace, DecompilerTypeEnum engine) {
+        return workspace != null && workspace.kind().isAndroid() && DecompilerFactory.supportsNativeDex(engine);
+    }
+
     /** 命中缓存时直接返回;未命中时反编译并回填缓存. */
     public ClassSourceResult load(ClassSourceRequest request) {
-        return loadInternal(request, false);
+        return loadInternal(request, false, false);
     }
 
     /** 跳过 L2/L3 读取,反编译成功后回填缓存. */
     public ClassSourceResult reload(ClassSourceRequest request) {
-        return loadInternal(request, true);
+        return loadInternal(request, true, false);
     }
 
-    private ClassSourceResult loadInternal(ClassSourceRequest request, boolean bypassCache) {
+    /** 仅执行指定引擎, 不读写缓存也不触发兼容回退 */
+    public ClassSourceResult loadStrict(ClassSourceRequest request) {
+        return loadInternal(request, true, true);
+    }
+
+    // 合并浏览, 刷新和严格对比的公共加载过程.
+    private ClassSourceResult loadInternal(ClassSourceRequest request, boolean bypassCache, boolean strict) {
         Workspace workspace = request.workspace();
         if (workspace.isClosed()) {
             throw new IllegalStateException("工作区已关闭: " + workspace.getName());
         }
-        byte[] classBytes = request.classBytes() != null
-                ? request.classBytes() : readBytes(workspace, request.fullPath());
-        if (classBytes == null || classBytes.length == 0) {
+        var dex = usesDex(workspace, request.engine()) ? workspace.dexInput(request.fullPath()).orElse(null) : null;
+        byte[] classBytes = request.classBytes();
+        if (classBytes == null && dex == null) {
+            classBytes = readBytes(workspace, request.fullPath());
+        }
+        if (dex == null && (classBytes == null || classBytes.length == 0)) {
             throw new IllegalArgumentException("无法读取类字节: " + request.fullPath());
         }
         String internalName = ClassNameUtil.normalizeInternalName(request.fullPath());
-        DecompilerTypeEnum engine = effectiveEngine(classBytes, request.engine());
-        Map<String, String> options = DecompilerOptions.merge(config, engine, request.optionOverrides());
-        CodeCacheKey cacheKey = CacheKeys.forClass(workspace, classBytes, internalName,
-                engine, options);
-        if (bypassCache) {
+        // 使用已加载插件的名称和版本. 未安装的插件参数不能泄漏到 bdec.
+        var installed = DecompilerFactory.findByName(request.engine() == null ? null : request.engine().name());
+        DecompilerTypeEnum engine = strict || dex != null
+                ? installed.orElseThrow(() -> new IllegalArgumentException("引擎不可用: " + request.engine()))
+                : effectiveEngine(classBytes, request.engine());
+        Map<String, String> options = DecompilerOptions.merge(config, engine,
+                request.engine() == null || engine.equals(installed.orElse(null)) ? request.optionOverrides() : Map.of());
+        CodeCacheKey cacheKey = dex == null
+                ? CacheKeys.forClass(workspace, classBytes, internalName, engine, options)
+                : CacheKeys.forDex(workspace, dex.sha256(), internalName, engine, options);
+        if (bypassCache && !strict) {
             cache.invalidate(cacheKey, CodeCacheScope.CLASS);
         }
         String rawSource = bypassCache ? null : cache.load(cacheKey).orElse(null);
-        boolean cacheHit = rawSource != null;
-        if (cacheHit && !request.active().getAsBoolean()) {
+        boolean cacheHit = rawSource != null && !DecompilerRunner.isFailureOutput(rawSource);
+        if (!request.active().getAsBoolean()) {
             throw new java.util.concurrent.CancellationException("反编译请求已被替换");
         }
-        if (rawSource == null) {
-            if (!request.active().getAsBoolean()) {
-                throw new java.util.concurrent.CancellationException("反编译请求已被替换");
-            }
+        boolean failure = false;
+        boolean nativeDex = dex != null;
+        boolean fallback = request.engine() != null && !engine.equals(installed.orElse(null));
+        if (!cacheHit) {
             Thread.interrupted();
             DecompilerContext context = DecompilerRunner.contextForWorkspace(workspace, options);
-            rawSource = DecompilerRunner.decompileWithTimeout(request.fullPath(), classBytes,
-                    engine, context, request.active(), request.timeoutSeconds());
-            if (!request.active().getAsBoolean()) {
+            DecompileOutcome outcome = DecompilerRunner.run(request.fullPath(), classBytes, engine, context,
+                    request.active(), request.timeoutSeconds(), true, strict, dex);
+            if (workspace.isClosed() || !request.active().getAsBoolean()) {
                 throw new java.util.concurrent.CancellationException("反编译请求已被替换");
             }
-            if (!DecompilerRunner.isFailureOutput(rawSource)) {
+            rawSource = outcome.text();
+            failure = outcome.isFailure();
+            if (outcome instanceof DecompileOutcome.Success success && success.fallback()) {
+                nativeDex = false;
+                fallback = true;
+            }
+            if (!strict && outcome.cacheable() && engine.equals(outcome.engine())) {
                 cache.save(cacheKey, rawSource);
             }
+            if (!engine.equals(outcome.engine())) {
+                engine = outcome.engine();
+                options = Map.of();
+            }
         }
-        boolean failure = DecompilerRunner.isFailureOutput(rawSource);
         String workspaceHash = CommentScope.workspaceHash(workspace);
-        String source = request.applyRenames()
+        String source = !failure && request.applyRenames()
                 ? RenameService.applyRenames(rawSource, workspaceHash, internalName)
                 : rawSource;
         if (request.includeComments() && !failure) {
@@ -137,7 +171,7 @@ public final class ClassSourceService {
         log.debug("类源码加载完成: {} engine={}, cacheHit={}, failure={}",
                 internalName, engine, cacheHit, failure);
         return new ClassSourceResult(source, engine, cacheHit, failure,
-                displayName, workspaceHash, options);
+                displayName, workspaceHash, options, nativeDex, fallback);
     }
 
     private byte[] readBytes(Workspace workspace, String fullPath) {

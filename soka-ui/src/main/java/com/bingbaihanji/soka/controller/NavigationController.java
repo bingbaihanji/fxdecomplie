@@ -10,12 +10,17 @@ import com.bingbaihanji.soka.ui.code.CodeEditorTab;
 import com.bingbaihanji.soka.ui.code.CodeViewContext;
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
 import com.bingbaihanji.soka.util.text.JavaSourceAnalyzer;
-import javafx.animation.PauseTransition;
+import com.bingbaihanji.soka.service.navigation.ImplementationSearch;
+import com.bingbaihanji.soka.service.navigation.JavaSymbolResolver;
+import javafx.scene.control.ChoiceDialog;
+import com.bingbaihanji.soka.service.navigation.JavaSymbolResolver.Declaration;
+import com.bingbaihanji.soka.service.navigation.JavaSymbolResolver.Symbol;
+import com.bingbaihanji.soka.service.task.BackgroundTasks;
+import com.bingbaihanji.soka.ui.usage.FindUsageDialog;
+import javafx.application.Platform;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
-import javafx.util.Duration;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import java.util.concurrent.Future;
 
 import java.util.List;
 
@@ -29,9 +34,13 @@ import java.util.List;
  */
 public final class NavigationController {
 
-    private static final Logger log = LoggerFactory.getLogger(NavigationController.class);
-
     private final MainWindow owner;
+    private long generation;
+    private Future<?> resolving;
+
+    /** 仅在 JavaFX 线程创建和校验请求, 后台只使用源码快照和索引. */
+    private record Jump(long id, WorkspaceView view, CodeViewContext context, CodeEditorTab origin,
+                        int line, int column, String token, String source) { }
 
     public NavigationController(MainWindow owner) {
         this.owner = owner;
@@ -59,9 +68,159 @@ public final class NavigationController {
     }
 
     public void goToDeclaration(CodeViewContext context, int lineNumber, String token, int columnHint) {
+        navigate(context, lineNumber, token, columnHint, false);
+    }
+
+    /** Ctrl+B 和 Ctrl+Alt+B 使用完全相同的符号绑定. */
+    void navigate(CodeViewContext context, int lineNumber, String token, int columnHint, boolean implementation) {
         if (context == null || context.workspace() == null) {
             return;
         }
+        var view = owner.workspaceViewFor(context.workspace());
+        var origin = owner.tabManager().currentCodeTab();
+        long request = ++generation;
+        BackgroundTasks.cancel(resolving);
+        if (columnHint < 0 || view == null || origin == null || context.openFile() == null
+                || !origin.getOpenFile().fullPath().equals(context.openFile().fullPath())) {
+            legacyNavigation(context, lineNumber, token, columnHint);
+            return;
+        }
+        String source = origin.getCodeArea().getText();
+        if (shouldPreferPackageNavigation(source, lineNumber, token)) {
+            FileTreeNode pkg = ClassNodeResolver.findPackageNodeForToken(context.workspace(), token,
+                    context.classInternalName(), source, lineNumber);
+            if (pkg != null) {
+                revealNodeInTree(context.workspace(), pkg);
+                return;
+            }
+        }
+        var jump = new Jump(request, view, context, origin, lineNumber, columnHint, token, source);
+        owner.statusBar().setFilePath(I18nUtil.getString("status.locating", token));
+        owner.searchController().withWorkspaceIndex(context.workspace(), index -> {
+            if (!active(jump, origin, source)) {
+                return;
+            }
+            resolving = BackgroundTasks.run("Resolve declaration", () -> {
+                var result = JavaSymbolResolver.resolve(source, index, lineNumber, columnHint,
+                        context.workspaceHash());
+                if (implementation) {
+                    var candidates = result == null || result.symbol() == null ? List.<Symbol>of()
+                            : ImplementationSearch.find(index, result.symbol());
+                    Platform.runLater(() -> choose(jump, index, candidates, false));
+                } else {
+                    Platform.runLater(() -> follow(jump, index, result));
+                }
+            });
+        });
+    }
+
+    /** 有多个候选时由用户选择, 不按字节码遍历顺序猜测. */
+    private void choose(Jump jump, WorkspaceIndex index, List<Symbol> candidates, boolean ambiguous) {
+        if (!active(jump, jump.origin(), jump.source())) {
+            return;
+        }
+        if (candidates.isEmpty()) {
+            owner.statusBar().setFilePath(I18nUtil.getString("status.locateFailed", jump.token()));
+            return;
+        }
+        Symbol selected = candidates.getFirst();
+        if (ambiguous || candidates.size() > 1) {
+            var names = candidates.stream().map(Symbol::query).toList();
+            var dialog = new ChoiceDialog<>(names.getFirst(), names);
+            dialog.initOwner(owner.stage());
+            dialog.setTitle(I18nUtil.getString("navigation.choose"));
+            dialog.setHeaderText(jump.token());
+            var choice = dialog.showAndWait();
+            if (choice.isEmpty()) {
+                return;
+            }
+            selected = candidates.get(names.indexOf(choice.get()));
+        }
+        follow(jump, index, new JavaSymbolResolver.Target(selected, null, false));
+    }
+
+    /** 切换标签, 关闭工作区, 重命名或后续导航均使旧请求失效. */
+    private boolean active(Jump jump, CodeEditorTab tab, String source) {
+        return jump.id() == generation && owner.tabManager().currentWorkspaceView() == jump.view()
+                && !jump.view().workspace().isClosed() && tab.isSelected() && tab.getTabPane() != null
+                && source.equals(tab.getCodeArea().getText());
+    }
+
+    /** 声明处查询用法, 局部符号直接定位, 跨类符号在目标源码就绪后匹配描述符. */
+    private void follow(Jump jump, WorkspaceIndex index, JavaSymbolResolver.Target target) {
+        if (!active(jump, jump.origin(), jump.source())) {
+            return;
+        }
+        if (target == null) {
+            legacyNavigation(jump.context(), jump.line(), jump.token(), jump.column());
+            return;
+        }
+        if (!target.candidates().isEmpty()) {
+            choose(jump, index, target.candidates(), true);
+            return;
+        }
+        Symbol symbol = target.symbol();
+        if (target.atDeclaration() && symbol != null) {
+            FindUsageDialog.show(owner.stage(), index,
+                    (path, line) -> openClassByPath(jump.view(), path, line), symbol.query());
+            return;
+        }
+        if (target.local() != null) {
+            reveal(jump, jump.origin(), jump.context().node(), target.local());
+            return;
+        }
+        var entry = symbol == null ? null : index.findClass(symbol.owner());
+        Workspace workspace = jump.view().workspace();
+        FileTreeNode node = entry == null ? null : workspace.findNodeByPath(entry.fullPath());
+        if (node == null) {
+            owner.statusBar().setFilePath(I18nUtil.getString("status.locateFailed", jump.token()));
+            return;
+        }
+        owner.classTabOpener().openClassAt(node, workspace, jump.origin().getTabPane(), owner.currentEngine(),
+                owner.lineNumbersEnabled(), tab -> locateMember(jump, tab, node, index, symbol));
+    }
+
+    /** 跨类定位始终基于最终显示的文本, 不依赖反编译耗时. */
+    private void locateMember(Jump jump, CodeEditorTab tab, FileTreeNode node, WorkspaceIndex index, Symbol symbol) {
+        String source = tab.getCodeArea().getText();
+        if (!active(jump, tab, source)) {
+            return;
+        }
+        resolving = BackgroundTasks.run("Locate member", () -> {
+            String hash = jump.context().workspaceHash();
+            Declaration member = JavaSymbolResolver.declaration(source, index, symbol, hash);
+            // 隐式无参构造器没有可显示的方法体. 仅导航允许降到类声明, MCP 方法切片仍严格匹配.
+            Declaration declaration = member == null && "<init>".equals(symbol.name())
+                    && "()V".equals(symbol.descriptor())
+                    ? JavaSymbolResolver.declaration(source, index, new Symbol(symbol.owner(), "", ""), hash)
+                    : member;
+            Platform.runLater(() -> {
+                if (!active(jump, tab, source)) {
+                    return;
+                }
+                if (declaration == null) {
+                    owner.statusBar().setFilePath(I18nUtil.getString("status.locateFailed", symbol.query()));
+                    return;
+                }
+                reveal(jump, tab, node, declaration);
+            });
+        });
+    }
+
+    /** 记录两端的准确行列. */
+    private void reveal(Jump jump, CodeEditorTab tab, FileTreeNode node, Declaration declaration) {
+        var history = jump.view().navigationService();
+        if (history != null) {
+            history.recordJump(jump.view().workspace(), jump.context().node(), jump.line(), jump.column(),
+                    node, declaration.line(), declaration.column());
+        }
+        tab.revealPosition(declaration.line(), declaration.column());
+        owner.statusBar().setFilePath(I18nUtil.getString("status.navigatedTo", tab.getOpenFile().fullPath(),
+                declaration.line()));
+    }
+
+    /** 无编译器或旧版无列号调用保留原有导航路径. */
+    private void legacyNavigation(CodeViewContext context, int lineNumber, String token, int columnHint) {
         String targetToken = JavaSourceAnalyzer.sanitizeDeclarationToken(token);
 
         // 当点击的是当前类声明名时,不跳转(避免同名类跨包误导航)
@@ -198,11 +357,7 @@ public final class NavigationController {
         if (view == null || fullPath == null) {
             return;
         }
-        FileTreeNode node = view.workspace().findNodeByPath(fullPath);
-        if (node != null) {
-            owner.classTabOpener().openClassTab(node, view.workspace(), view.codeTabPane(),
-                    owner.currentEngine(), owner.lineNumbersEnabled());
-        }
+        openClassByPath(view, fullPath, line);
     }
 
     /** 根据引用信息在工作区中定位并打开目标类 */
@@ -391,9 +546,9 @@ public final class NavigationController {
         if (view == null || view.navigationService() == null) {
             return;
         }
+        generation++;
         view.navigationService().goBack(view.workspace(), view.codeTabPane(),
-                (node, pane) -> owner.classTabOpener().openClassTab(
-                        node, view.workspace(), pane, owner.currentEngine(), owner.lineNumbersEnabled()),
+                (node, pane) -> restore(view, pane, node),
                 (node, pane) -> owner.classTabOpener().openTextFileTab(
                         node, view.workspace(), pane));
     }
@@ -404,9 +559,9 @@ public final class NavigationController {
         if (view == null || view.navigationService() == null) {
             return;
         }
+        generation++;
         view.navigationService().goForward(view.workspace(), view.codeTabPane(),
-                (node, pane) -> owner.classTabOpener().openClassTab(
-                        node, view.workspace(), pane, owner.currentEngine(), owner.lineNumbersEnabled()),
+                (node, pane) -> restore(view, pane, node),
                 (node, pane) -> owner.classTabOpener().openTextFileTab(
                         node, view.workspace(), pane));
     }
@@ -425,55 +580,29 @@ public final class NavigationController {
         owner.tabManager().selectTreeNodeByPath(fullPath);
     }
 
-    /** 在工作区中按完整路径打开类并延迟跳转到指定行(搜索/FindUsages 双击回调) */
+    /** 历史前进和后退不重复压栈. */
+    private void restore(WorkspaceView view, TabPane pane, FileTreeNode node) {
+        var location = view.navigationService().currentLocation();
+        long request = generation;
+        owner.classTabOpener().openClassAt(node, view.workspace(), pane, owner.currentEngine(),
+                owner.lineNumbersEnabled(), tab -> {
+                    if (request == generation && location != null && location.line() > 0) {
+                        tab.revealPosition(location.line(), location.column());
+                    }
+                });
+    }
+
+    /** 搜索与用法双击等待源码就绪, 不轮询占位标签. */
     public void openClassByPath(WorkspaceView view, String fullPath, int lineNumber) {
         FileTreeNode node = view.workspace().findNodeByPath(fullPath);
         if (node != null) {
-            owner.classTabOpener().openClassTab(node, view.workspace(), view.codeTabPane(),
-                    owner.currentEngine(), owner.lineNumbersEnabled());
-            // 反编译完成后导航到目标行
-            navigateToLine(view, fullPath, lineNumber, 0);
-        }
-    }
-
-    /** 延迟轮询工作区标签页,等待反编译完成并将 CodeArea 滚动到目标行(最多 2 秒) */
-    private void navigateToLine(WorkspaceView view, String fullPath, int lineNumber, int retries) {
-        // 最多约 2 秒
-        if (retries > 20) {
-            owner.statusBar().setFilePath(I18nUtil.getString("status.navigateTimeout", fullPath));
-            return;
-        }
-        if (!owner.tabManager().isWorkspaceActive(view)) {
-            return; // 工作区已关闭
-        }
-        PauseTransition delay = new PauseTransition(
-                Duration.millis(100));
-        delay.setOnFinished(e -> {
-            if (!owner.tabManager().isWorkspaceActive(view)) {
-                return;
-            }
-            for (TabPane pane : view.splitEditorPane().allTabPanes()) {
-                for (Tab tab : pane.getTabs()) {
-                    if (tab instanceof CodeEditorTab codeTab
-                            && codeTab.getOpenFile() != null
-                            && codeTab.getOpenFile().fullPath().equals(fullPath)) {
-                        var area = codeTab.getCodeArea();
-                        if (area.getText() != null && !area.getText().isEmpty()) {
-                            try {
-                                codeTab.revealLine(lineNumber);
-                                owner.statusBar().setFilePath(I18nUtil.getString(
-                                        "status.navigatedTo", fullPath, lineNumber));
-                            } catch (Exception ignored) {
-                                log.debug("导航跳转行失败", ignored);
-                            }
-                            return;
+            long request = ++generation;
+            owner.classTabOpener().openClassAt(node, view.workspace(), view.codeTabPane(),
+                    owner.currentEngine(), owner.lineNumbersEnabled(), tab -> {
+                        if (request == generation && lineNumber > 0 && owner.tabManager().isWorkspaceActive(view)) {
+                            tab.revealLine(lineNumber);
                         }
-                        navigateToLine(view, fullPath, lineNumber, retries + 1);
-                        return;
-                    }
-                }
-            }
-        });
-        delay.play();
+                    });
+        }
     }
 }

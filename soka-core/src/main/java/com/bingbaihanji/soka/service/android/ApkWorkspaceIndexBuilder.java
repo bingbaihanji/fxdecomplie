@@ -28,9 +28,7 @@ public final class ApkWorkspaceIndexBuilder {
             if (node == null) {
                 continue;
             }
-            classes.add(new ClassIndexEntry(info.fullPath(), info.internalName(),
-                    info.simpleName(), node::resolveBytes, info.methods(), info.fields(),
-                    info.superName(), info.interfaces(), node));
+            classes.add(new ClassIndexEntry(info, node));
         }
         return WorkspaceIndex.buildFromCache(classes,
                 WorkspaceIndexBuilder.buildResources(workspace.getTreeRoot()));

@@ -1,6 +1,7 @@
 package com.bingbaihanji.soka.ui.code;
 
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
+import com.bingbaihanji.soka.ui.CodeLinkHandler;
 import javafx.scene.control.CheckBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
@@ -145,6 +146,12 @@ public class CodeViewPanel extends VBox {
      */
     public void installContextMenu(CodeViewContext ctx, CodeActionHandler handler) {
         contextMenuContext = ctx;
+        if (ctx != null && ctx.workspace() != null && ctx.workspace().kind().isAndroid()) {
+            var workspace = ctx.workspace();
+            String path = ctx.classInternalName();
+            var node = ctx.node();
+            deck.bindAndroidReaders(() -> workspace.readSmali(path), node == null ? null : node::resolveBytes);
+        }
         contextMenuHandler = handler;
         installContextMenuOnCurrentSource();
     }
@@ -175,8 +182,8 @@ public class CodeViewPanel extends VBox {
             return;
         }
 
-        sourcePanel.setTokenNavigateHandler((line, token) ->
-                contextMenuHandler.goToDeclaration(contextMenuContext, line, token));
+        sourcePanel.setPositionNavigator((line, token, column) ->
+                contextMenuHandler.goToDeclaration(contextMenuContext, line, token, column));
         CodeAreaContextMenu menu = new CodeAreaContextMenu(area, contextMenuContext, contextMenuHandler);
         area.setContextMenu(menu);
         area.setOnContextMenuRequested(e -> {
@@ -188,6 +195,16 @@ public class CodeViewPanel extends VBox {
         // Ctrl+; 快捷键:先移除旧处理器再添加,防止重复调用时堆积
         commentKeyArea = area;
         commentKeyHandler = e -> {
+            if (e.isShortcutDown() && e.isAltDown() && !e.isShiftDown()
+                    && e.getCode() == javafx.scene.input.KeyCode.B) {
+                var caret = area.getCaretPosition();
+                String token = CodeLinkHandler.navigationTokenAt(area.getText(), caret);
+                if (!token.isBlank()) {
+                    contextMenuHandler.goToImplementation(contextMenuContext, caret.index() + 1, token, caret.offset());
+                }
+                e.consume();
+                return;
+            }
             if (e.isControlDown() && e.getCode() == javafx.scene.input.KeyCode.SEMICOLON) {
                 e.consume();
                 contextMenuHandler.addOrUpdateComment(contextMenuContext, area.getCaretPosition());

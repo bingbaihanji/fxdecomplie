@@ -2,10 +2,10 @@ package com.bingbaihanji.soka.service.search;
 
 import com.bingbaihanji.soka.bytecode.ClassFileMetadata;
 import com.bingbaihanji.soka.bytecode.ClassFileParser;
-import com.bingbaihanji.soka.api.decompiler.DecompilerContext;
 import com.bingbaihanji.soka.model.workspace.ClassIndexEntry;
 import com.bingbaihanji.soka.model.search.UsageResult;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
+import com.bingbaihanji.soka.service.navigation.JavaSymbolResolver.Symbol;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.Handle;
@@ -18,7 +18,6 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -80,6 +79,51 @@ public final class UsageSearchService {
         return results;
     }
 
+    /** 一处调用指令或动态调用引用. line 为原始 LineNumberTable 的行号, 0 表示无调试信息. */
+    public record CallSite(Symbol callee, String kind, int line) { }
+
+    /** 按方法精确提取出站调用. 不推测虚调用的运行时接收者, 动态句柄单独标记. */
+    public static List<CallSite> calls(byte[] bytes, Symbol caller) {
+        ClassReader reader = new ClassReader(bytes);
+        if (!caller.owner().equals(reader.getClassName())) {
+            throw new IllegalArgumentException("调用方与 class 不匹配");
+        }
+        List<CallSite> sites = new ArrayList<>();
+        reader.accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor,
+                                             String signature, String[] exceptions) {
+                if (!caller.name().equals(name) || !caller.descriptor().equals(descriptor)) {
+                    return null;
+                }
+                return new MethodVisitor(Opcodes.ASM9) {
+                    private int line;
+
+                    @Override
+                    public void visitLineNumber(int number, org.objectweb.asm.Label start) {
+                        line = number;
+                    }
+
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String method, String desc, boolean itf) {
+                        sites.add(new CallSite(new Symbol(owner, method, desc), opcodeName(opcode), line));
+                    }
+
+                    @Override
+                    public void visitInvokeDynamicInsn(String name, String desc, Handle bootstrap, Object... args) {
+                        for (Object arg : args) {
+                            if (arg instanceof Handle handle && handle.getTag() >= Opcodes.H_INVOKEVIRTUAL) {
+                                Symbol callee = new Symbol(handle.getOwner(), handle.getName(), handle.getDesc());
+                                sites.add(new CallSite(callee, "invokedynamic-handle", line));
+                            }
+                        }
+                    }
+                };
+            }
+        }, ClassReader.SKIP_FRAMES);
+        return List.copyOf(sites);
+    }
+
     /**
      * 对单个类进行 ASM 字节码扫描,查找目标引用
      *
@@ -94,7 +138,9 @@ public final class UsageSearchService {
         if (bytes == null) {
             return;
         }
-        addClassHeaderUsages(cls, target, results, seen, bytes);
+        if (target.memberPart() == null) {
+            addClassHeaderUsages(cls, target, results, seen, bytes);
+        }
         try {
             ClassReader reader = new ClassReader(bytes);
             reader.accept(new ClassVisitor(Opcodes.ASM9) {
@@ -145,7 +191,7 @@ public final class UsageSearchService {
                         @Override
                         public void visitFieldInsn(int opcode, String owner,
                                                    String name, String descriptor) {
-                            if (matchesMember(target, owner, name) || matchesClass(target, owner)) {
+                            if (matchesReference(target, owner, name, descriptor)) {
                                 add(results, seen, cls.fullPath(), currentLine,
                                         UsageResult.UsageType.FIELD_ACCESS,
                                         opcodeName(opcode) + " " + owner + "." + name + " " + descriptor);
@@ -157,7 +203,7 @@ public final class UsageSearchService {
                         public void visitMethodInsn(int opcode, String owner,
                                                     String name, String descriptor,
                                                     boolean isInterface) {
-                            if (matchesMember(target, owner, name) || matchesClass(target, owner)) {
+                            if (matchesReference(target, owner, name, descriptor)) {
                                 add(results, seen, cls.fullPath(), currentLine,
                                         UsageResult.UsageType.METHOD_CALL,
                                         opcodeName(opcode) + " " + owner + "." + name + descriptor);
@@ -266,8 +312,7 @@ public final class UsageSearchService {
                 && handle.getTag() <= Opcodes.H_PUTSTATIC
                 ? UsageResult.UsageType.FIELD_ACCESS
                 : UsageResult.UsageType.METHOD_CALL;
-        if (matchesMember(target, handle.getOwner(), handle.getName())
-                || matchesClass(target, handle.getOwner())) {
+        if (matchesReference(target, handle.getOwner(), handle.getName(), handle.getDesc())) {
             add(results, seen, cls.fullPath(), currentLine, type,
                     "handle " + handle.getOwner() + "." + handle.getName()
                             + handle.getDesc());
@@ -309,79 +354,33 @@ public final class UsageSearchService {
                 : "";
     }
 
-    /**
-     * 判断字节码中的类内部名是否匹配搜索目标
-     * 匹配策略:全限定名包含匹配 + 简单名双向包含匹配(支持混淆类名自动匹配)
-     */
+    // 只有类查询才匹配类型操作数, 成员查询不应收录同一类中的其他引用.
     private static boolean matchesClass(Target target, String owner) {
-        if (owner == null || owner.isBlank()) {
-            return false;
-        }
-        String normalizedOwner = owner.toLowerCase(Locale.ROOT).replace('$', '/');
-        String simpleOwner = simpleName(normalizedOwner);
-        return normalizedOwner.contains(target.classPart)
-                || simpleOwner.contains(target.raw)
-                || target.raw.contains(simpleOwner);
+        return target.memberPart() == null && target.matchesOwner(owner);
     }
 
-    /**
-     * 判断字节码中的成员(字段/方法)是否匹配搜索目标
-     * 若查询包含 {@code #} 成员部分,则同时校验所有者类和成员名 否则只按简单名模糊匹配
-     */
-    private static boolean matchesMember(Target target, String owner, String name) {
-        if (name == null || name.isBlank()) {
-            return false;
-        }
-        String normalizedName = name.toLowerCase(Locale.ROOT);
-        if (target.memberPart != null) {
-            return normalizedName.contains(target.memberPart)
-                    && matchesClass(target, owner);
-        }
-        return normalizedName.contains(target.raw);
+    // 普通调用, 字段指令和 invokedynamic 句柄统一使用完整的 JVM 身份.
+    private static boolean matchesReference(Target target, String owner, String name, String descriptor) {
+        return target.matchesOwner(owner) && (target.memberPart() == null
+                || (target.memberPart().equals(name)
+                && (target.descriptor() == null || target.descriptor().equals(descriptor))));
     }
 
-    /**
-     * 检查 ASM 字段/方法描述符是否引用了目标类
-     *
-     * JVM 描述符中对象类型以 {@code L} 开头 {@code ;} 结尾,例如 {@code Ljava/lang/String;}
-     * 本方法先将描述符整体转小写,使前缀 {@code L} 变为 {@code 'l'},再检查类路径或简单名是否匹配
-     *
-     * @param target     用户查询解析结果,{@code classPart} 已统一为小写内部路径(如 {@code java/lang/string})
-     * @param descriptor ASM 描述符字符串(如 {@code (Ljava/lang/String;)V})
-     * @return 描述符中任意对象类型引用是否匹配目标类
-     */
+    // 描述符中的对象类型由 L 和分号界定, 不对包名或类名做子串匹配.
     private static boolean matchesDescriptor(Target target, String descriptor) {
-        if (descriptor == null || descriptor.isBlank() || target.classPart == null || target.classPart.isBlank()) {
+        if (target.memberPart() != null || descriptor == null) {
             return false;
         }
-        // ---- 统一小写以匹配 JVM L-prefix 对象描述符 ----
-        // 'L' 是 JVM 对象类型前缀,小写后 'l' 与查询 classPart 同大小写,直接拼接匹配
-        String lower = descriptor.toLowerCase(Locale.ROOT);
-
-        // ---- 全路径匹配:描述符含 "ljava/lang/String;" 则匹配 classPart="java/lang/string" ----
-        if (lower.contains('l' + target.classPart + ';')) {
-            return true;
-        }
-
-        // ---- 简单名兼容匹配:查询 "String" 也能匹配 method(String) 的参数类型 ----
-        // 从 classPart 提取最后一段作为简单名(如 "java/lang/string" → "string"),
-        // 遍历描述符中每个 "l...;" 对象类型块,将其类的简单名与查询简单名比较
-        int lastSlash = target.classPart.lastIndexOf('/');
-        String simpleName = lastSlash >= 0 ? target.classPart.substring(lastSlash + 1) : target.classPart;
-        if (!simpleName.isEmpty()) {
-            int idx = 0;
-            while ((idx = lower.indexOf('l', idx)) >= 0) {
-                int semi = lower.indexOf(';', idx + 1);
-                if (semi > 0) {
-                    String descClass = lower.substring(idx + 1, semi);
-                    int descSlash = descClass.lastIndexOf('/');
-                    String descSimple = descSlash >= 0 ? descClass.substring(descSlash + 1) : descClass;
-                    if (descSimple.equals(simpleName)) {
-                        return true;
-                    }
-                }
-                idx++;
+        int start = descriptor.indexOf('L');
+        while (start >= 0) {
+            int end = descriptor.indexOf(';', start);
+            if (end < 0) {
+                return false;
             }
+            if (target.matchesOwner(descriptor.substring(start + 1, end))) {
+                return true;
+            }
+            start = descriptor.indexOf('L', end + 1);
         }
         return false;
     }
@@ -404,11 +403,6 @@ public final class UsageSearchService {
         }
     }
 
-    /** 从 JVM 内部名(如 {@code java/lang/String})提取简单类名(如 {@code String}) */
-    private static String simpleName(String internalName) {
-        return DecompilerContext.simpleName(internalName);
-    }
-
     /** 将 ASM 操作码转为可读的 JVM 指令助记符 */
     private static String opcodeName(int opcode) {
         return switch (opcode) {
@@ -428,50 +422,44 @@ public final class UsageSearchService {
         };
     }
 
-    /**
-     * 用户查询解析结果 — 将原始输入拆分为类名部分和可选的成员名部分
-     *
-     * @param raw        原始查询字符串(已规范化:小写 分隔符统一为 {@code /})
-     * @param classPart  类名部分(JVM 内部名格式,如 {@code com/example/myclass})
-     * @param memberPart 成员名部分({@code #} 之后的内容),无成员时为空字符串
-     */
-    private record Target(String raw, String classPart, String memberPart) {
+    /** 区分大小写的类或成员查询. 方法支持 #name(I)V, 字段支持 #name:I. */
+    private record Target(String classPart, String memberPart, String descriptor) {
 
-        /**
-         * 解析用户查询字符串为 {@link Target}
-         *
-         * <p>支持的格式:
-         * <ul>
-         *   <li>{@code com.example.MyClass} — 全限定类名</li>
-         *   <li>{@code MyClass} — 简单类名</li>
-         *   <li>{@code com.example.MyClass#methodName} — 指定成员</li>
-         *   <li>{@code MyClass#fieldName} — 简单名 + 成员</li>
-         * </ul>
-         *
-         * @param query 用户原始输入
-         * @return 解析后的 Target,无法解析时 classPart 为哨兵 {@code \0}
-         */
+        // 仅归一化类名, 保留描述符中的内部名以及成员名中的美元符号.
         private static Target parse(String query) {
-            String rawQuery = query.trim()
-                    .replaceAll("\\.class$", "")
-                    .replace('\\', '/')
-                    .toLowerCase(Locale.ROOT);
-            String classQuery = rawQuery.replace('.', '/').replace('$', '/');
-            String memberQuery = null;
-            int hash = classQuery.lastIndexOf('#');
-            if (hash >= 0) {
-                memberQuery = classQuery.substring(hash + 1);
-                classQuery = classQuery.substring(0, hash);
-                if (classQuery.isBlank()) {
-                    // 拒绝 "#" 和 "#member";无所有者的成员搜索会匹配所有类
-                    classQuery = "\0"; // 哨兵值,不匹配任何类
-                }
+            String text = query.strip();
+            int hash = text.indexOf('#');
+            String owner = (hash < 0 ? text : text.substring(0, hash)).strip()
+                    .replaceFirst("\\.class$", "").replace('\\', '/').replace('.', '/');
+            if (hash < 0) {
+                return new Target(owner, null, null);
             }
-            return new Target(rawQuery.replace('.', '/').replace('$', '/'), classQuery, memberQuery);
+            String member = text.substring(hash + 1).strip();
+            int method = member.indexOf('(');
+            int field = member.indexOf(':');
+            if (method >= 0) {
+                return new Target(owner, member.substring(0, method), member.substring(method));
+            }
+            if (field >= 0) {
+                return new Target(owner, member.substring(0, field), member.substring(field + 1));
+            }
+            return new Target(owner, member, null);
         }
 
+        // 全路径不退化为跨包简单名, 内部类允许 Java 点分形式.
+        private boolean matchesOwner(String owner) {
+            if (owner == null || owner.isEmpty()) {
+                return false;
+            }
+            if (classPart.equals(owner) || classPart.equals(owner.replace('$', '/'))) {
+                return true;
+            }
+            return classPart.indexOf('/') < 0 && (owner.endsWith("/" + classPart) || owner.endsWith("$" + classPart));
+        }
+
+        // 拒绝无所有者或空成员查询.
         private boolean isValid() {
-            return classPart != null && !classPart.isBlank() && !"\0".equals(classPart);
+            return !classPart.isBlank() && (memberPart == null || !memberPart.isBlank());
         }
     }
 }

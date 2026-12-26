@@ -133,8 +133,10 @@ public final class ApkWorkspaceLoader {
                     WorkspaceIndex.EMPTY, contentStamp, WorkspaceKind.APK, info,
                     classInfos);
             workspace.registerCloseable(provider);
+            workspace.bindDexInfo(provider.dexInfos(), provider::conversionWarnings, provider::readSmali,
+                    provider::inputFor);
             workspace.registerCloseable(archive);
-            provider.prefetchAll();
+            // 访问 JVM 视图或 class 引擎时才按 DEX 转换, 避免原生浏览与索引触发全包转换.
             return workspace;
         } catch (RuntimeException e) {
             if (provider != null) {

@@ -114,6 +114,6 @@ public final class SourceSnapshotCache {
     private String key(Workspace workspace, DecompilerTypeEnum engine,
                        Map<String, String> options, long generation) {
         return CacheKeys.workspaceId(workspace) + "|" + engine.name() + "|"
-                + CacheKeys.optionsHash(engine, options) + "|" + generation;
+                + CacheKeys.versionedOptions(engine, options) + "|" + generation;
     }
 }

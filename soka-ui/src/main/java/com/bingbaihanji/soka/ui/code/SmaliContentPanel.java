@@ -1,14 +1,14 @@
 package com.bingbaihanji.soka.ui.code;
 
 import com.bingbaihanji.soka.bytecode.ClassFileParser;
+import com.bingbaihanji.soka.util.i18n.I18nUtil;
 import jfx.incubator.scene.control.richtext.CodeArea;
 import org.objectweb.asm.ClassReader;
 
+import java.util.concurrent.Callable;
+
 /**
- * JVM 指令视图面板,使用自定义 SmaliTextBuilder 生成 smali 风格输出
- *
- * <p>输出格式类似 jadx smali 视图:以 .class/.method/.field/.line/.end method 等
- * 指令组织,操作码使用小写助记符,保留行号和局部变量调试信息</p>
+ * Android 使用原始 DEX 反汇编, 普通 class 使用 ASM 展示 JVM 指令.
  *
  * @author bingbaihanji
  * @date 2026-06-21
@@ -16,6 +16,9 @@ import org.objectweb.asm.ClassReader;
 public class SmaliContentPanel extends AbstractCodeContentPanel {
 
     private final byte[] classBytes;
+
+    // 原始 DEX 的读取器, 不保存整份 DEX.
+    private final Callable<String> smaliReader;
 
     private CodeArea codeArea;
 
@@ -25,7 +28,13 @@ public class SmaliContentPanel extends AbstractCodeContentPanel {
      * @param classBytes 类文件字节码
      */
     public SmaliContentPanel(byte[] classBytes) {
-        this.classBytes = classBytes == null ? null : classBytes.clone();
+        this(classBytes, null);
+    }
+
+    // 在后台构建内容时才使用绑定的原始指令读取器.
+    SmaliContentPanel(byte[] classBytes, Callable<String> reader) {
+        this.smaliReader = reader;
+        this.classBytes = reader != null || classBytes == null ? null : classBytes.clone();
     }
 
     /** @return 内容类型标识 */
@@ -37,6 +46,13 @@ public class SmaliContentPanel extends AbstractCodeContentPanel {
     /** 异步构建 Smali 文本,解析失败时返回摘要信息 */
     @Override
     protected Object buildContentAsync(Object cancelToken) throws Exception {
+        if (smaliReader != null) {
+            try {
+                return smaliReader.call();
+            } catch (Exception e) {
+                return "# " + I18nUtil.getString("tab.smali.failed", e.getMessage());
+            }
+        }
         if (classBytes == null || classBytes.length == 0) {
             return "// 无字节码数据";
         }

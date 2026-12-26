@@ -15,6 +15,8 @@ import com.bingbaihanji.bdec.structuring.StructuredMethod;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * 成员内部类反编译器(里程碑 Phase 3).
@@ -62,6 +64,13 @@ public final class InnerClassDecompiler {
     public CompilationUnit decompileInnerClasses(CompilationUnit unit,
                                                  ClassFileModel classFile,
                                                  DecompileContext context) {
+        return decompileInnerClasses(unit, classFile, context, new HashSet<>());
+    }
+
+    /** 防止重复条目和循环的 InnerClasses 元数据导致无限递归. */
+    private CompilationUnit decompileInnerClasses(CompilationUnit unit, ClassFileModel classFile,
+                                                 DecompileContext context, Set<String> visited) {
+        visited.add(classFile.internalName());
         List<InnerClassEntry> innerClasses = classFile.innerClasses();
         if (innerClasses.isEmpty()) {
             return unit;
@@ -108,7 +117,7 @@ public final class InnerClassDecompiler {
             boolean alreadyPresent = allTypes.stream()
                     .anyMatch(td -> innerName.endsWith("/" + td.simpleName())
                             || innerName.endsWith("$" + td.simpleName()));
-            if (alreadyPresent) {
+            if (alreadyPresent || !visited.add(innerName)) {
                 continue;
             }
 
@@ -128,7 +137,7 @@ public final class InnerClassDecompiler {
                 DecompileContext innerCtx = new DecompileContext(
                         context.config(), context::loadClassBytes,
                         innerCfm.bootstrapMethods(), innerCfm, context::reportWarning);
-                CompilationUnit innerUnit = buildInnerClassUnit(innerCfm, innerCtx);
+                CompilationUnit innerUnit = buildInnerClassUnit(innerCfm, innerCtx, visited);
                 if (innerUnit != null && !innerUnit.types().isEmpty()) {
                     // 内部类的 import 必须合并到外层编译单元:
                     // 嵌入的嵌套类型字段/方法类型渲染与表达式中的简单类名依赖这些 import,
@@ -189,9 +198,8 @@ public final class InnerClassDecompiler {
                             mainType.recordComponents()));
                 }
             } catch (Exception e) {
-                diagnostics.report(DecompilerDiagnostic.warning("inner",
-                        classFile.internalName(), null, -1,
-                        "failed to decompile inner class " + innerName + ": " + e.getMessage()));
+                diagnostics.report(DecompilerDiagnostic.error("inner", innerName, null, -1,
+                        "failed to decompile inner class " + innerName + ": " + e.getMessage(), e));
             }
         }
 
@@ -202,18 +210,10 @@ public final class InnerClassDecompiler {
     }
 
     /** 为内部类构建 CompilationUnit(仅类型声明,跳过源代码生成) */
-    private CompilationUnit buildInnerClassUnit(ClassFileModel cfm, DecompileContext ctx) {
-        try {
-            List<StructuredMethod> methods =
-                    methodPipeline.decompileMethods(cfm, ctx, false, false);
-            CompilationUnit innerUnit = astBuilder.build(cfm, methods, ctx);
-            innerUnit = astRewriter.rewrite(innerUnit, config, ctx);
-            // 递归处理该内部类自身的内部类(二级+嵌套,如 Host$Using).
-            // 此前仅处理一级嵌套,二级的内部类(OuterClass 不是顶层类)被
-            // decompileInnerClasses 的归属判断直接跳过,声明整个丢失.
-            return decompileInnerClasses(innerUnit, cfm, ctx);
-        } catch (Exception e) {
-            return null;
-        }
+    private CompilationUnit buildInnerClassUnit(ClassFileModel cfm, DecompileContext ctx, Set<String> visited) {
+        List<StructuredMethod> methods = methodPipeline.decompileMethods(cfm, ctx, false, true);
+        CompilationUnit innerUnit = astBuilder.build(cfm, methods, ctx);
+        innerUnit = astRewriter.rewrite(innerUnit, config, ctx);
+        return decompileInnerClasses(innerUnit, cfm, ctx, visited);
     }
 }

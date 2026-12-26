@@ -4,18 +4,18 @@
 
 ## 功能
 
-- **默认内置 bdec 引擎** — 自研 `bdec` 反编译引擎直接内置于 `soka-core`，开箱即用
+- **唯一内置引擎 bdec** — 自研 `bdec` 反编译引擎直接内置于 `soka-core`，开箱即用
 - **插件化反编译引擎** — Vineflower / CFR / Procyon / JD-Core / JADX 以插件形式提供，按需加载；菜单与设置页中的可用引擎随插件动态变化
-- **JADX 插件基于 Maven 依赖** — 使用 `io.github.skylot:jadx-core` 与 `jadx-java-input`（1.5.6），不再在仓库内维护 JADX 内核源码；反编译引擎源码仅保留 `bdec`
-- **APK/DEX 支持** — 打开 APK 或独立 DEX，自动展开 MultiDex 类、浏览 res/assets/lib/META-INF，并提供 APK 信息标签页；AndroidManifest.xml 解码由 JADX 插件的 `ApkManifestDecoder` 扩展提供
+- **JADX 插件基于 Maven 依赖** — 使用 `io.github.skylot:jadx-core`、`jadx-java-input` 与 `jadx-dex-input`（1.5.6），不再在仓库内维护 JADX 内核源码；反编译引擎源码仅保留 `bdec`
+- **APK/DEX 支持** — 打开 APK 或独立 DEX，自动展开 MultiDex 类、浏览 res/assets/lib/META-INF，并提供 APK 信息标签页；可直接查看原始 DEX 的 Smali，二进制清单和 res XML 解码由 JADX 插件提供
 - **插件框架（Sunsen）** — `soka-plugin` 内嵌 Sunsen 插件框架，负责 `plugins/` 目录扫描、类加载隔离、扩展发现与生命周期管理
 - **MCP 插件** — MCP 服务重构为独立插件（Jetty + MCP Java SDK），通过插件设置扩展向设置对话框提供 MCP 配置页
 - **工作区管理** — 打开 JAR、ZIP、APK、DEX、目录、class 文件，按包树浏览，多工作区标签页
-- **代码编辑器** — 语法高亮（VS Code 主题）、行号、代码折叠、Ctrl+Click 导航跳转
+- **代码编辑器** — 语法高亮（VS Code 主题）、行号、代码折叠、Ctrl+Click / Ctrl+B 转到声明，Ctrl+Alt+B 查看实现
 - **字节码视图** — javap 风格字节码/汇编展示，与源码视图并列
 - **类信息面板** — 访问标志、常量池统计、方法/字段列表
 - **全局搜索** — 类名、成员、方法签名、源码全文、注释、资源文件、字节码文本，7 种搜索模式
-- **Find Usages** — 基于 ASM 的类引用和方法调用分析
+- **Find Usages** — 基于 ASM 的类、方法和字段引用分析，支持 JVM 描述符区分重载
 - **继承引用** — 父类、接口、注解、实现类、子类及方法重写关系的树状展示，双击跳转
 - **结构大纲** — 字段/方法/内部类实时列表，点击跳转
 - **导出** — 反编译源码导出为目录或 ZIP，支持冲突策略（覆盖/跳过/重命名）
@@ -61,7 +61,7 @@ bin/
     └── soka-plugin-mcp.jar
 ```
 
-> 插件 JAR 是独立产物，可在不重建 `soka.jar` 的情况下增删；删除某个引擎插件后，对应引擎会从菜单和设置页中消失，请求该引擎时自动回退内置 `bdec`。MCP 插件始终以设置页插件标签的形式提供配置。
+> 插件 JAR 是独立产物，可在不重建 `soka.jar` 的情况下增删；删除某个引擎插件后，对应引擎会从菜单和设置页中消失，普通浏览自动回退内置 `bdec`，严格引擎对比不回退。MCP 设置页仅在插件加载后提供。
 
 ## 技术栈
 
@@ -72,7 +72,7 @@ bin/
 | 默认反编译引擎 | bdec 1.0.0（内置于 `soka-core`） |
 | 插件反编译引擎 | Vineflower 1.12.0 / CFR 0.152 / Procyon 0.6.0 / JD-Core 1.1.3 / JADX 1.5.6（Maven 依赖） |
 | 插件框架 | Sunsen（内嵌于 `soka-plugin`） |
-| DEX 转换 | dex2jar 2.4.28（`de.femtopedia.dex2jar:dex-translator`） |
+| DEX 转换 | dex2jar 2.4.28（`dex-translator`、`d2j-smali`） |
 | 字节码分析 | ASM 9.9 |
 | 类扫描（vendored） | ClassGraph 4.8.184（`com.bingbaihanji.classgraph`） |
 | 缓存 | 自定义 L2/L3 缓存 |
@@ -108,7 +108,7 @@ bin/
 │   │   ├── model/                # 数据模型（workspace/comment/search/export/decompiler/reference/android）
 │   │   ├── rename/               # 项目级重命名门面与存储/匹配/源码应用/映射编解码
 │   │   ├── service/              # 业务服务：android/archive/cache/classscan/comment/decompile/
-│   │   │                         # discovery/export/index/reference/search/task/workspace
+│   │   │                         # discovery/export/index/navigation/reference/search/task/workspace
 │   │   └── util/                 # 国际化、集合、IO、JVM/文本、LruCache 等
 │   └── com/bingbaihanji/         # vendored：bdec 内核、ClassGraph、utils(JSONUtils)
 ├── soka-ui/                      # JavaFX 界面模块 + Application 实现 + 启动器
@@ -123,7 +123,7 @@ bin/
 │   ├── plugin-cfr/               # CFR 引擎插件
 │   ├── plugin-procyon/           # Procyon 引擎插件
 │   ├── plugin-jd/                # JD-Core 引擎插件
-│   ├── plugin-jadx/              # JADX 引擎插件（Maven jadx-core / jadx-java-input）+ APK 清单解码扩展
+│   ├── plugin-jadx/              # JADX 引擎插件（Maven jadx-core / jadx-java-input / jadx-dex-input）+ APK 清单解码扩展
 │   └── plugin-mcp/               # MCP 服务插件（Jetty + MCP SDK + 独立配置 + 设置页扩展）
 └── bin/                          # 打包输出（gitignored）：soka.jar 与 plugins/
 ```
@@ -146,9 +146,17 @@ soka-plugin  ←  soka-api  ←  soka-core  ←  soka-ui
 
 `DecompilerTypeEnum` 是轻量引擎元数据（`name` + `version`），其中 `name` 统一作为引擎标识、界面显示名称与配置持久化名称；API 中默认仅内置 `bdec`，其余引擎的类型对象由各自的 `Decompiler` 实现类自行构建并暴露（例如 Vineflower 插件中的 `VineflowerDecompiler.TYPE`），新增引擎插件无需修改 `DecompilerTypeEnum`。修改插件 `TYPE` 的 `name` 后，菜单、状态栏、设置页与配置解析会同步使用新名称。
 
-`DecompilerFactory` 始终注册内置 `bdec`；其余引擎由插件中的 `@Extension` 实现 `DecompilerExtension` 提供，启动时由 Sunsen 扫描并注册。`DecompilerFactory.availableTypes()` / `displayName()` / `EngineParameters.forType()` 统一驱动主菜单、设置页引擎下拉框、导出对话框、引擎对比和回退顺序。当某个插件缺失或请求引擎不可用时，统一回退到 `bdec`。
+`DecompilerFactory` 始终注册内置 `bdec`；其余引擎由插件中的 `@Extension` 实现 `DecompilerExtension` 提供，启动时由 Sunsen 扫描并注册。`DecompilerFactory.availableTypes()` / `displayName()` / `EngineParameters.forType()` 统一驱动主菜单、设置页引擎下拉框、导出对话框、引擎对比和回退顺序。普通浏览时，缺失的引擎回退到 `bdec`。插件可通过 `DecompilerExtension.maxClassVersion()` 声明支持的最高 class 版本；旧插件无需实现该默认方法。JD-Core 遇到 Java 21 及以上字节码时优先选用可用的 Vineflower，否则使用 bdec。引擎运行失败后允许尝试其他可用引擎，界面显示实际引擎；MCP 严格对比只执行指定引擎，不使用缓存。
 
-JADX 插件直接依赖 Maven 坐标 `io.github.skylot:jadx-core:1.5.6` 与 `jadx-java-input:1.5.6`；`soka-core` 中已移除 vendored JADX 内核与相关资源，仓库中保留的反编译引擎源码只有 `com.bingbaihanji.bdec`。APK 的 AndroidManifest.xml 解码通过 `ApkManifestDecoder` 扩展点由 JADX 插件提供；插件未安装时清单以二进制资源保留并在 APK 信息中给出提示。
+### Android 支持范围
+
+- 选择 **JADX 插件** 时，浏览、刷新、源码搜索、工作区导出及 MCP 源码工具优先读取原始 DEX。可选接口 `DexDecompiler` 不改变旧引擎的 class 输入。插件只复用最近一份 DEX 的软引用索引，按需加载目标类族和同一 DEX 内的有限依赖，不等同于完整的跨 DEX 分析。
+- 普通请求在原生输入失败时可降级到转换后的 class，并标出回退；严格引擎对比不切换输入。`get_class_source` 和 `resolve_symbol` 返回 `inputFormat`（`dex` 或 `class`）及 `fallback`。`get_class_info(format="dex")` 可读取原始类和成员访问标志、描述符，不含注解或依赖分析；默认仍为 `class`。
+- bdec 和其他 class 引擎、ASM 分析、class Hex 按需触发 dex2jar，不再在打开工作区时转换整个 APK。部分转换仅在当前工作区临时复用，转换失败的方法所在类不作为完整 class 提供。`get_android_info` 的 `conversionWarnings` 只反映已触发的 JVM 转换，空列表不代表所有类均可转换。
+- 源码导航可以直接用 DEX 的类、方法、字段签名解析声明。仅供 javac 分析的声明头不作为 class 输出。调用指令分析、桥接委托等仍需转换后的字节码。
+- APK 信息页可打开 Application、主 Activity 和组件。解码后的清单、布局、导航图中，使用 Ctrl+点击或 Ctrl+B 跳转到组件、Fragment 和自定义 View；`activity-alias` 跳到 `targetActivity`。`get_android_info` 保留组件 `name`，另返回清单声明名 `declaredName` 和存在时的 `classPath`。
+- Android 标签的 **Smali** 直接从原始 DEX 按类反汇编，不由 JVM 指令模拟。普通 class 的同一标签为 **JVM 指令**。MCP 可用 `get_class_bytecode(format="smali")` 分页读取原始指令，不要求 class 转换成功；`method` 过滤仅支持 `asm`。
+- `ApkManifestDecoder` 由可选 JADX 插件提供。默认方法 `decodeXml` 允许扩展解码 `res/**/*.xml`；不支持时可查看原始二进制。MCP 的 `get_resource` 可传 `decodeXml: true`。这不等于完整解析 `resources.arsc` 或支持全部资源引用跳转。
 
 ### 线程模型
 
@@ -156,7 +164,7 @@ JADX 插件直接依赖 Maven 坐标 `io.github.skylot:jadx-core:1.5.6` 与 `jad
 
 ### 三级缓存
 
-反编译结果走 `L2 内存缓存 → L3 磁盘缓存 → 实际反编译` 三级流水线。缓存键由 workspaceId（绝对路径 + 内容戳）、类文件 SHA-256 指纹（前 16 位十六进制）、内部名、引擎、选项 hash 和 key version 组成。L3 写入为异步、尽力而为；超时、失败、取消的结果不会进入缓存。class 字节码按需从文件树或归档懒加载，不在打开 JAR 时全量预加载；工作区索引另有独立的 GZIP 持久化缓存（`cache/index/v1`，200 MB 配额）。
+反编译结果走 `L2 内存缓存 → L3 磁盘缓存 → 实际反编译` 三级流水线。缓存键由 workspaceId（绝对路径 + 内容戳）、输入指纹（class 与原生 DEX 分开计算）、内部名、引擎及其版本、选项 hash 和 key version 组成。L3 写入为异步、尽力而为；超时、失败、取消、bdec / JADX 不完整源码和运行时回退结果不会写入请求引擎的缓存。class 字节码按需从文件树或归档懒加载，不在打开 JAR 时全量预加载；工作区索引另有独立的 GZIP 持久化缓存（`cache/index/v1`，200 MB 配额）。
 
 ### 懒加载与内存控制
 
@@ -174,9 +182,24 @@ JADX 插件直接依赖 Maven 坐标 `io.github.skylot:jadx-core:1.5.6` 与 `jad
 
 MCP 服务作为 `soka-plugin-mcp.jar` 插件提供。插件启用后，设置对话框会增加由 `SettingsExtension` 扩展点创建并注入的「MCP 服务」标签页：支持开关、监听地址/端口、Streamable HTTP（`/mcp`）与旧版 HTTP+SSE（`/sse`+`/message`）、导出开关、客户端配置 JSON 和健康检查；不启用 Token 鉴权，启用服务后即可直接连接使用（默认仅绑定 `127.0.0.1`）。插件配置独立保存于 `plugins/com.bingbaihanji.soka.plugin.mcp/config.json`（不再写入宿主 `config/config.json`）。工具覆盖工作区、包/资源列表、类信息/方法级源码/字节码/资源、APK 信息、继承、用法、搜索、重命名映射读取，以及 GUI 类标签页、异步引擎对比、反混淆建议和导出；MCP 打开/切换工作区通过 `WorkspaceSessionRegistry` 同步到 GUI 标签页。插件 JAR 未安装时对应设置页不会出现；Jetty / MCP SDK 依赖只存在于 `soka-plugin-mcp.jar` 内，不会进入 `soka.jar`。
 
-### Ctrl+Click 导航
+插件定义 29 个工具。用于代码导航和调用分析的入口：
 
-反编译后自动从源码提取类引用映射（`CodeMetadata`），Ctrl+Click 时通过 `findNodeByPath()` 在文件树中查找目标类并递归打开。
+| 工具 | 用法 |
+|---|---|
+| `resolve_symbol` | 使用与 `get_class_source` 一致的引擎和重命名设置；行号从 1 开始，UTF-16 列从 0 开始 |
+| `find_usages` | 查询类、方法或字段，例如 `com/example/Target#call(I)V`、`com/example/Target#value:I` |
+| `find_implementations` | 从工作区索引查询子类型或方法实现 |
+| `get_method_calls` | 查看指定方法的出站调用和动态调用句柄 |
+
+`get_class_source` 与 `get_class_bytecode` 的文本分页优先返回完整行。收到 `hasMore: true` 时用 `nextStartLine` 和 `nextStartColumn` 续读；超长单行按 UTF-16 列分页。方法源码切片的行号为文件绝对行号，第一行的列相对于切片起点。
+
+方法级源码查询建议指定完整签名。同名重载无法唯一确定时返回歧义，不按参数个数猜测。`get_class_source` 返回 `requestedEngine`、实际 `engine` 和 `fallback`。
+
+### 源码导航
+
+- 主编辑器的 **Ctrl+Click / Ctrl+B** 和右键转到声明共用位置解析。支持类、字段、构造器、重载方法、局部变量和参数。在成员或类声明处触发可查找用法；**Ctrl+Alt+B** 查看实现。多个候选交由用户选择。
+- 后台使用 JDK 25 编译器分析当前显示的源码，禁用注解处理，按需从工作区索引提供类签名。跨类跳转等待目标源码就绪后再按所属类、名称和 JVM 描述符定位。没有显式无参构造器时可定位到类声明。
+- 缺失依赖、混淆、合成成员或不完整源码可能使符号无法绑定。字节码用法中的调试行号并非反编译源码行号，不能保证逐行对应。
 
 ## 配置与数据
 

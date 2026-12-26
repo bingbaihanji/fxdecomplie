@@ -10,6 +10,11 @@ import java.io.IOException;
 public class JadxApkManifestExtension implements ApkManifestDecoder {
 
     @Override
+    public String decodeXml(File apk, String entryName) throws IOException {
+        return ApkManifestAdapter.decodeXml(apk, entryName);
+    }
+
+    @Override
     public String decode(File apk) throws IOException {
         return ApkManifestAdapter.decode(apk);
     }

@@ -16,7 +16,7 @@ import java.util.regex.Pattern;
  * @author bingbaihanji
  * @date 2026-07-03
  */
-final class JavaSourceScanner {
+public final class JavaSourceScanner {
 
     // ---- 正则与关键词集合:用于源码解析 ----
 
@@ -272,7 +272,7 @@ final class JavaSourceScanner {
      * <p>保留换行符位置不变,确保后续的行号/偏移计算不受影响
      * 支持:// 单行注释 /* 多行注释 双引号字符串 单引号字符字面量</p>
      */
-    private static String maskCommentsAndStrings(String source) {
+    public static String maskCommentsAndStrings(String source) {
         char[] chars = source.toCharArray();
         for (int i = 0; i < chars.length; i++) {
             if (i + 1 < chars.length && chars[i] == '/' && chars[i + 1] == '/') {
@@ -657,7 +657,8 @@ final class JavaSourceScanner {
     }
 
     static int skipQuoted(String source, int start, char quote) {
-        int i = start + 1;
+        boolean block = quote == '"' && source.startsWith("\"\"\"", start);
+        int i = start + (block ? 3 : 1);
         while (i < source.length()) {
             char ch = source.charAt(i);
             if (ch == '\\') {
@@ -665,7 +666,10 @@ final class JavaSourceScanner {
                 continue;
             }
             i++;
-            if (ch == quote) {
+            if (ch == quote && (!block || source.startsWith("\"\"", i))) {
+                if (block) {
+                    i += 2;
+                }
                 break;
             }
         }

@@ -19,6 +19,11 @@ public record RenameEntry(
         String desc
 ) {
 
+    /** 持久化的类记录以原始内部名为键, 无需重复加载工作区映射. */
+    public String displayInternalName() {
+        return RenameNameResolver.renamedClassInternalName(className, oldName, newName);
+    }
+
     public RenameEntry {
         type = type == null ? "" : type;
         className = className == null ? "" : className;

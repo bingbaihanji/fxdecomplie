@@ -31,6 +31,32 @@ public final class WorkspaceIndex {
 
     private volatile Map<String, List<String>> subclassesByParentCache;
 
+    private volatile Map<String, List<ClassIndexEntry>> classesByPackage;
+
+    /** 按包延迟建立只读视图, 避免每次点击都为整个 APK 创建编译器文件对象. */
+    public Map<String, List<ClassIndexEntry>> classesByPackage() {
+        var cached = classesByPackage;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (this) {
+            if (classesByPackage == null) {
+                Map<String, List<ClassIndexEntry>> packages = new LinkedHashMap<>();
+                for (var entry : classes) {
+                    String name = entry.internalName();
+                    if (name == null || name.isBlank() || findClass(name) != entry) {
+                        continue;
+                    }
+                    String pkg = name.substring(0, Math.max(0, name.lastIndexOf('/'))).replace('/', '.');
+                    packages.computeIfAbsent(pkg, ignored -> new ArrayList<>()).add(entry);
+                }
+                packages.replaceAll((name, entries) -> List.copyOf(entries));
+                classesByPackage = Collections.unmodifiableMap(packages);
+            }
+            return classesByPackage;
+        }
+    }
+
     private WorkspaceIndex(List<ClassIndexEntry> classes, List<ResourceIndexEntry> resources,
                            Map<String, ClassIndexEntry> classesByInternalName) {
         this.classes = List.copyOf(classes);

@@ -1,6 +1,7 @@
 package com.bingbaihanji.soka.service.export;
 
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
+import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 
 import java.util.Map;
@@ -13,6 +14,12 @@ import java.util.Map;
  */
 @FunctionalInterface
 public interface ExportSourceCache {
+
+    /** 未声明原生 DEX 缓存能力的旧实现直接未命中, 不能把 DEX 当作 class 查询. */
+    default String loadDex(FileTreeNode node, DexDecompiler.Input dex,
+                           DecompilerTypeEnum engine, Map<String, String> options) {
+        return null;
+    }
 
     /** 空实现：永不命中 */
     static ExportSourceCache none() {

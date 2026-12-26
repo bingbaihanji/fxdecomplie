@@ -6,10 +6,21 @@ import com.bingbaihanji.sunsen.api.PluginLoadException;
 import com.bingbaihanji.sunsen.api.annotation.Extension;
 import com.bingbaihanji.sunsen.api.annotation.ExtensionPoint;
 
+import java.io.IOException;
+import java.lang.classfile.Attributes;
+import java.lang.classfile.ClassFile;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.*;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.Enumeration;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 
@@ -96,7 +107,7 @@ public class ExtensionScanner {
                 if (!Files.exists(jarPath)) {
                     continue;
                 }
-                try (JarFile jarFile = new JarFile(jarPath.toFile())) {
+                try (JarFile jarFile = new JarFile(jarPath.toFile(), true, JarFile.OPEN_READ, Runtime.version())) {
                     Enumeration<JarEntry> entries = jarFile.entries();
                     while (entries.hasMoreElements()) {
                         JarEntry entry = entries.nextElement();
@@ -105,7 +116,8 @@ public class ExtensionScanner {
                             continue;
                         }
                         String className = name.replace('/', '.').substring(0, name.length() - 6);
-                        if (!belongsToPlugin(className, descriptor.packagePrefixes())) {
+                        if (!belongsToPlugin(className, descriptor.packagePrefixes())
+                                || !hasExtensionAnnotation(jarFile, jarFile.getJarEntry(name))) {
                             continue;
                         }
                         try {
@@ -161,6 +173,19 @@ public class ExtensionScanner {
             for (Class<?> epType : entry.getValue()) {
                 registry.register(descriptor, implClass, epType, pluginContext);
             }
+        }
+    }
+
+    // 插件私有包也包含第三方库. 只加载显式标注的扩展, 不链接无关的可选依赖.
+    private static boolean hasExtensionAnnotation(JarFile jar, JarEntry entry) throws IOException {
+        try (var in = jar.getInputStream(entry)) {
+            return ClassFile.of().parse(in.readAllBytes()).findAttribute(Attributes.runtimeVisibleAnnotations())
+                    .stream().flatMap(attribute -> attribute.annotations().stream())
+                    .anyMatch(annotation -> annotation.className().equalsString(Extension.class.descriptorString()));
+        } catch (IllegalArgumentException e) {
+            // 无法读取元数据时保留旧插件使用的类加载器发现路径.
+            LOGGER.log(System.Logger.Level.DEBUG, "Cannot inspect extension metadata: " + entry.getName(), e);
+            return true;
         }
     }
 

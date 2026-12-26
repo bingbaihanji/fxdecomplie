@@ -83,7 +83,7 @@ public final class JobTools {
                     int offset = McpArgs.intValue(args, "offset", 0, 0, Integer.MAX_VALUE - 1);
                     int limit = McpArgs.intValue(args, "limit", 50, 1, 200);
                     int total = list.size();
-                    int end = Math.min(total, offset + limit);
+                    int end = (int) Math.min(total, (long) offset + limit);
                     Map<String, Object> data = new LinkedHashMap<>();
                     data.put("jobId", job.id());
                     if (result instanceof Map<?, ?> map) {

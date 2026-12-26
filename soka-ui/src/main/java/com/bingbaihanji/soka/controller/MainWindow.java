@@ -632,6 +632,11 @@ public class MainWindow implements MainMenuBar.Actions, CodeActionHandler {
     }
 
     @Override
+    public void goToImplementation(CodeViewContext context, int line, String token, int column) {
+        navigationController.navigate(context, line, token, column, true);
+    }
+
+    @Override
     public void openClass(String fullPath, int line) {
         navigationController.openClass(fullPath, line);
     }

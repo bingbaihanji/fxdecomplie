@@ -17,6 +17,8 @@ public enum FailureKind {
     CLASS_NOT_FOUND,
     /** 引擎内部错误 */
     ENGINE_ERROR,
+    /** 部分方法丢失, 可查看原始字节码 */
+    PARTIAL,
     /** 不支持的 class 版本 */
     UNSUPPORTED_CLASS_VERSION,
     /** IO 错误 */

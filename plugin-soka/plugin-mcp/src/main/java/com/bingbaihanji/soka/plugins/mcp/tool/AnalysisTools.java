@@ -11,6 +11,11 @@ import com.bingbaihanji.soka.model.reference.InheritanceReferenceNode;
 import com.bingbaihanji.soka.model.reference.InheritanceReferenceTree;
 import com.bingbaihanji.soka.rename.RenameService;
 import com.bingbaihanji.soka.service.search.UsageSearchService;
+import com.bingbaihanji.soka.bytecode.ClassFileParser;
+import com.bingbaihanji.soka.service.decompile.ClassSourceRequest;
+import com.bingbaihanji.soka.service.navigation.ImplementationSearch;
+import com.bingbaihanji.soka.service.navigation.JavaSymbolResolver;
+import com.bingbaihanji.soka.service.navigation.JavaSymbolResolver.Symbol;
 import com.bingbaihanji.soka.service.workspace.WorkspaceIndexService;
 import com.bingbaihanji.soka.service.reference.InheritanceReferenceIndexService;
 import com.bingbaihanji.soka.service.reference.InheritanceReferenceService;
@@ -41,7 +46,140 @@ public final class AnalysisTools {
     }
 
     public static List<McpToolDefinition> definitions() {
-        return List.of(inheritance(), findUsages(), searchSymbols());
+        return List.of(inheritance(), findUsages(), searchSymbols(), resolveSymbol(), implementations(), methodCalls());
+    }
+
+    /** 与编辑器共享坐标和符号绑定, 输出可直接用于 find_usages 的查询. */
+    private static McpToolDefinition resolveSymbol() {
+        var schema = Map.<String, Object>of("type", "object", "properties", Map.of(
+                "workspaceId", Map.of("type", "string"), "class", Map.of("type", "string"),
+                "engine", Map.of("type", "string"), "line", Map.of("type", "integer", "minimum", 1),
+                "column", Map.of("type", "integer", "minimum", 0),
+                "options", Map.of("type", "object", "additionalProperties", Map.of("type", "string")),
+                "includeComments", Map.of("type", "boolean"), "applyRenames", Map.of("type", "boolean")),
+                "required", List.of("class", "line", "column"), "additionalProperties", false);
+        return new McpToolDefinition("resolve_symbol",
+                "Resolve a get_class_source position (1-based line, 0-based UTF-16 column) using the same options.",
+                schema, (context, args) -> {
+                    var resolved = ClassResolver.resolve(context, args);
+                    var workspace = resolved.workspace();
+                    int line = McpArgs.intValue(args, "line", 0, 1, Integer.MAX_VALUE);
+                    int column = McpArgs.intValue(args, "column", -1, 0, Integer.MAX_VALUE);
+                    var index = awaitIndex(workspace, 15);
+                    var engine = ClassTools.parseEngine(args, context.config().decompiler().defaultEngine());
+                    var result = context.classSource().load(new ClassSourceRequest(workspace, resolved.fullPath(),
+                            ClassTools.sourceBytes(resolved, engine), engine, McpArgs.stringMap(args, "options"),
+                            McpArgs.booleanValue(args, "includeComments", true),
+                            McpArgs.booleanValue(args, "applyRenames", true), 30, () -> !workspace.isClosed()));
+                    if (result.failure()) {
+                        return McpToolResult.error("DECOMPILE_FAILED", "Source unavailable",
+                                Map.of("engine", result.engine().name()));
+                    }
+                    var target = JavaSymbolResolver.resolve(result.sourceCode(), index, line, column,
+                            McpArgs.booleanValue(args, "applyRenames", true) ? result.workspaceHash() : null);
+                    if (target != null && !target.candidates().isEmpty()) {
+                        return McpToolResult.error("AMBIGUOUS_SYMBOL", "Ambiguous reference",
+                                Map.of("candidates", target.candidates().stream().limit(200).map(Symbol::query).toList()));
+                    }
+                    if (target == null || target.symbol() == null && target.local() == null) {
+                        return McpToolResult.error("SYMBOL_NOT_RESOLVED", "No unique symbol at position",
+                                Map.of("line", line, "column", column));
+                    }
+                    Map<String, Object> data = new LinkedHashMap<>();
+                    data.put("engine", result.engine().name());
+                    data.put("requestedEngine", engine.name());
+                    data.put("fallback", result.fallback());
+                    data.put("inputFormat", result.nativeDex() ? "dex" : "class");
+                    data.put("atDeclaration", target.atDeclaration());
+                    if (target.symbol() != null) {
+                        Symbol symbol = target.symbol();
+                        data.put("owner", symbol.owner());
+                        data.put("name", symbol.name());
+                        data.put("descriptor", symbol.descriptor());
+                        data.put("target", symbol.query());
+                        var entry = index.findClass(symbol.owner());
+                        if (entry != null) {
+                            data.put("fullPath", entry.fullPath());
+                        }
+                    }
+                    if (target.local() != null) {
+                        data.put("fullPath", resolved.fullPath());
+                        data.put("line", target.local().line());
+                        data.put("column", target.local().column());
+                    }
+                    return McpToolResult.ok(data);
+                });
+    }
+
+    /** 查询单个方法的出站调用, 入站引用继续由 find_usages 提供. */
+    private static McpToolDefinition methodCalls() {
+        var schema = Map.<String, Object>of("type", "object", "properties", Map.of(
+                "workspaceId", Map.of("type", "string"), "class", Map.of("type", "string"),
+                "method", Map.of("type", "string", "description", "Method name or name+descriptor"),
+                "offset", Map.of("type", "integer", "minimum", 0),
+                "limit", Map.of("type", "integer", "minimum", 1, "maximum", 500)),
+                "required", List.of("class", "method"), "additionalProperties", false);
+        return new McpToolDefinition("get_method_calls",
+                "Return outgoing bytecode calls and invokedynamic argument handles. Lines are original debug lines.",
+                schema, (context, args) -> {
+                    var resolved = ClassResolver.resolve(context, args);
+                    byte[] bytes = readBytes(resolved);
+                    var metadata = ClassFileParser.tryParse(bytes).orElseThrow(() ->
+                            new McpToolException("INVALID_CLASS", "Unable to parse class metadata", Map.of()));
+                    var match = JavaMethodExtractor.resolve(metadata, McpArgs.requireString(args, "method"));
+                    var caller = new Symbol(metadata.internalName(), match.name(), match.descriptor());
+                    int offset = McpArgs.intValue(args, "offset", 0, 0, Integer.MAX_VALUE);
+                    int limit = McpArgs.intValue(args, "limit", 100, 1, 500);
+                    var calls = UsageSearchService.calls(bytes, caller);
+                    int total = calls.size();
+                    int end = (int) Math.min(total, (long) offset + limit);
+                    var items = calls.subList(Math.min(offset, total), end).stream()
+                            .map(site -> Map.of("target", site.callee().query(), "kind", site.kind(),
+                                    "lineNumber", site.line())).toList();
+                    return page(caller, items, offset, limit, total, end);
+                });
+    }
+
+    /** 传递子类型及指定方法的精确实现声明. */
+    private static McpToolDefinition implementations() {
+        var schema = Map.<String, Object>of("type", "object", "properties", Map.of(
+                "workspaceId", Map.of("type", "string"), "class", Map.of("type", "string"),
+                "method", Map.of("type", "string", "description", "Optional name or name+descriptor"),
+                "offset", Map.of("type", "integer", "minimum", 0),
+                "limit", Map.of("type", "integer", "minimum", 1, "maximum", 500)),
+                "required", List.of("class"), "additionalProperties", false);
+        return new McpToolDefinition("find_implementations",
+                "List workspace subtypes or concrete overrides of a JVM method, including indirect descendants.",
+                schema, (context, args) -> {
+                    var resolved = ClassResolver.resolve(context, args);
+                    String method = McpArgs.optionalString(args, "method", "");
+                    Symbol target = new Symbol(resolved.internalName(), "", "");
+                    if (!method.isEmpty()) {
+                        var metadata = ClassFileParser.tryParse(readBytes(resolved)).orElse(null);
+                        var match = JavaMethodExtractor.resolve(metadata, method);
+                        target = new Symbol(resolved.internalName(), match.name(), match.descriptor());
+                    }
+                    int offset = McpArgs.intValue(args, "offset", 0, 0, Integer.MAX_VALUE);
+                    int limit = McpArgs.intValue(args, "limit", 100, 1, 500);
+                    var matches = ImplementationSearch.find(awaitIndex(resolved.workspace(), 15), target);
+                    int total = matches.size();
+                    int end = (int) Math.min(total, (long) offset + limit);
+                    var items = matches.subList(Math.min(offset, total), end).stream().map(Symbol::query).toList();
+                    return page(target, items, offset, limit, total, end);
+                });
+    }
+
+    /** 统一符号关系列表的分页信封. */
+    private static McpToolResult page(Symbol target, List<?> items, int offset, int limit, int total, int end) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("target", target.query());
+        data.put("items", items);
+        data.put("total", total);
+        data.put("offset", offset);
+        data.put("limit", limit);
+        data.put("hasMore", end < total);
+        data.put("nextOffset", end < total ? end : null);
+        return McpToolResult.ok(data);
     }
 
     private static McpToolDefinition inheritance() {
@@ -90,7 +228,7 @@ public final class AnalysisTools {
         schema.put("properties", Map.of(
                 "workspaceId", Map.of("type", "string"),
                 "target", Map.of("type", "string",
-                        "description", "Class internal name, or class#member"),
+                        "description", "Class internal name, class#member, class#method(I)V or class#field:I"),
                 "offset", Map.of("type", "integer", "minimum", 0),
                 "limit", Map.of("type", "integer", "minimum", 1, "maximum", 500)));
         schema.put("required", List.of("target"));
@@ -117,7 +255,7 @@ public final class AnalysisTools {
                     int limit = McpArgs.intValue(args, "limit", 100, 1, 500);
                     List<UsageResult> usages = UsageSearchService.findUsages(index, target);
                     int total = usages.size();
-                    int end = Math.min(total, offset + limit);
+                    int end = (int) Math.min(total, (long) offset + limit);
                     List<Map<String, Object>> items = new ArrayList<>();
                     for (UsageResult usage : usages.subList(Math.min(offset, total), end)) {
                         Map<String, Object> item = new LinkedHashMap<>();
@@ -181,7 +319,7 @@ public final class AnalysisTools {
                     }
                     int offset = McpArgs.intValue(args, "offset", 0, 0, Integer.MAX_VALUE - 1);
                     int limit = McpArgs.intValue(args, "limit", 50, 1, 200);
-                    int maxCollect = Math.min(5000, Math.max(offset + limit, limit * 4));
+                    int maxCollect = 5001; // 固定候选集, 额外取一条判断是否截断.
                     LineMatcher matcher = new LineMatcher(query, options);
                     List<Map<String, Object>> all = new ArrayList<>();
                     if (scopes.contains("class")) {
@@ -199,8 +337,8 @@ public final class AnalysisTools {
                     all.sort(Comparator.comparingInt((Map<String, Object> item) ->
                                     ((Number) item.get("rank")).intValue())
                             .thenComparing(item -> item.get("fullPath").toString()));
-                    int total = all.size();
-                    int end = Math.min(total, offset + limit);
+                    int total = Math.min(all.size(), maxCollect - 1);
+                    int end = (int) Math.min(total, (long) offset + limit);
                     List<Map<String, Object>> items = all.subList(Math.min(offset, total), end)
                             .stream().peek(item -> item.remove("rank")).toList();
                     Map<String, Object> data = new LinkedHashMap<>();
@@ -211,7 +349,7 @@ public final class AnalysisTools {
                     data.put("limit", limit);
                     data.put("hasMore", end < total);
                     data.put("nextOffset", end < total ? end : null);
-                    data.put("resultCapped", all.size() >= maxCollect);
+                    data.put("resultCapped", all.size() > total);
                     return McpToolResult.ok(data);
                 });
     }
@@ -367,7 +505,7 @@ public final class AnalysisTools {
         return item;
     }
 
-    private static WorkspaceIndex awaitIndex(Workspace workspace, int seconds) {
+    static WorkspaceIndex awaitIndex(Workspace workspace, int seconds) {
         if (workspace.isClosed()) {
             throw new McpToolException("WORKSPACE_CLOSED", "Workspace is closed", Map.of());
         }

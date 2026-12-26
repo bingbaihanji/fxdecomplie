@@ -2,11 +2,15 @@ package com.bingbaihanji.soka.plugins.jadx;
 
 import com.bingbaihanji.soka.bytecode.ClassFileMetadata;
 import com.bingbaihanji.soka.bytecode.ClassFileParser;
+import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
+import jadx.api.plugins.input.ICodeLoader;
+import jadx.api.plugins.input.data.IClassData;
 import jadx.plugins.input.java.JavaClassReader;
 import jadx.plugins.input.java.JavaLoadResult;
 import com.bingbaihanji.soka.api.decompiler.DecompilerContext;
 import com.bingbaihanji.soka.api.util.ClassNameUtil;
 
+import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -16,6 +20,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * 将项目工作区上下文转换为 jadx 可消费的 class reader 集合 
@@ -119,6 +124,36 @@ public final class JadxInputBuilder {
         return true;
     }
 
+    private final JadxDexIndex dexIndex = new JadxDexIndex();
+
+    // 仅为目标类族和选定依赖构建 JADX 分析图.
+    JadxInputPlan buildDex(JadxDecompilerRequest request, DexDecompiler.Input input) throws IOException {
+        var selected = dexIndex.select(input, request.typeName(), JadxAdapterOptions.from(request.options()));
+        return new JadxInputPlan(new DexClasses(selected), request.typeName(), selected.size(), selected.size() - 1);
+    }
+
+    /** 已按原始类名筛选的 DEX 输入, 不经临时文件或 JavaClassReader. */
+    private record DexClasses(List<IClassData> classes) implements ICodeLoader {
+        /** 仅向本次反编译器交付筛选后的类. */
+        @Override
+        public void visitClasses(Consumer<IClassData> consumer) {
+            classes.forEach(consumer);
+        }
+
+        /** 判断是否存在目标类. */
+        @Override
+        public boolean isEmpty() {
+            return classes.isEmpty();
+        }
+
+        /** 释放对原始 DEX 缓冲区的引用. */
+        @Override
+        public void close() {
+            classes.clear();
+        }
+    }
+
+    /** 将 JVM 类和可用依赖交给 JADX 的 Java 输入插件. */
     public JadxInputPlan build(JadxDecompilerRequest request) {
         byte[] targetBytes = request.classBytes();
         if (targetBytes == null || targetBytes.length == 0) {

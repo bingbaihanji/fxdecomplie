@@ -1,13 +1,14 @@
 package com.bingbaihanji.soka.service.decompile;
 
 import com.bingbaihanji.soka.api.decompiler.DecompilerContext;
+import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
 import com.bingbaihanji.soka.decompiler.DecompilerFactory;
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.soka.model.comment.CommentScope;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
-import com.bingbaihanji.soka.service.archive.SharedArchiveAccess;
-import com.bingbaihanji.soka.service.archive.WorkspaceArchiveRegistry;
+import com.bingbaihanji.soka.decompiler.DecompileOutcome;
+import com.bingbaihanji.soka.decompiler.FailureKind;
 import com.bingbaihanji.soka.util.cache.LruCache;
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
 import com.bingbaihanji.soka.service.archive.WorkspaceByteReader;
@@ -27,6 +28,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
@@ -163,11 +165,32 @@ public final class DecompilerRunner {
                                               BooleanSupplier active,
                                               int timeoutSeconds,
                                               boolean closeContext) {
-        if (classBytes == null) {
+        return run(classFilePath, classBytes, engine, context, active, timeoutSeconds, closeContext, false).text();
+    }
+
+    /** 统一执行反编译并保留真实引擎. 严格模式用于禁止跨引擎回退的对比任务. */
+    public static DecompileOutcome run(String classFilePath, byte[] classBytes, DecompilerTypeEnum engine,
+                                       DecompilerContext context, BooleanSupplier active, int timeoutSeconds,
+                                       boolean closeContext, boolean strict) {
+        return run(classFilePath, classBytes, engine, context, active, timeoutSeconds, closeContext, strict, null);
+    }
+
+    /** 原生 DEX 也使用同一超时, 取消和上下文关闭逻辑. */
+    public static DecompileOutcome run(String classFilePath, byte[] classBytes, DecompilerTypeEnum engine,
+                                        DecompilerContext context, BooleanSupplier active, int timeoutSeconds,
+                                        boolean closeContext, boolean strict, DexDecompiler.Input dex) {
+        if (strict && engine == null) {
             if (closeContext) {
                 closeContext(context);
             }
-            return failureOutput(classFilePath, "类字节码未找到");
+            throw new IllegalArgumentException("严格反编译必须指定引擎");
+        }
+        if (classBytes == null && dex == null) {
+            if (closeContext) {
+                closeContext(context);
+            }
+            return new DecompileOutcome.Failure(engine, FailureKind.CLASS_NOT_FOUND,
+                    failureOutput(classFilePath, "类字节码未找到"));
         }
         BooleanSupplier requestActive = active == null ? () -> true : active;
         if (!requestActive.getAsBoolean()) {
@@ -179,61 +202,62 @@ public final class DecompilerRunner {
 
         log.debug("反编译开始: {} engine={}, timeout={}s", classFilePath, engine, timeoutSeconds);
         long decompileStart = System.currentTimeMillis();
-        Future<String> future = null;
+        Future<DecompileOutcome> future = null;
         int timeout = Math.max(1, timeoutSeconds);
+        // 排队期间取消时由调用方关闭, 已开始的任务只由工作线程关闭, 避免并发释放字节提供器.
+        AtomicBoolean claimed = new AtomicBoolean();
         try {
             future = executor.submit(() -> {
+                if (!claimed.compareAndSet(false, true)) {
+                    throw new CancellationException("反编译请求已取消");
+                }
                 try {
-                    return decompileWithFallback(classFilePath, classBytes, engine, context);
+                    if (dex != null) {
+                        return decompileDex(classFilePath, classBytes, engine, context, strict, dex);
+                    }
+                    return decompileWithFallback(classFilePath, classBytes, engine, context, strict);
                 } finally {
                     if (closeContext) {
                         closeContext(context);
                     }
                 }
             });
-            String source = future.get(timeout, TimeUnit.SECONDS);
+            DecompileOutcome outcome = future.get(timeout, TimeUnit.SECONDS);
             if (!requestActive.getAsBoolean()) {
                 throw new CancellationException("反编译请求已被替换");
             }
             // 反编译成功,重置连续超时计数器
             resetTimeoutCounter();
             long elapsed = System.currentTimeMillis() - decompileStart;
-            boolean isFailure = isFailureOutput(source);
+            boolean isFailure = outcome.isFailure();
             log.debug("反编译完成: {} engine={} ({}ms) failure={}", classFilePath, engine, elapsed, isFailure);
-            return source;
+            return outcome;
         } catch (RejectedExecutionException e) {
             if (closeContext) {
                 closeContext(context);
             }
             log.warn("反编译被拒绝(队列满): {} engine={}", classFilePath, engine);
-            return I18nUtil.getString("decompile.busy", classFilePath);
+            return new DecompileOutcome.Failure(engine, FailureKind.BUSY,
+                    I18nUtil.getString("decompile.busy", classFilePath));
         } catch (TimeoutException e) {
             long elapsed = System.currentTimeMillis() - decompileStart;
             log.warn("反编译超时: {} engine={} ({}ms, timeout={}s)", classFilePath, engine,
                     elapsed, timeoutSeconds);
             future.cancel(true);
-            // 给后台线程一个短暂的窗口退出(其 finally 块会关闭 context),
-            // 然后作为安全兜底再尝试关闭(close 是幂等的)
-            try {
-                future.get(200, java.util.concurrent.TimeUnit.MILLISECONDS);
-            } catch (Exception ignored) {
-                // 任务可能尚未退出,忽略
-            }
-            if (closeContext) {
+            if (closeContext && claimed.compareAndSet(false, true)) {
                 closeContext(context);
             }
             // 连续超时超过阈值时重建线程池,丢弃可能僵死的守护线程
             boolean rebuilt = maybeRebuildExecutor();
-            if (rebuilt) {
-                return I18nUtil.getString("decompile.timeout", classFilePath, timeout)
-                        + "\n" + I18nUtil.getString("decompile.timeoutHint")
-                        + "\n" + I18nUtil.getString("decompile.busyRecovered");
-            }
-            return I18nUtil.getString("decompile.timeout", classFilePath, timeout)
+            String message = I18nUtil.getString("decompile.timeout", classFilePath, timeout)
                     + "\n" + I18nUtil.getString("decompile.timeoutHint");
+            if (rebuilt) {
+                message += "\n" + I18nUtil.getString("decompile.busyRecovered");
+            }
+            return new DecompileOutcome.Failure(engine, FailureKind.TIMEOUT, message, e);
         } catch (InterruptedException e) {
             future.cancel(true);
-            if (closeContext) {
+            if (closeContext && claimed.compareAndSet(false, true)) {
                 closeContext(context);
             }
             Thread.currentThread().interrupt();
@@ -243,8 +267,8 @@ public final class DecompilerRunner {
             if (cause instanceof CancellationException || isInterruptRelated(cause)) {
                 throw new CancellationException("反编译被取消: " + classFilePath);
             }
-            return failureOutput(classFilePath, cause.getMessage() != null
-                    ? cause.getMessage() : cause.getClass().getSimpleName());
+            return new DecompileOutcome.Failure(engine, FailureKind.ENGINE_ERROR,
+                    failureOutput(classFilePath, cause.getMessage()), cause);
         }
     }
 
@@ -265,81 +289,98 @@ public final class DecompilerRunner {
         if (source == null || source.isBlank()) {
             return true;
         }
-        String normalized = source.toLowerCase(java.util.Locale.ROOT);
-        return normalized.contains("decompiler is busy")
-                || normalized.contains("decompiler engine is busy")
-                || normalized.contains("decompile failed: busy")
-                || normalized.contains("反编译器正忙")
-                || normalized.contains("反编译引擎繁忙")
-                || normalized.contains("decompilation timed out")
-                || normalized.contains("反编译超时");
+        return DecompileOutcome.classify(source, null) instanceof DecompileOutcome.Failure failure
+                && (failure.kind() == FailureKind.BUSY || failure.kind() == FailureKind.TIMEOUT);
     }
 
-    /**
-     * 任意失败输出(瞬时 + 永久),统一判定入口
-     * 缓存写入前调用此方法可以避免把错误文本当作源码持久化
-     */
+    /** 兼容仅持有展示文本的调用方 */
     public static boolean isFailureOutput(String source) {
-        if (source == null || source.isBlank()) {
-            return true;
-        }
-        if (isTransientFailureOutput(source)) {
-            return true;
-        }
-        return isDecompilerFailureOutput(source);
+        return DecompileOutcome.classify(source, null).isFailure();
     }
 
-    private static String decompileWithFallback(String classFilePath, byte[] classBytes,
-                                                DecompilerTypeEnum engine,
-                                                DecompilerContext context) {
-        DecompilerTypeEnum selectedEngine = DecompilerFactory.resolveAvailable(engine);
-        DecompilerContext effectiveContext = context == null
-                ? DecompilerContext.EMPTY : context;
-        String source;
+    // 原生失败时普通浏览可尝试转换后的 class. 严格对比与取消请求均禁止切换输入.
+    private static DecompileOutcome decompileDex(String path, byte[] bytes, DecompilerTypeEnum engine,
+                                                 DecompilerContext context, boolean strict, DexDecompiler.Input dex) {
+        DecompilerContext input = context == null ? DecompilerContext.EMPTY : context;
+        DecompileOutcome original;
         try {
-            source = decompileWithEngine(classFilePath, classBytes,
-                    selectedEngine, effectiveContext);
-        } catch (RuntimeException e) {
-            if (isInterruptRelated(e)) {
-                throw new CancellationException("反编译被取消: " + selectedEngine);
+            DexDecompiler plugin = (DexDecompiler) DecompilerFactory.getDecompiler(engine);
+            original = DecompileOutcome.classify(plugin.decompileDex(path, dex, input), engine);
+        } catch (RuntimeException | LinkageError ex) {
+            if (isInterruptRelated(ex)) {
+                throw new CancellationException("DEX 反编译已取消");
             }
-            String message = e.getMessage() == null || e.getMessage().isBlank()
-                    ? e.getClass().getSimpleName() : e.getMessage();
-            log.warn("{} 反编译 {} 抛出异常,尝试回退引擎", selectedEngine, classFilePath, e);
-            source = failureOutput(classFilePath, selectedEngine + ": " + message);
+            original = new DecompileOutcome.Failure(engine, FailureKind.ENGINE_ERROR,
+                    failureOutput(path, ex.getMessage()), ex);
         }
-
-        if (!isDecompilerFailureOutput(source)) {
-            return source;
+        if (strict || original.isSuccess() || Thread.currentThread().isInterrupted()
+                || isTransientFailureOutput(original.text())) {
+            return original;
         }
+        byte[] converted = bytes != null ? bytes : input.getClassBytes(path);
+        if (converted == null || converted.length == 0) {
+            return original;
+        }
+        var result = decompileWithFallback(path, converted, engine, input, false);
+        if (result instanceof DecompileOutcome.Success success) {
+            String notice = I18nUtil.getString("decompile.dexFallback", engine.name(), success.engine().name());
+            return new DecompileOutcome.Success(notice + "\n" + success.text(), null, success.engine(), true);
+        }
+        return original;
+    }
 
-        String reason = extractFailureReason(source);
-        log.warn("{} 反编译 {} 失败,尝试回退引擎,原因: {}", selectedEngine, classFilePath, reason);
+    // 对比模式只调用指定引擎. 普通模式失败后逐个尝试其他可用插件.
+    private static DecompileOutcome decompileWithFallback(String path, byte[] bytes, DecompilerTypeEnum requested,
+                                                          DecompilerContext context, boolean strict) {
+        DecompilerTypeEnum canonical = requested == null ? null
+                : DecompilerFactory.findByName(requested.name()).orElse(requested);
+        DecompilerTypeEnum selected = strict ? canonical : ClassSourceService.effectiveEngine(bytes, canonical);
+        DecompilerContext input = context == null ? DecompilerContext.EMPTY : context;
+        if (canonical != null && !selected.equals(canonical)) {
+            input = DecompilerContext.of(input::getClassBytes, Map.of(), null, input.workspaceHash());
+        }
+        DecompileOutcome primary = attempt(path, bytes, selected, input);
+        if (!strict && primary instanceof DecompileOutcome.Success success && canonical != null
+                && !selected.equals(canonical)) {
+            return new DecompileOutcome.Success(success.source(), success.metadata(), selected, true);
+        }
+        if (strict || primary.isSuccess()) {
+            return primary;
+        }
+        String reason = extractFailureReason(primary.text());
         for (DecompilerTypeEnum fallback : DecompilerFactory.availableTypes()) {
-            if (fallback.equals(selectedEngine) || !DecompilerFactory.isAvailable(fallback)) {
+            if (fallback.equals(selected) || !fallback.equals(ClassSourceService.effectiveEngine(bytes, fallback))) {
                 continue;
             }
-            // 回退前检查是否已被取消,避免在线程已中断的情况下继续初始化新引擎
             if (Thread.currentThread().isInterrupted()) {
                 throw new CancellationException("反编译回退被取消");
             }
-            try {
-                String fallbackSource = decompileWithEngine(classFilePath, classBytes,
-                        fallback, effectiveContext);
-                if (fallbackSource != null && !fallbackSource.isBlank()
-                        && !isDecompilerFailureOutput(fallbackSource)) {
-                    log.warn("{} 反编译 {} 失败;使用 {} 回退引擎原因: {}",
-                            selectedEngine, classFilePath, fallback, reason);
-                    return withFallbackNotice(fallbackSource, fallback, reason);
-                }
-            } catch (RuntimeException e) {
-                if (isInterruptRelated(e)) {
-                    throw new CancellationException("反编译回退被取消: " + fallback);
-                }
-                log.warn("回退反编译器 {} 对 {} 反编译失败", fallback, classFilePath, e);
+            // 不将主引擎的私有参数传给另一个插件. 字节提供器的生命周期仍归外层请求所有.
+            DecompilerContext alternative = DecompilerContext.of(input::getClassBytes, Map.of(), null,
+                    input.workspaceHash());
+            DecompileOutcome candidate = attempt(path, bytes, fallback, alternative);
+            if (candidate.isSuccess()) {
+                log.warn("{} 反编译 {} 失败, 使用 {} 回退: {}", selected, path, fallback, reason);
+                return new DecompileOutcome.Success(withFallbackNotice(candidate.text(), selected, fallback, reason),
+                        null, fallback, true);
             }
         }
-        return source;
+        return primary;
+    }
+
+    // 在旧插件的字符串边界处完成错误分类, 取消异常不能触发其他引擎.
+    private static DecompileOutcome attempt(String path, byte[] bytes, DecompilerTypeEnum engine,
+                                             DecompilerContext context) {
+        try {
+            return DecompileOutcome.classify(decompileWithEngine(path, bytes, engine, context), engine);
+        } catch (RuntimeException e) {
+            if (isInterruptRelated(e)) {
+                throw new CancellationException("反编译被取消: " + engine);
+            }
+            log.warn("{} 反编译 {} 失败", engine, path, e);
+            return new DecompileOutcome.Failure(engine, FailureKind.ENGINE_ERROR,
+                    failureOutput(path, e.getMessage()), e);
+        }
     }
 
     private static String decompileWithEngine(String classFilePath, byte[] classBytes,
@@ -363,20 +404,6 @@ public final class DecompilerRunner {
     private static String failureOutput(String classFilePath, String reason) {
         return "// 反编译失败: " + classFilePath
                 + "\n// " + (reason == null || reason.isBlank() ? "未知错误" : reason);
-    }
-
-    private static boolean isDecompilerFailureOutput(String source) {
-        if (source == null) {
-            return true;
-        }
-        String trimmed = source.trim();
-        if (trimmed.startsWith("// Decompile failed") || trimmed.startsWith("// 反编译失败")) {
-            return true;
-        }
-        int lineEnd = trimmed.indexOf('\n');
-        String firstLine = (lineEnd >= 0 ? trimmed.substring(0, lineEnd) : trimmed).trim();
-        return firstLine.startsWith("// ")
-                && (firstLine.contains(" Error:") || firstLine.contains(" decompile failed"));
     }
 
     private static String extractFailureReason(String source) {
@@ -410,9 +437,10 @@ public final class DecompilerRunner {
         return best;
     }
 
-    private static String withFallbackNotice(String source, DecompilerTypeEnum fallback,
+    private static String withFallbackNotice(String source, DecompilerTypeEnum selected,
+                                             DecompilerTypeEnum fallback,
                                              String reason) {
-        String notice = I18nUtil.getString("decompile.jdFallback", fallback.name()) + "\n"
+        String notice = I18nUtil.getString("decompile.fallback", selected.name(), fallback.name()) + "\n"
                 + I18nUtil.getString("decompile.jdFallbackReason", reason) + "\n\n";
         String normalized = source.replace("\r\n", "\n");
         if (normalized.startsWith("package ")) {
@@ -505,11 +533,7 @@ public final class DecompilerRunner {
             }
 
             try {
-                if (workspace.isArchive()) {
-                    String archivePath = node == null ? path : node.getFullPath();
-                    SharedArchiveAccess archive = WorkspaceArchiveRegistry.get(workspace);
-                    return archive == null ? null : archive.read(archivePath);
-                }
+                // APK 与嵌套归档的虚拟类必须优先通过节点加载.
                 if (node != null) {
                     return WorkspaceByteReader.readNodeBytes(workspace, node, false);
                 }

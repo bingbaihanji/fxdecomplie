@@ -1,11 +1,10 @@
 package com.bingbaihanji.soka.service.android;
 
-import com.bingbaihanji.soka.util.io.ByteUtils;
 import com.bingbaihanji.soka.service.cache.DexConversionCache;
 import com.googlecode.d2j.Method;
 import com.googlecode.d2j.dex.BaseDexExceptionHandler;
 import com.googlecode.d2j.dex.Dex2jar;
-import com.googlecode.d2j.dex.DexExceptionHandler;
+import com.bingbaihanji.soka.service.cache.CacheLayout;
 import com.googlecode.d2j.node.DexMethodNode;
 import org.objectweb.asm.MethodVisitor;
 import org.slf4j.Logger;
@@ -17,6 +16,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Enumeration;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -64,7 +66,27 @@ public final class DexConversionService implements AutoCloseable {
     private final ConcurrentHashMap<String, CompletableFuture<Path>> inFlight =
             new ConcurrentHashMap<>();
 
-    private final DexExceptionHandler exceptionHandler = new LoggingDexExceptionHandler();
+    /** 不完整产物只在当前工作区复用, 关闭时删除, 不写入持久化转换缓存. */
+    private final Map<String, Partial> partials = new ConcurrentHashMap<>();
+
+    // 失败信息只保留到下一次成功重试或工作区关闭.
+    private final Map<String, String> failures = new ConcurrentHashMap<>();
+
+    private record Partial(Path path, Set<String> failedClasses, String warning) { }
+
+    /** 返回当前工作区内按 DEX 隔离的转换诊断. */
+    public java.util.List<String> warnings() {
+        return java.util.stream.Stream.concat(partials.values().stream().map(Partial::warning),
+                failures.values().stream()).sorted().toList();
+    }
+
+    /** 不把 dex2jar 为失败方法写入的占位抛异常代码当成真实源码. */
+    void checkClass(String workspaceId, DexSource source, String name) throws IOException {
+        Partial partial = partials.get(workspaceId + "|" + source.sha256());
+        if (partial != null && partial.failedClasses().contains("L" + name + ";")) {
+            throw new IOException(partial.warning() + ": " + name);
+        }
+    }
 
     private volatile boolean closed;
 
@@ -101,13 +123,23 @@ public final class DexConversionService implements AutoCloseable {
                 throw new IOException("DEX 转换并发已满，请稍后重试");
             }
             acquired = true;
+            if (closed) {
+                throw new IOException("DEX 转换服务已关闭");
+            }
             Path result = convertNow(workspaceId, source);
+            failures.remove(key);
             future.complete(result);
             return result;
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
+            synchronized (this) {
+                if (!closed && !Thread.currentThread().isInterrupted()) {
+                    failures.put(key, "DEX conversion failed: " + source.input().entryName()
+                            + " (" + e.getClass().getSimpleName() + ")");
+                }
+            }
             future.completeExceptionally(e);
             throw e;
-        } catch (RuntimeException | Error e) {
+        } catch (Error e) {
             future.completeExceptionally(e);
             throw e;
         } finally {
@@ -155,26 +187,23 @@ public final class DexConversionService implements AutoCloseable {
     }
 
     private Path convertNow(String workspaceId, DexSource source) throws IOException {
+        String key = workspaceId + "|" + source.sha256();
+        Partial partial = partials.get(key);
+        if (partial != null) {
+            return partial.path();
+        }
         Path target = DexConversionCache.path(workspaceId, source.sha256());
-        if (isUsableCache(target)) {
+        if (isUsableCache(target, source.classCount())) {
             return target;
         }
         Files.deleteIfExists(target);
         cleanupCacheThrottled();
-        byte[] bytes = source.input().source().read();
-        if (bytes == null || bytes.length == 0) {
-            throw new IOException("DEX 内容为空: " + source.input().entryName());
-        }
-        if (bytes.length > ApkLimits.MAX_DEX_BYTES) {
-            throw new IOException("DEX 超过限额: " + source.input().entryName()
-                    + " (" + bytes.length + " bytes)");
-        }
-        String actual = ByteUtils.sha256Hex(bytes);
-        if (!actual.equals(source.sha256())) {
-            throw new IOException("DEX 内容在打开后发生变化: " + source.input().entryName());
-        }
+        byte[] bytes = source.readVerified();
         Files.createDirectories(target.getParent());
-        Path temp = Files.createTempFile(target.getParent(), "dex-", ".zip");
+        Path temporary = CacheLayout.cacheRoot().resolve("tmp");
+        Files.createDirectories(temporary);
+        Path temp = Files.createTempFile(temporary, "dex-", ".zip");
+        var exceptionHandler = new LoggingDexExceptionHandler();
         try {
             Dex2jar.from(bytes)
                     .skipDebug(false)
@@ -184,13 +213,25 @@ public final class DexConversionService implements AutoCloseable {
             if (Thread.currentThread().isInterrupted()) {
                 throw new IOException("DEX 转换被中断: " + source.input().entryName());
             }
-            if (!hasClassEntries(temp)) {
+            int converted = countClasses(temp);
+            if (converted == 0) {
                 throw new IOException("DEX 转换结果为空: " + source.input().entryName());
             }
+            if (converted != source.classCount() || exceptionHandler.errors.get() != 0) {
+                String warning = "DEX partial: " + source.input().entryName() + ", classes=" + converted + "/"
+                        + source.classCount() + ", errors=" + exceptionHandler.errors.get();
+                log.warn("{}", warning);
+                synchronized (this) {
+                    if (closed) {
+                        throw new IOException("DEX 转换服务已关闭");
+                    }
+                    partials.put(key, new Partial(temp, Set.copyOf(exceptionHandler.failedClasses), warning));
+                }
+                return temp;
+            }
             try {
-                Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
+                Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (AtomicMoveNotSupportedException e) {
-                Files.deleteIfExists(target);
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
             }
             return target;
@@ -204,27 +245,27 @@ public final class DexConversionService implements AutoCloseable {
         }
     }
 
-    private static boolean isUsableCache(Path target) {
+    /** 完整转换必须覆盖该 DEX 的全部类. */
+    private static boolean isUsableCache(Path target, int expected) {
         try {
-            return Files.isRegularFile(target) && Files.size(target) > 0
-                    && hasClassEntries(target);
+            return expected > 0 && Files.isRegularFile(target) && countClasses(target) == expected;
         } catch (IOException e) {
+            log.debug("DEX 缓存不可读: {}", target, e);
             return false;
         }
     }
 
-    private static boolean hasClassEntries(Path zipPath) {
+    private static int countClasses(Path zipPath) throws IOException {
         try (ZipFile zip = new ZipFile(zipPath.toFile())) {
             Enumeration<? extends ZipEntry> entries = zip.entries();
+            int count = 0;
             while (entries.hasMoreElements()) {
                 ZipEntry entry = entries.nextElement();
-                if (!entry.isDirectory() && entry.getName().endsWith(".class")) {
-                    return true;
+                if (!entry.isDirectory() && entry.getName().endsWith(".class") && entry.getSize() > 0) {
+                    count++;
                 }
             }
-            return false;
-        } catch (IOException e) {
-            return false;
+            return count;
         }
     }
 
@@ -253,24 +294,41 @@ public final class DexConversionService implements AutoCloseable {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         closed = true;
         for (CompletableFuture<Path> future : inFlight.values()) {
             future.completeExceptionally(new IOException("DEX 转换服务已关闭"));
         }
         inFlight.clear();
+        for (var partial : partials.values()) {
+            try {
+                Files.deleteIfExists(partial.path());
+            } catch (IOException e) {
+                log.warn("删除临时 DEX 转换产物失败: {}", partial.path(), e);
+            }
+        }
+        partials.clear();
+        failures.clear();
     }
 
     private static final class LoggingDexExceptionHandler extends BaseDexExceptionHandler {
 
+        private final AtomicInteger errors = new AtomicInteger();
+        private final Set<String> failedClasses = ConcurrentHashMap.newKeySet();
+
         @Override
         public void handleFileException(Exception e) {
+            errors.incrementAndGet();
             log.warn("DEX 文件转换异常", e);
         }
 
         @Override
         public void handleMethodTranslateException(Method method, DexMethodNode methodNode,
                                                    MethodVisitor mv, Exception e) {
+            errors.incrementAndGet();
+            if (method != null && method.getOwner() != null) {
+                failedClasses.add(method.getOwner());
+            }
             log.warn("DEX 方法转换异常: {}{}", method == null ? "" : method.getName(),
                     method == null ? "" : method.getDesc(), e);
             super.handleMethodTranslateException(method, methodNode, mv, e);

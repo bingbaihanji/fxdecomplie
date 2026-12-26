@@ -105,20 +105,15 @@ public final class ApkInfoBuilder {
                                       ApkComponent.ComponentType type,
                                       List<ApkComponent> target) {
         for (Element element : elements(document, tag)) {
-            String rawName = androidAttr(element, "name");
-            if (type == ApkComponent.ComponentType.ACTIVITY_ALIAS) {
-                String targetActivity = androidAttr(element, "targetActivity");
-                if (!targetActivity.isBlank()) {
-                    rawName = targetActivity;
-                }
-            }
-            String name = resolveComponent(packageName, rawName);
-            if (name.isBlank()) {
+            String declared = resolveComponent(packageName, androidAttr(element, "name"));
+            if (declared.isBlank()) {
                 continue;
             }
+            String name = type == ApkComponent.ComponentType.ACTIVITY_ALIAS
+                    ? resolveComponent(packageName, androidAttr(element, "targetActivity")) : declared;
             boolean exported = parseBoolean(androidAttr(element, "exported"), false);
             boolean enabled = parseBoolean(androidAttr(element, "enabled"), true);
-            target.add(new ApkComponent(type, name, exported, enabled));
+            target.add(new ApkComponent(type, name, exported, enabled, declared));
         }
     }
 
@@ -128,14 +123,8 @@ public final class ApkInfoBuilder {
                 if (!hasMainLauncher(element)) {
                     continue;
                 }
-                String name = androidAttr(element, "name");
-                if ("activity-alias".equals(tag)) {
-                    String target = androidAttr(element, "targetActivity");
-                    if (!target.isBlank()) {
-                        name = target;
-                    }
-                }
-                String resolved = resolveComponent(packageName, name);
+                String attr = "activity-alias".equals(tag) ? "targetActivity" : "name";
+                String resolved = resolveComponent(packageName, androidAttr(element, attr));
                 if (!resolved.isBlank()) {
                     return resolved;
                 }
@@ -203,7 +192,7 @@ public final class ApkInfoBuilder {
         return value == null ? "" : value;
     }
 
-    private static String resolveComponent(String packageName, String name) {
+    static String resolveComponent(String packageName, String name) {
         if (name == null || name.isBlank()) {
             return "";
         }

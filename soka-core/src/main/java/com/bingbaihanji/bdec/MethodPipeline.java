@@ -64,7 +64,7 @@ public final class MethodPipeline {
      * @param classFile    已解析的 class 文件模型
      * @param context      反编译上下文
      * @param runSsa       是否执行 SSA 优化(主类为 true,内部类为 false)
-     * @param reportErrors 方法反编译失败时是否报告诊断(主类为 true,内部类静默跳过)
+     * @param reportErrors 方法反编译失败时是否报告诊断
      * @return 结构化方法列表(抽象/本地方法为占位声明)
      */
     public List<StructuredMethod> decompileMethods(ClassFileModel classFile,
@@ -79,15 +79,23 @@ public final class MethodPipeline {
                 continue;
             }
             if (method.instructions() == null || method.instructions().isEmpty()) {
+                // 具体方法缺少指令时也必须告知调用方, 避免被误判为完整源码.
+                if (reportErrors) {
+                    diagnostics.report(DecompilerDiagnostic.error("structuring", classFile.internalName(),
+                            method.name() + method.descriptor(), -1, "missing method instructions", null));
+                }
+                result.add(new StructuredMethod(method, null, null));
                 continue;
             }
             try {
                 result.add(decompileMethod(method, classFile, context, runSsa));
             } catch (Exception e) {
+                // 没有可靠的方法体时仍保留原始签名. 输出层明确标记失败, 不编造返回值.
+                result.add(new StructuredMethod(method, null, null));
                 if (reportErrors) {
-                    diagnostics.report(DecompilerDiagnostic.warning("structuring",
+                    diagnostics.report(DecompilerDiagnostic.error("structuring",
                             classFile.internalName(), method.name() + method.descriptor(),
-                            -1, "failed to decompile method: " + e.getMessage()));
+                            -1, "failed to decompile method: " + e.getMessage(), e));
                 }
             }
         }

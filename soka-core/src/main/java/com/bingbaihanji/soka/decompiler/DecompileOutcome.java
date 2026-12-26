@@ -1,11 +1,9 @@
 package com.bingbaihanji.soka.decompiler;
 
-import com.bingbaihanji.soka.api.decompiler.Decompiler;
-import com.bingbaihanji.soka.api.decompiler.DecompilerContext;
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
 
 import com.bingbaihanji.soka.model.workspace.CodeMetadata;
-import com.bingbaihanji.soka.service.decompile.DecompilerRunner;
+import java.util.Locale;
 
 /**
  * 结构化反编译结果 — 替代字符串匹配判断.
@@ -30,54 +28,53 @@ public sealed interface DecompileOutcome {
      */
     public static DecompileOutcome classify(String source, DecompilerTypeEnum engine) {
         if (source == null || source.isBlank()) {
-            return new Failure(engine, FailureKind.ENGINE_ERROR, "空输出");
+            return new Failure(engine, FailureKind.ENGINE_ERROR, "// Decompile failed: empty output");
         }
-        // 瞬时失败
-        String lower = source.toLowerCase(java.util.Locale.ROOT);
-        if (lower.contains("decompiler is busy") || lower.contains("反编译器正忙")
-                || lower.contains("decompile failed: busy")) {
-            return new Failure(engine, FailureKind.BUSY, "反编译器正忙");
-        }
-        if (lower.contains("decompilation timed out") || lower.contains("反编译超时")) {
-            return new Failure(engine, FailureKind.TIMEOUT, "反编译超时");
-        }
-        // 永久失败
-        String trimmed = source.trim();
-        String kind = detectFailureKind(trimmed);
-        if (kind != null) {
-            return new Failure(engine, FailureKind.ENGINE_ERROR, kind);
-        }
-        // 未匹配到失败模式 → 成功
-        return new Success(source);
-    }
-
-    /** 检测引擎级失败前缀 */
-    private static String detectFailureKind(String trimmed) {
-        String[] patterns = {
-                "// Vineflower Error:", "// CFR Error:", "// Procyon Error:",
-                "// JD-Core Error:", "// JD-Core decompile failed",
-                "// jadx Error:", "// jadx decompile failed",
-                "// Bdec Error:",
-                "// CFR decompile failed", "// Procyon decompile failed",
-                "// Vineflower decompile failed",
-                "// Decompile failed", "// 反编译失败"
-        };
-        for (String p : patterns) {
-            if (trimmed.startsWith(p)) {
-                return p;
+        // 兼容旧 JD-Core 插件在错误注释之前输出的包声明. 不在正常源码正文中搜索失败词.
+        // 错误约定只出现在前导注释. 限制扫描范围, 避免在大类切换时多次复制整份源码.
+        String header = source.substring(0, Math.min(source.length(), 4096)).stripLeading();
+        if (header.startsWith("package ")) {
+            int end = header.indexOf(';');
+            if (end >= 0) {
+                header = header.substring(end + 1).stripLeading();
             }
         }
-        // 通用引擎失败格式: "// <引擎名> Error:" / "// <引擎名> decompile failed"
-        if (trimmed.startsWith("// ")) {
-            int lineEnd = trimmed.indexOf('\n');
-            String firstLine = (lineEnd >= 0 ? trimmed.substring(0, lineEnd) : trimmed).trim();
-            if (firstLine.contains(" Error:") || firstLine.contains(" decompile failed")) {
-                return firstLine;
-            }
+        int end = header.indexOf('\n');
+        String first = end < 0 ? header : header.substring(0, end);
+        String lower = first.toLowerCase(Locale.ROOT);
+        String message = lower.startsWith("//") ? lower.substring(2).stripLeading() : lower;
+        if (message.startsWith("decompiler is busy") || message.startsWith("decompiler engine is busy")
+                || message.startsWith("反编译器正忙") || message.startsWith("反编译引擎繁忙")
+                || (lower.startsWith("//") && message.contains("decompile failed: busy"))) {
+            return new Failure(engine, FailureKind.BUSY, source);
         }
-        return null;
+        if (message.startsWith("decompilation timed out") || message.startsWith("反编译超时")) {
+            return new Failure(engine, FailureKind.TIMEOUT, source);
+        }
+        if (first.startsWith("// Bdec partial:") || first.startsWith("// JADX partial:")) {
+            return new Failure(engine, FailureKind.PARTIAL, source);
+        }
+        if (lower.startsWith("//") && (message.startsWith("decompile failed") || message.startsWith("反编译失败")
+                || message.contains(" error:") || message.contains(" decompile failed"))) {
+            return new Failure(engine, FailureKind.ENGINE_ERROR, source);
+        }
+        return new Success(source, null, engine, false);
     }
 
+    /** 实际执行的引擎 */
+    DecompilerTypeEnum engine();
+
+    /** 旧字符串 API 的展示文本 */
+    default String text() {
+        return this instanceof Success success ? success.source() : ((Failure) this).message();
+    }
+
+    /** 仅原引擎的完整结果可写入缓存 */
+    default boolean cacheable() {
+        return this instanceof Success success && !success.fallback();
+    }
+
+    /** 判断是否成功 */
     default boolean isSuccess() {
         return this instanceof Success;
     }
@@ -89,7 +86,13 @@ public sealed interface DecompileOutcome {
     // ─── 静态工厂:从现有字符串结果分类 ───
 
     /** 反编译成功 */
-    record Success(String source, CodeMetadata metadata) implements DecompileOutcome {
+    record Success(String source, CodeMetadata metadata, DecompilerTypeEnum engine,
+                   boolean fallback) implements DecompileOutcome {
+
+        /** 保留原构造签名 */
+        public Success(String source, CodeMetadata metadata) {
+            this(source, metadata, null, false);
+        }
 
         public Success(String source) {
             this(source, null);

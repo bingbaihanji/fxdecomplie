@@ -8,12 +8,14 @@ import com.bingbaihanji.soka.model.comment.CommentData;
 import com.bingbaihanji.soka.model.comment.CommentScope;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
+import com.bingbaihanji.soka.service.android.AndroidXmlService;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.soka.rename.RenameService;
 import com.bingbaihanji.soka.service.comment.CommentManager;
 import com.bingbaihanji.soka.service.archive.WorkspaceByteReader;
 import com.bingbaihanji.soka.service.decompile.ClassSourceRequest;
 import com.bingbaihanji.soka.service.decompile.ClassSourceResult;
+import com.bingbaihanji.soka.service.decompile.ClassSourceService;
 import com.bingbaihanji.soka.service.workspace.ClassViewMode;
 import com.bingbaihanji.soka.service.workspace.ClassViewRequest;
 import com.bingbaihanji.soka.service.workspace.WorkspaceSession;
@@ -172,7 +174,7 @@ public final class ClassTools {
                     filtered.sort(java.util.Comparator.comparing(
                             node -> ClassNameUtil.normalizeInternalName(node.getFullPath())));
                     int total = filtered.size();
-                    int end = Math.min(total, offset + limit);
+                    int end = (int) Math.min(total, (long) offset + limit);
                     List<Map<String, Object>> items = offset >= total
                             ? List.of() : ClassResolver.toItems(filtered.subList(offset, end), workspace);
                     Map<String, Object> data = new LinkedHashMap<>();
@@ -194,6 +196,8 @@ public final class ClassTools {
                 "workspaceId", Map.of("type", "string"),
                 "class", Map.of("type", "string",
                         "description", "Class path, internal name, simple name or display name"),
+                "format", Map.of("type", "string", "enum", List.of("class", "dex"),
+                        "description", "Default class; dex reads raw Android signatures without conversion, excluding annotations and dependencies"),
                 "includeMembers", Map.of("type", "boolean"),
                 "includeDependencies", Map.of("type", "boolean"),
                 "includeComments", Map.of("type", "boolean"),
@@ -207,6 +211,13 @@ public final class ClassTools {
                 schema,
                 (context, args) -> {
                     ClassResolver.ResolvedClass resolved = ClassResolver.resolve(context, args);
+                    String format = McpArgs.optionalString(args, "format", "class");
+                    if (format.equals("dex")) {
+                        return dexClassInfo(resolved, args);
+                    }
+                    if (!format.equals("class")) {
+                        throw new McpToolException("INVALID_ARGUMENT", "Expected class or dex", Map.of());
+                    }
                     byte[] bytes = readClassBytes(resolved);
                     ClassFileMetadata meta = ClassFileParser.tryParse(bytes)
                             .orElseThrow(() -> new McpToolException("CLASS_NOT_FOUND",
@@ -260,10 +271,44 @@ public final class ClassTools {
                 });
     }
 
+    // DEX 只返回原始元数据, 不伪造 Java 版本或常量池大小.
+    private static McpToolResult dexClassInfo(ClassResolver.ResolvedClass resolved, Map<String, Object> args) {
+        if (!resolved.workspace().kind().isAndroid() || McpArgs.booleanValue(args, "includeDependencies", false)
+                || McpArgs.booleanValue(args, "includeAnnotations", false)) {
+            throw new McpToolException("INVALID_ARGUMENT",
+                    "DEX signatures require an Android workspace and do not include dependencies or annotations", Map.of());
+        }
+        var entry = AnalysisTools.awaitIndex(resolved.workspace(), 15).findClass(resolved.internalName());
+        if (entry == null || entry.dexInfo() == null) {
+            throw new McpToolException("CLASS_NOT_FOUND", "DEX metadata unavailable", Map.of());
+        }
+        var dex = entry.dexInfo();
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("inputFormat", "dex");
+        data.put("dexEntryName", dex.dexEntryName());
+        data.put("fullPath", dex.fullPath());
+        data.put("internalName", dex.internalName());
+        data.put("displayName", resolved.displayName());
+        data.put("superName", dex.superName());
+        data.put("interfaces", dex.interfaces());
+        data.put("accessFlags", dex.accessFlags());
+        int maxItems = McpArgs.intValue(args, "maxItems", 200, 1, 500);
+        if (McpArgs.booleanValue(args, "includeMembers", true)) {
+            data.put("fields", members(dex.fieldSignatures(), maxItems));
+            data.put("methods", members(dex.methodSignatures(), maxItems));
+            data.put("fieldsTruncated", dex.fields().size() > maxItems);
+            data.put("methodsTruncated", dex.methods().size() > maxItems);
+        }
+        if (McpArgs.booleanValue(args, "includeComments", false)) {
+            data.put("comments", comments(resolved, maxItems));
+        }
+        return McpToolResult.ok(data);
+    }
+
     private static McpToolDefinition classSource() {
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
-        schema.put("properties", Map.of(
+        Map<String, Object> properties = new LinkedHashMap<>(Map.of(
                 "workspaceId", Map.of("type", "string"),
                 "class", Map.of("type", "string"),
                 "engine", Map.of("type", "string",
@@ -277,6 +322,8 @@ public final class ClassTools {
                 "startLine", Map.of("type", "integer", "minimum", 1),
                 "lineCount", Map.of("type", "integer", "minimum", 1, "maximum", 1000),
                 "maxChars", Map.of("type", "integer", "minimum", 1000, "maximum", MAX_SOURCE_CHARS)));
+        properties.put("startColumn", Map.of("type", "integer", "minimum", 0));
+        schema.put("properties", properties);
         schema.put("required", List.of("class"));
         schema.put("additionalProperties", false);
         return new McpToolDefinition(
@@ -285,7 +332,6 @@ public final class ClassTools {
                 schema,
                 (context, args) -> {
                     ClassResolver.ResolvedClass resolved = ClassResolver.resolve(context, args);
-                    byte[] bytes = readClassBytes(resolved);
                     DecompilerTypeEnum engine = parseEngine(args,
                             context.config().decompiler().defaultEngine());
                     Map<String, String> options = McpArgs.stringMap(args, "options");
@@ -293,11 +339,12 @@ public final class ClassTools {
                     boolean includeComments = McpArgs.booleanValue(args, "includeComments", true);
                     boolean applyRenames = McpArgs.booleanValue(args, "applyRenames", true);
                     int startLine = McpArgs.intValue(args, "startLine", 1, 1, Integer.MAX_VALUE);
+                    int startColumn = McpArgs.intValue(args, "startColumn", 0, 0, Integer.MAX_VALUE);
                     int lineCount = McpArgs.intValue(args, "lineCount", 200, 1, 1000);
                     int maxChars = McpArgs.intValue(args, "maxChars", 100_000, 1000,
                             MAX_SOURCE_CHARS);
                     ClassSourceResult result = context.classSource().load(
-                            new ClassSourceRequest(resolved.workspace(), resolved.fullPath(), bytes,
+                            new ClassSourceRequest(resolved.workspace(), resolved.fullPath(), sourceBytes(resolved, engine),
                                     engine, options, includeComments, applyRenames,
                                     30, () -> true));
                     if (result.failure()) {
@@ -308,43 +355,43 @@ public final class ClassTools {
                     }
                     Map<String, Object> data = new LinkedHashMap<>();
                     if (!method.isBlank()) {
-                        ClassFileMetadata metadata = ClassFileParser.tryParse(bytes)
-                                .orElseThrow(() -> new McpToolException("CLASS_NOT_FOUND",
-                                        "Unable to parse class metadata", Map.of()));
-                        JavaMethodExtractor.MethodMatch match =
-                                JavaMethodExtractor.resolve(metadata, method);
-                        String visibleName = null;
-                        if (applyRenames) {
-                            visibleName = match.name().equals("<init>")
-                                    ? result.displayName()
-                                    : RenameService.findNewName(result.workspaceHash(),
-                                            resolved.internalName(), match.name());
+                        var index = AnalysisTools.awaitIndex(resolved.workspace(), 15);
+                        String owner = resolved.internalName();
+                        JavaMethodExtractor.MethodMatch match;
+                        if (result.nativeDex()) {
+                            var entry = index.findClass(owner);
+                            if (entry == null || entry.dexInfo() == null) {
+                                throw new McpToolException("CLASS_NOT_FOUND", "DEX metadata unavailable", Map.of());
+                            }
+                            match = JavaMethodExtractor.resolveMembers(entry.dexInfo().methodSignatures(), method);
+                        } else {
+                            var metadata = ClassFileParser.tryParse(readClassBytes(resolved))
+                                    .orElseThrow(() -> new McpToolException("CLASS_NOT_FOUND",
+                                            "Unable to parse class metadata", Map.of()));
+                            match = JavaMethodExtractor.resolve(metadata, method);
+                            owner = metadata.internalName();
                         }
-                        JavaMethodExtractor.SourceSlice methodSlice =
-                                JavaMethodExtractor.extractSource(result.sourceCode(),
-                                        metadata, match, visibleName);
-                        String content = methodSlice.content();
-                        boolean truncated = content.length() > maxChars;
-                        if (truncated) {
-                            content = content.substring(0, maxChars);
-                        }
-                        data.put("content", content);
-                        data.put("startLine", methodSlice.startLine());
-                        data.put("endLine", methodSlice.endLine());
+                        JavaMethodExtractor.SourceSlice methodSlice = JavaMethodExtractor.extractSource(
+                                result.sourceCode(), owner, match, null, index,
+                                applyRenames ? result.workspaceHash() : null);
+                        // 方法切片仍使用整份源码的绝对行号. 未指定行数时保留旧版整方法返回行为.
+                        int count = args.containsKey("lineCount") ? lineCount : Integer.MAX_VALUE;
+                        data.putAll(sourceSlice(methodSlice.content(), methodSlice.startLine(), startLine,
+                                startColumn, count, maxChars));
                         data.put("totalLines", lineCount(result.sourceCode()));
-                        data.put("truncated", truncated);
-                        data.put("hasMore", false);
-                        data.put("nextStartLine", null);
                         data.put("method", match.name());
                         data.put("methodDescriptor", match.descriptor());
                     } else {
-                        data.putAll(sourceSlice(result.sourceCode(), startLine,
+                        data.putAll(sourceSlice(result.sourceCode(), 1, startLine, startColumn,
                                 lineCount, maxChars));
                     }
                     data.put("fullPath", resolved.fullPath());
                     data.put("internalName", resolved.internalName());
                     data.put("displayName", result.displayName());
                     data.put("engine", result.engine().name());
+                    data.put("requestedEngine", engine.name());
+                    data.put("fallback", result.fallback());
+                    data.put("inputFormat", result.nativeDex() ? "dex" : "class");
                     data.put("cacheHit", result.cacheHit());
                     data.put("applyRenames", applyRenames);
                     return McpToolResult.ok(data);
@@ -359,10 +406,11 @@ public final class ClassTools {
                 "class", Map.of("type", "string"),
                 "method", Map.of("type", "string",
                         "description", "Optional method name, name+descriptor, or JVM descriptor"),
-                "format", Map.of("type", "string", "enum", List.of("asm", "hex")),
+                "format", Map.of("type", "string", "enum", List.of("asm", "hex", "smali")),
                 "offset", Map.of("type", "integer", "minimum", 0),
                 "length", Map.of("type", "integer", "minimum", 1, "maximum", MAX_HEX_BYTES),
                 "startLine", Map.of("type", "integer", "minimum", 1),
+                "startColumn", Map.of("type", "integer", "minimum", 0),
                 "lineCount", Map.of("type", "integer", "minimum", 1, "maximum", 1000),
                 "maxChars", Map.of("type", "integer", "minimum", 1000,
                         "maximum", MAX_BYTECODE_CHARS)));
@@ -370,28 +418,27 @@ public final class ClassTools {
         schema.put("additionalProperties", false);
         return new McpToolDefinition(
                 "get_class_bytecode",
-                "Return ASM text or a hex dump for a class.",
+                "Read JVM ASM/hex, or original DEX smali for APK/DEX classes. Method selection requires asm.",
                 schema,
                 (context, args) -> {
                     ClassResolver.ResolvedClass resolved = ClassResolver.resolve(context, args);
-                    byte[] bytes = readClassBytes(resolved);
                     String format = McpArgs.optionalString(args, "format", "asm")
                             .toLowerCase(Locale.ROOT);
-                    if (!format.equals("asm") && !format.equals("hex")) {
+                    if (!format.equals("asm") && !format.equals("hex") && !format.equals("smali")) {
                         throw new McpToolException("INVALID_ARGUMENT",
-                                "format must be asm or hex", Map.of("format", format));
+                                "format must be asm, hex or smali", Map.of("format", format));
                     }
                     String method = McpArgs.optionalString(args, "method", "");
+                    if (!method.isBlank() && !format.equals("asm")) {
+                        throw new McpToolException("INVALID_ARGUMENT", "method is only supported for format=asm",
+                                Map.of("format", format));
+                    }
                     if ("hex".equals(format)) {
-                        if (!method.isBlank()) {
-                            throw new McpToolException("INVALID_ARGUMENT",
-                                    "method is only supported for format=asm",
-                                    Map.of("format", "hex"));
-                        }
+                        byte[] bytes = readClassBytes(resolved);
                         int offset = McpArgs.intValue(args, "offset", 0, 0,
                                 Math.max(0, bytes.length));
                         int length = McpArgs.intValue(args, "length", 8192, 1, MAX_HEX_BYTES);
-                        int end = Math.min(bytes.length, offset + length);
+                        int end = (int) Math.min(bytes.length, (long) offset + length);
                         String dump = hexDump(bytes, offset, end);
                         Map<String, Object> data = new LinkedHashMap<>();
                         data.put("fullPath", resolved.fullPath());
@@ -405,9 +452,27 @@ public final class ClassTools {
                         return McpToolResult.ok(data);
                     }
                     int startLine = McpArgs.intValue(args, "startLine", 1, 1, Integer.MAX_VALUE);
+                    int startColumn = McpArgs.intValue(args, "startColumn", 0, 0, Integer.MAX_VALUE);
                     int lineCount = McpArgs.intValue(args, "lineCount", 200, 1, 1000);
                     int maxChars = McpArgs.intValue(args, "maxChars", 100_000, 1000,
                             MAX_BYTECODE_CHARS);
+                    if (format.equals("smali")) {
+                        if (!resolved.workspace().kind().isAndroid()) {
+                            throw new McpToolException("NOT_ANDROID_WORKSPACE", "Smali requires APK or DEX", Map.of());
+                        }
+                        // 不先读 class, 即使 dex2jar 转换失败仍可查看原始指令.
+                        try {
+                            String smali = resolved.workspace().readSmali(resolved.internalName());
+                            var data = sourceSlice(smali, 1, startLine, startColumn, lineCount, maxChars);
+                            data.put("fullPath", resolved.fullPath());
+                            data.put("format", format);
+                            return McpToolResult.ok(data);
+                        } catch (IOException e) {
+                            throw new McpToolException("SMALI_UNAVAILABLE", "Cannot read original DEX instructions",
+                                    Map.of("fullPath", resolved.fullPath()));
+                        }
+                    }
+                    byte[] bytes = readClassBytes(resolved);
                     String text;
                     JavaMethodExtractor.MethodMatch match = null;
                     if (!method.isBlank()) {
@@ -425,7 +490,7 @@ public final class ClassTools {
                         text = entry.bytecodeText();
                     }
                     Map<String, Object> data = new LinkedHashMap<>(
-                            sourceSlice(text, startLine, lineCount, maxChars));
+                            sourceSlice(text, 1, startLine, startColumn, lineCount, maxChars));
                     data.put("fullPath", resolved.fullPath());
                     data.put("format", "asm");
                     if (match != null) {
@@ -445,6 +510,7 @@ public final class ClassTools {
                         "description", "Resource path inside the workspace"),
                 "maxChars", Map.of("type", "integer", "minimum", 1000,
                         "maximum", MAX_SOURCE_CHARS),
+                "decodeXml", Map.of("type", "boolean", "description", "Decode APK res/*.xml via an installed plugin"),
                 "includeBinary", Map.of("type", "boolean")));
         schema.put("required", List.of("path"));
         schema.put("additionalProperties", false);
@@ -468,21 +534,30 @@ public final class ClassTools {
                     data.put("path", node.getFullPath());
                     data.put("size", bytes.length);
                     data.put("textFile", node.isTextFile());
-                    if (node.isTextFile()) {
-                        String text = new String(bytes, StandardCharsets.UTF_8);
+                    String xml = McpArgs.booleanValue(args, "decodeXml", false)
+                            ? AndroidXmlService.decode(workspace, node, bytes) : null;
+                    if (node.isTextFile() || xml != null) {
+                        String text = xml != null ? xml : new String(bytes, StandardCharsets.UTF_8);
+                        data.put("decodedXml", xml != null);
+                        data.put("totalChars", text.length());
                         boolean truncated = text.length() > maxChars;
                         if (truncated) {
                             text = text.substring(0, maxChars);
                         }
                         data.put("content", text);
                         data.put("truncated", truncated);
-                        data.put("totalChars", bytes.length);
                     } else if (McpArgs.booleanValue(args, "includeBinary", false)
                             && bytes.length <= MAX_HEX_BYTES) {
                         data.put("base64", Base64.getEncoder().encodeToString(bytes));
                     }
                     return McpToolResult.ok(data);
                 });
+    }
+
+    // 普通 class 读取保留原 MCP 错误码, 原生 DEX 不在反编译前要求 class 可用.
+    static byte[] sourceBytes(ClassResolver.ResolvedClass resolved, DecompilerTypeEnum engine) {
+        return ClassSourceService.usesDex(resolved.workspace(), engine)
+                && resolved.workspace().dexInput(resolved.fullPath()).isPresent() ? null : readClassBytes(resolved);
     }
 
     private static byte[] readClassBytes(ClassResolver.ResolvedClass resolved) {
@@ -504,7 +579,7 @@ public final class ClassTools {
         }
     }
 
-    private static DecompilerTypeEnum parseEngine(Map<String, Object> args,
+    static DecompilerTypeEnum parseEngine(Map<String, Object> args,
                                                   DecompilerTypeEnum fallback) {
         String value = McpArgs.optionalString(args, "engine", "");
         if (value.isBlank()) {
@@ -565,28 +640,49 @@ public final class ClassTools {
         return source.replace("\r\n", "\n").replace("\r", "\n").split("\n", -1).length;
     }
 
-    private static Map<String, Object> sourceSlice(String source, int startLine,
+    // 优先按整行分页. 超长单行以 UTF-16 列续读, 不跳过被 maxChars 截断的内容.
+    private static Map<String, Object> sourceSlice(String source, int firstLine, int startLine, int startColumn,
                                                    int lineCount, int maxChars) {
-        if (source == null) {
-            source = "";
+        String[] lines = source.replace("\r\n", "\n").replace('\r', '\n').split("\n", -1);
+        int start = Math.clamp(startLine - firstLine, 0, lines.length);
+        int limit = (int) Math.min(lines.length, (long) start + lineCount);
+        int next = start;
+        int column = 0;
+        var content = new StringBuilder();
+        while (next < limit) {
+            String line = lines[next];
+            int from = next == start ? startColumn : 0;
+            if (from > line.length()) {
+                throw new McpToolException("INVALID_ARGUMENT", "startColumn exceeds line length", Map.of());
+            }
+            int remaining = maxChars - content.length();
+            if (next > start) {
+                if (line.length() >= remaining) {
+                    break;
+                }
+                content.append('\n');
+            } else if (line.length() - from > remaining) {
+                column = from + remaining;
+                if (Character.isHighSurrogate(line.charAt(column - 1))) {
+                    column--;
+                }
+                content.append(line, from, column);
+                break;
+            }
+            content.append(line, from, line.length());
+            next++;
         }
-        String[] lines = source.split("\n", -1);
-        int total = lines.length;
-        int start = Math.min(Math.max(1, startLine), Math.max(1, total));
-        int end = Math.min(total, start + lineCount - 1);
-        String slice = String.join("\n", java.util.Arrays.copyOfRange(lines, start - 1, end));
-        boolean charsTruncated = slice.length() > maxChars;
-        if (charsTruncated) {
-            slice = slice.substring(0, maxChars);
-        }
+        boolean more = next < lines.length;
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("content", slice);
-        data.put("startLine", start);
-        data.put("endLine", end);
-        data.put("totalLines", total);
-        data.put("truncated", charsTruncated);
-        data.put("hasMore", end < total || charsTruncated);
-        data.put("nextStartLine", end < total ? end + 1 : null);
+        data.put("content", content.toString());
+        data.put("startLine", firstLine + start);
+        data.put("startColumn", startColumn);
+        data.put("endLine", firstLine + next - (column == 0 ? 1 : 0));
+        data.put("totalLines", lines.length);
+        data.put("truncated", next < limit);
+        data.put("hasMore", more);
+        data.put("nextStartLine", more ? firstLine + next : null);
+        data.put("nextStartColumn", more ? column : null);
         return data;
     }
 

@@ -27,23 +27,13 @@ public final class JadxOutputSelector {
             }
         }
 
-        String simpleName = ClassNameUtil.simpleName(normalizedTarget);
-        for (JavaClass cls : classes) {
-            if (simpleName.equals(ClassNameUtil.simpleName(cls.getRawName()))
-                    || simpleName.equals(cls.getClassNode().getName())
-                    || simpleName.equals(cls.getName())) {
-                return cls;
-            }
-        }
         return null;
     }
 
     private static boolean matchesTarget(JavaClass cls, String normalizedTarget) {
-        return ClassNameUtil.sameInternalName(cls.getRawName(), normalizedTarget)
-                || ClassNameUtil.sameInternalName(
-                cls.getClassNode().getClassInfo().makeRawFullName(), normalizedTarget)
-                || ClassNameUtil.sameInternalName(
-                cls.getClassNode().getClassInfo().getFullName(), normalizedTarget)
-                || ClassNameUtil.sameInternalName(cls.getFullName(), normalizedTarget);
+        // 仅以原始二进制名绑定, 防止同名依赖或自动重命名后的别名抢占目标.
+        return normalizedTarget.equals(ClassNameUtil.normalizeInternalName(cls.getRawName()))
+                || normalizedTarget.equals(ClassNameUtil.normalizeInternalName(
+                        cls.getClassNode().getClassInfo().makeRawFullName()));
     }
 }

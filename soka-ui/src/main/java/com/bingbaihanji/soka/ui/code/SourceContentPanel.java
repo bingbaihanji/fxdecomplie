@@ -49,7 +49,7 @@ public class SourceContentPanel extends AbstractCodeContentPanel {
 
     private String sourceCode;
 
-    private BiConsumer<Integer, String> onTokenNavigate;
+    private CodeLinkHandler.TokenNavigator onTokenNavigate;
 
     /** CodeArea 重建后的回调,用于父组件重新安装事件处理器 */
     private Runnable onCodeAreaRebuilt;
@@ -137,7 +137,7 @@ public class SourceContentPanel extends AbstractCodeContentPanel {
             LinkHoverHighlighter.uninstall(codeArea);
             return;
         }
-        CodeLinkHandler.install(codeArea, metadata, onTokenNavigate, onNavigate);
+        CodeLinkHandler.installAtPosition(codeArea, metadata, onTokenNavigate, onNavigate);
     }
 
     /** 加载字体,优先 Fira Code Light,失败则用系统字体,最后回退到 Consolas */
@@ -213,6 +213,12 @@ public class SourceContentPanel extends AbstractCodeContentPanel {
 
     /** 安装基于点击处 token 的项目内跳转处理器 */
     public void setTokenNavigateHandler(BiConsumer<Integer, String> onTokenNavigate) {
+        setPositionNavigator(onTokenNavigate == null ? null
+                : (line, token, column) -> onTokenNavigate.accept(line, token));
+    }
+
+    /** 保留用户实际点击的列. */
+    public void setPositionNavigator(CodeLinkHandler.TokenNavigator onTokenNavigate) {
         this.onTokenNavigate = onTokenNavigate;
         installLinkNavigation();
     }

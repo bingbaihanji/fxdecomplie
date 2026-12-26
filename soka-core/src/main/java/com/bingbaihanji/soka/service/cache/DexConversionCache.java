@@ -25,7 +25,7 @@ public final class DexConversionCache {
 
     private static final long TARGET_BYTES = MAX_BYTES * 7 / 10;
 
-    public static final String CONVERTER_VERSION = "dex2jar-2.4.28-v1";
+    public static final String CONVERTER_VERSION = "dex2jar-2.4.28-v2";
 
     private DexConversionCache() {
         throw new AssertionError("utility class");

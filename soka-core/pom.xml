@@ -56,6 +56,26 @@
             <groupId>de.femtopedia.dex2jar</groupId>
             <artifactId>dex-translator</artifactId>
         </dependency>
+        <!-- 只使用原始 DEX 的反汇编器, 不引入汇编器和命令行依赖. -->
+        <dependency>
+            <groupId>de.femtopedia.dex2jar</groupId>
+            <artifactId>d2j-smali</artifactId>
+            <version>${dex2jar.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.antlr</groupId>
+                    <artifactId>antlr4-runtime</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>de.femtopedia.dex2jar</groupId>
+                    <artifactId>dex-writer</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>de.femtopedia.dex2jar</groupId>
+                    <artifactId>d2j-base-cmd</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
         <dependency>
             <groupId>org.jetbrains</groupId>
             <artifactId>annotations</artifactId>

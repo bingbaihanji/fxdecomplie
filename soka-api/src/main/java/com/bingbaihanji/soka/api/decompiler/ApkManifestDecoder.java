@@ -20,4 +20,9 @@ public interface ApkManifestDecoder {
      * @throws IOException 解码失败
      */
     String decode(File apk) throws IOException;
+
+    /** 可选能力: 解码 APK 内的二进制 XML 资源. 老插件返回 null, 调用方保留原始字节. */
+    default String decodeXml(File apk, String entryName) throws IOException {
+        return null;
+    }
 }

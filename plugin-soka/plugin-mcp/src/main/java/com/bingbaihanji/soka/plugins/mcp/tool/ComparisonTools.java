@@ -68,7 +68,6 @@ public final class ComparisonTools {
                     Map<String, String> options = McpArgs.stringMap(args, "options");
                     int diffContext = McpArgs.intValue(args, "diffContext", 3, 0, 10);
                     int maxDiffLines = McpArgs.intValue(args, "maxDiffLines", 400, 1, 1000);
-                    byte[] bytes = readBytes(resolved);
                     McpJob job = context.jobs().submit("ENGINE_COMPARISON", resolved.workspace()
                             .getSourceFile().getAbsolutePath(), running -> {
                         ClassSourceResult baseline = null;
@@ -79,7 +78,7 @@ public final class ComparisonTools {
                             List<CompletableFuture<EngineResult>> futures = new ArrayList<>();
                             for (DecompilerTypeEnum engine : engines) {
                                 futures.add(CompletableFuture.supplyAsync(() ->
-                                        decompileOne(context, resolved, bytes, engine, options,
+                                        decompileOne(context, resolved, engine, options,
                                                 running), executor));
                             }
                             for (int i = 0; i < futures.size(); i++) {
@@ -89,6 +88,9 @@ public final class ComparisonTools {
                                 Map<String, Object> item = new LinkedHashMap<>();
                                 item.put("engine", result.engine().name());
                                 item.put("ok", !result.failure());
+                                if (result.sourceResult() != null) {
+                                    item.put("inputFormat", result.sourceResult().nativeDex() ? "dex" : "class");
+                                }
                                 item.put("elapsedMs", result.elapsedMs());
                                 item.put("lineCount", result.lineCount());
                                 item.put("charCount", result.charCount());
@@ -125,12 +127,12 @@ public final class ComparisonTools {
     // 单引擎反编译并生成对比结果
     private static EngineResult decompileOne(McpToolContext context,
                                              ClassResolver.ResolvedClass resolved,
-                                             byte[] bytes, DecompilerTypeEnum engine,
+                                             DecompilerTypeEnum engine,
                                              Map<String, String> options, McpJob job) {
         long start = System.currentTimeMillis();
         try {
-            ClassSourceResult result = context.classSource().load(new ClassSourceRequest(
-                    resolved.workspace(), resolved.fullPath(), bytes, engine, options,
+            ClassSourceResult result = context.classSource().loadStrict(new ClassSourceRequest(
+                    resolved.workspace(), resolved.fullPath(), null, engine, options,
                     false, true, 30, () -> !job.isCancelled()));
             String source = result.sourceCode() == null ? "" : result.sourceCode();
             return new EngineResult(engine, result, result.failure(),
@@ -153,21 +155,6 @@ public final class ComparisonTools {
             return String.join("\n", diff);
         }
         return String.join("\n", diff.subList(0, maxLines)) + "\n...[diff truncated]";
-    }
-
-    private static byte[] readBytes(ClassResolver.ResolvedClass resolved) {
-        try {
-            byte[] bytes = com.bingbaihanji.soka.service.archive.WorkspaceByteReader
-                    .readNodeBytes(resolved.workspace(), resolved.node(), true);
-            if (bytes == null || bytes.length == 0) {
-                throw new McpToolException("CLASS_NOT_FOUND",
-                        "Unable to read class bytes", Map.of("class", resolved.fullPath()));
-            }
-            return bytes;
-        } catch (java.io.IOException e) {
-            throw new McpToolException("CLASS_NOT_FOUND",
-                    "Unable to read class bytes", Map.of("class", resolved.fullPath()));
-        }
     }
 
     private static String truncate(String text, int maxChars) {

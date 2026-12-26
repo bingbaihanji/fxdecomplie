@@ -3,6 +3,7 @@ package com.bingbaihanji.soka.service.export;
 import com.bingbaihanji.soka.api.decompiler.ClassBytecodeProvider;
 import com.bingbaihanji.soka.api.decompiler.DecompilerContext;
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
+import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
 import com.bingbaihanji.soka.model.comment.CommentScope;
 import com.bingbaihanji.soka.model.export.ExportConfig;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
@@ -10,6 +11,7 @@ import com.bingbaihanji.soka.rename.RenameService;
 import com.bingbaihanji.soka.api.util.ClassNameUtil;
 import com.bingbaihanji.soka.service.comment.CommentExportDecorator;
 import com.bingbaihanji.soka.service.decompile.DecompilerRunner;
+import com.bingbaihanji.soka.service.workspace.WorkspaceClassBytecodeProvider;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -151,8 +153,10 @@ final class ExportPipeline {
                     config.engineOptions(), null,
                     commentScope == null ? "" : commentScope.workspaceHash());
             try {
+                var dex = item.isClassFile() && provider instanceof WorkspaceClassBytecodeProvider workspace
+                        ? workspace.dexInput(item.getFullPath(), config.engine()) : null;
                 return ItemResult.success(buildExportContent(item, context, config,
-                        commentScope, canceled, sourceCache));
+                        commentScope, canceled, sourceCache, dex));
             } finally {
                 try {
                     context.close();
@@ -168,21 +172,23 @@ final class ExportPipeline {
     private static ExportService.ExportContent buildExportContent(
             FileTreeNode data, DecompilerContext context, ExportConfig config,
             CommentScope commentScope, BooleanSupplier canceled,
-            ExportSourceCache sourceCache) throws IOException {
+            ExportSourceCache sourceCache, DexDecompiler.Input dex) throws IOException {
         if (data.isClassFile()) {
-            byte[] bytes = resolveClassBytes(data, context);
-            if (bytes == null) {
+            byte[] bytes = dex == null ? resolveClassBytes(data, context) : null;
+            if (dex == null && bytes == null) {
                 throw new IllegalStateException("未找到类字节码: " + data.getFullPath());
             }
-            String source = sourceCache.load(data, bytes, config.engine(),
-                    config.engineOptions());
-            if (source == null) {
+            String source = dex == null
+                    ? sourceCache.load(data, bytes, config.engine(), config.engineOptions())
+                    : sourceCache.loadDex(data, dex, config.engine(), config.engineOptions());
+            if (DecompilerRunner.isFailureOutput(source)) {
                 BooleanSupplier active = canceled == null
                         ? () -> !Thread.currentThread().isInterrupted()
                         : () -> !canceled.getAsBoolean();
-                source = DecompilerRunner.decompileWithTimeoutNoClose(
-                        data.getFullPath(), bytes, config.engine(), context, active);
-                if (DecompilerRunner.isFailureOutput(source)) {
+                var outcome = DecompilerRunner.run(data.getFullPath(), bytes, config.engine(), context,
+                        active, 30, false, false, dex);
+                source = outcome.text();
+                if (outcome.isFailure()) {
                     throw new IllegalStateException(firstLine(source));
                 }
             }

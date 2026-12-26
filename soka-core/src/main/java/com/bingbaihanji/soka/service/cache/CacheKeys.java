@@ -17,7 +17,7 @@ import java.util.Map;
 public final class CacheKeys {
 
     /** 反编译输出语义变化时递增,使旧缓存自然失效 */
-    public static final int KEY_VERSION = 1;
+    public static final int KEY_VERSION = 2;
 
     /** JADX 去混淆重命名状态版本(与 JADX 插件同步) */
     public static final String JADX_RENAME_STATE_VERSION = "project-rename-sync-v1";
@@ -61,6 +61,19 @@ public final class CacheKeys {
                                         String internalName, DecompilerTypeEnum engine,
                                         Map<String, String> options) {
         return new CodeCacheKey(workspaceId(workspace), classFingerprint(classBytes),
-                internalName, engine, optionsHash(engine, options), KEY_VERSION);
+                internalName, engine, versionedOptions(engine, options), KEY_VERSION);
+    }
+
+    /** 原生 DEX 缓存按来源 DEX 和目标类隔离, 不与转换后 class 的键互通. */
+    public static CodeCacheKey forDex(Workspace workspace, String sha256, String internalName,
+                                      DecompilerTypeEnum engine, Map<String, String> options) {
+        String fingerprint = ByteUtils.sha256Hex("dex:" + sha256).substring(0, 16);
+        return new CodeCacheKey(workspaceId(workspace), fingerprint, internalName, engine,
+                versionedOptions(engine, options), KEY_VERSION);
+    }
+
+    // 插件升级后隔离所有源码缓存, 不改变原有的引擎名称和配置身份.
+    static String versionedOptions(DecompilerTypeEnum engine, Map<String, String> options) {
+        return DecompilerOptions.hash(Map.of("version", engine.version(), "options", optionsHash(engine, options)));
     }
 }

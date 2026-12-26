@@ -22,12 +22,15 @@ public final class McpPluginService implements AutoCloseable {
     private volatile McpServerManager manager;
 
     private volatile boolean closed;
+    private long lifecycleGeneration;
 
     public McpPluginService(PluginContext pluginContext) {
         this.workDir = pluginContext.getPluginWorkDir();
         try {
             Files.createDirectories(workDir);
-        } catch (IOException ignored) {
+        } catch (IOException e) {
+            System.getLogger(McpPluginService.class.getName()).log(System.Logger.Level.WARNING,
+                    "Cannot create MCP configuration directory", e);
         }
         this.config = McpPluginConfig.load(workDir);
     }
@@ -51,10 +54,29 @@ public final class McpPluginService implements AutoCloseable {
         config.copyFrom(updated);
         config.save(workDir);
         McpServerManager current = ensureManager();
-        Thread.ofVirtual().name("soka-mcp-apply").start(current::applyConfig);
+        long request = ++lifecycleGeneration;
+        Thread.ofVirtual().name("soka-mcp-apply").start(() -> {
+            synchronized (this) {
+                if (!closed && lifecycleGeneration == request) {
+                    current.applyConfig();
+                }
+            }
+        });
     }
 
-    public void startIfEnabled() {
+    /** 插件调度启动时保留代数, 防止停止后迟到的启动线程重新监听. */
+    public synchronized Runnable startRequest() {
+        long request = ++lifecycleGeneration;
+        return () -> {
+            synchronized (this) {
+                if (lifecycleGeneration == request) {
+                    startIfEnabled();
+                }
+            }
+        };
+    }
+
+    public synchronized void startIfEnabled() {
         if (closed || !config.enabled()) {
             return;
         }
@@ -91,7 +113,8 @@ public final class McpPluginService implements AutoCloseable {
         return McpServerStatus.stopped(config.bindHost(), config.port(), "stopped");
     }
 
-    public void stop() {
+    public synchronized void stop() {
+        lifecycleGeneration++;
         McpServerManager current = manager;
         if (current != null) {
             current.stop();
@@ -99,7 +122,7 @@ public final class McpPluginService implements AutoCloseable {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         closed = true;
         stop();
     }

@@ -17,6 +17,8 @@ import com.bingbaihanji.bdec.ast.stmt.ThrowStatement;
 import com.bingbaihanji.bdec.ast.stmt.TryStatement;
 import com.bingbaihanji.bdec.ast.stmt.VariableDeclaration;
 
+import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
+
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -375,6 +377,8 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
                 } else {
                     emit(m.body());
                 }
+            } else {
+                w.write("/* bdec: method body unavailable */").newLine();
             }
             w.dedent();
             w.write("}").newLine();
@@ -387,7 +391,7 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
             if (m.body() != null) {
                 emit(m.body());
             } else {
-                w.write("{}").newLine();
+                w.write("{ /* bdec: method body unavailable */ }").newLine();
             }
             return;
         }
@@ -468,6 +472,8 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
             } else {
                 emit(body);
             }
+        } else if ((m.accessFlags() & (AccessFlags.ACC_ABSTRACT | AccessFlags.ACC_NATIVE)) == 0) {
+            w.write("{ /* bdec: method body unavailable */ }").newLine();
         } else {
             w.write(";").newLine();
         }

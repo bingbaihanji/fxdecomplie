@@ -38,6 +38,11 @@ public interface CodeActionHandler {
         goToDeclaration(context, lineNumber, token);
     }
 
+    /** 跳转到实现. 旧视图仍可只实现声明入口. */
+    default void goToImplementation(CodeViewContext context, int line, String token, int column) {
+        goToDeclaration(context, line, token, column);
+    }
+
     /** 打开指定类的指定行 */
     void openClass(String fullPath, int line);
 

@@ -3,7 +3,7 @@ package com.bingbaihanji.soka.ui.code;
 import com.bingbaihanji.soka.config.AppConfig;
 import com.bingbaihanji.soka.api.decompiler.DecompilerContext;
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
-import com.bingbaihanji.soka.decompiler.DecompilerFactory;
+import com.bingbaihanji.soka.service.decompile.ClassSourceService;
 import com.bingbaihanji.soka.model.workspace.CodeMetadata;
 import com.bingbaihanji.soka.model.comment.CommentScope;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
@@ -585,17 +585,10 @@ public final class CodeOnlyWindow {
         tab.getProperties().put(ENGINE_SWITCH_REQUEST, requestId);
         OpenFile previous = tab.getOpenFile();
 
-        // 在 FX 线程预解析字节码和工作区,避免后台线程访问 tab.getProperties()
-        final byte[] preResolvedBytes;
-        try {
-            preResolvedBytes = resolveBytesForTab(tab);
-        } catch (java.io.IOException e) {
-            log.error("切换引擎前解析字节码失败: {}", previous.fullPath(), e);
-            return;
-        }
-        final DecompilerTypeEnum engine = effectiveEngineFor(preResolvedBytes, requestedEngine);
-        final Map<String, String> options = DecompilerOptions.forEngine(config, engine);
-        final Workspace workspace = resolveWorkspaceForTab(tab);
+        // FX 线程只采集引用, 归档读取和 DEX 转换放到后台.
+        byte[] cached = tab.getClassBytes();
+        Object node = tab.getProperties().get("fileTreeNode");
+        Workspace workspace = resolveWorkspaceForTab(tab);
 
         // 立即显示"反编译中"提示,提升用户反馈速度
         tab.setSourceReady(false);
@@ -604,17 +597,25 @@ public final class CodeOnlyWindow {
 
         Future<?> task = BackgroundTasks.run("CodeOnlySwitchEngine-" + previous.fullPath(), () -> {
             try {
+                var dex = ClassSourceService.usesDex(workspace, requestedEngine)
+                        ? workspace.dexInput(previous.fullPath()).orElse(null) : null;
+                byte[] preResolvedBytes = cached == null && dex == null && node instanceof FileTreeNode file
+                        ? file.resolveBytes() : cached;
+                var engine = dex != null ? requestedEngine
+                        : ClassSourceService.effectiveEngine(preResolvedBytes, requestedEngine);
+                var options = DecompilerOptions.forEngine(config, engine);
                 DecompilerContext context = DecompilerRunner.contextForWorkspace(workspace, options);
-                String source = DecompilerRunner.decompileWithTimeout(
+                var outcome = DecompilerRunner.run(
                         previous.fullPath(), preResolvedBytes, engine, context,
                         () -> !Thread.currentThread().isInterrupted()
-                                && isEngineSwitchCurrent(tab, requestId));
+                                && isEngineSwitchCurrent(tab, requestId), 30, true, false, dex);
+                String source = outcome.text();
                 // 任务已过期(用户切换到其他引擎),放弃本次结果
                 if (!isEngineSwitchCurrent(tab, requestId)) {
                     return;
                 }
                 // 反编译返回错误输出(超时/进程崩溃),恢复之前源码并弹窗提示
-                if (DecompilerRunner.isTransientFailureOutput(source)) {
+                if (outcome.isFailure()) {
                     log.error("副窗口切换反编译引擎失败: {} -> {}\n{}",
                             previous.fullPath(), engine, source);
                     Platform.runLater(() -> {
@@ -630,13 +631,14 @@ public final class CodeOnlyWindow {
                 CodeMetadata metadata = source != null && source.length() <= METADATA_SOURCE_THRESHOLD
                         ? OutlineParser.extractMetadata(source, preResolvedBytes)
                         : new CodeMetadata(Map.of());
-                OpenFile updated = new OpenFile(previous.className(), previous.fullPath(), source, engine);
+                OpenFile updated = new OpenFile(previous.className(), previous.fullPath(), source, outcome.engine());
                 // 回到 FX 线程更新 UI:替换源码面板内容
                 Platform.runLater(() -> {
                     if (!isEngineSwitchCurrent(tab, requestId)) {
                         return;
                     }
-                    updateCodeOnlyTab(tab, updated, preResolvedBytes, metadata, options);
+                    updateCodeOnlyTab(tab, updated, preResolvedBytes, metadata,
+                            engine.equals(outcome.engine()) ? options : Map.of());
                     installFallbackHandlers(tab, config, editorTheme);
                 });
             } catch (Exception e) {
@@ -657,19 +659,6 @@ public final class CodeOnlyWindow {
     private static boolean isEngineSwitchCurrent(CodeEditorTab tab, long requestId) {
         AtomicLong current = ACTIVE_ENGINE_REQUESTS.get(tab);
         return current != null && current.get() == requestId;
-    }
-
-    /** 在 FX 线程解析标签页的字节码(避免跨线程访问 tab.getProperties()) */
-    private static byte[] resolveBytesForTab(CodeEditorTab tab) throws java.io.IOException {
-        byte[] bytes = tab.getClassBytes();
-        if (bytes != null && bytes.length > 0) {
-            return bytes;
-        }
-        Object node = tab.getProperties().get("fileTreeNode");
-        if (node instanceof FileTreeNode fileTreeNode) {
-            return fileTreeNode.resolveBytes();
-        }
-        return null;
     }
 
     /** 在 FX 线程解析标签页的工作区(避免跨线程访问 tab.getProperties()) */
@@ -740,27 +729,6 @@ public final class CodeOnlyWindow {
         }
         return CommentExportDecorator.applyForClass(openFile.sourceCode(), openFile.fullPath(),
                 new CommentScope(context.workspaceHash(), context.optionsHash()));
-    }
-
-    private static DecompilerTypeEnum effectiveEngineFor(byte[] bytes,
-                                                         DecompilerTypeEnum requestedEngine) {
-        DecompilerTypeEnum resolved = DecompilerFactory.resolveAvailable(requestedEngine);
-        if (!"jd".equalsIgnoreCase(resolved.name())) {
-            return resolved;
-        }
-        int major = classMajorVersion(bytes);
-        if (major >= 65) {
-            return DecompilerFactory.findByName("vineflower")
-                    .orElse(DecompilerTypeEnum.BDEC);
-        }
-        return resolved;
-    }
-
-    private static int classMajorVersion(byte[] bytes) {
-        if (bytes == null || bytes.length < 8) {
-            return 0;
-        }
-        return ((bytes[6] & 0xFF) << 8) | (bytes[7] & 0xFF);
     }
 
     private static void showDecompileFailed(CodeEditorTab tab, String message) {
