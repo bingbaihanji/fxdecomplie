@@ -1,5 +1,6 @@
 package com.bingbaihanji.soka.ui.code;
 
+import com.bingbaihanji.soka.service.android.DexDisassembly;
 import com.bingbaihanji.soka.ui.theme.EditorFonts;
 import com.bingbaihanji.soka.ui.theme.VsCodeThemeLoader;
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
@@ -61,7 +62,7 @@ public class CodeContentDeck extends VBox {
     private final byte[] classBytes;
 
     // 仅 Android 工作区绑定原始指令读取器, 首次选择 Smali 时再读取.
-    private Callable<String> smaliReader;
+    private Callable<DexDisassembly.Listing> smaliReader;
     // 原生 DEX 打开时不等待转换, 仅访问 JVM 视图才读取 class.
     private Callable<byte[]> classReader;
 
@@ -136,7 +137,7 @@ public class CodeContentDeck extends VBox {
     }
 
     // Android 指令来自原始 DEX, 普通 class 则继续展示 JVM 助记符.
-    void bindAndroidReaders(Callable<String> reader, Callable<byte[]> bytecode) {
+    void bindAndroidReaders(Callable<DexDisassembly.Listing> reader, Callable<byte[]> bytecode) {
         smaliReader = reader;
         classReader = bytecode;
         buttons[TAB_SMALI].setText(I18nUtil.getString("tab.smali"));
@@ -360,9 +361,9 @@ public class CodeContentDeck extends VBox {
         return buttons[index];
     }
 
-    /** 跳转到本标签页的 JVM 指令. 连续点击时只保留最后一次请求. */
+    /** 跳转到本标签页的 Smali 或 JVM 指令. 连续点击时只保留最后一次请求. */
     public void showInstructions(String method, int start, int end) {
-        if (smaliReader != null || classBytes == null || classBytes.length == 0) {
+        if (smaliReader == null && (classBytes == null || classBytes.length == 0)) {
             return;
         }
         selectTab(TAB_SMALI);

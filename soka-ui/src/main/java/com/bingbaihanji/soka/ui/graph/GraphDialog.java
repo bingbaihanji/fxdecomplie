@@ -267,7 +267,7 @@ public class GraphDialog extends Dialog<Void> {
         render(dot, null, null);
     }
 
-    /** 展示可点击的 CFG, 即使源标签被关闭也保留本方法的 JVM 指令. */
+    /** 展示可点击的 CFG, 即使源标签被关闭也保留本方法的指令. */
     public void showCfg(CfgAnalyzer.Graph graph, Consumer<CfgAnalyzer.Range> navigate) {
         render(graph.dot(), graph, navigate);
     }
@@ -287,7 +287,8 @@ public class GraphDialog extends Dialog<Void> {
             try {
                 var parsed = DotGraphParser.parse(d);
                 currentGraphView = cfg == null ? DotGraphRenderer.create(parsed) : cfgView(parsed, cfg, navigate);
-                graphStatus = I18nUtil.getString(cfg == null ? "graph.view" : "cfg.hint");
+                graphStatus = I18nUtil.getString(cfg == null ? "graph.view"
+                        : cfg.dex() ? "cfg.smaliHint" : "cfg.hint");
                 contentStack.getChildren().setAll(currentGraphView);
                 viewToggle.setVisible(true);
                 viewToggle.setSelected(true);
@@ -323,7 +324,7 @@ public class GraphDialog extends Dialog<Void> {
             cfgCanvas = scroll.getContent();
             exportPng.setVisible(true);
         }
-        var header = new Label(I18nUtil.getString("tab.jvmInstructions"));
+        var header = new Label(I18nUtil.getString(graph.dex() ? "tab.smali" : "tab.jvmInstructions"));
         var details = new VBox(4, header, listing);
         VBox.setVgrow(listing, Priority.ALWAYS);
         var split = new SplitPane(canvas, details);

@@ -1,6 +1,7 @@
 package com.bingbaihanji.soka.controller;
 
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
+import com.bingbaihanji.soka.api.util.ClassNameUtil;
 import com.bingbaihanji.soka.decompiler.DecompilerFactory;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
@@ -10,6 +11,7 @@ import com.bingbaihanji.soka.service.task.BackgroundTasks;
 import com.bingbaihanji.soka.ui.code.CodeEditorTab;
 import com.bingbaihanji.soka.ui.code.CodeViewContext;
 import com.bingbaihanji.soka.ui.code.CodeViewPanel;
+import com.bingbaihanji.soka.ui.code.SmaliContentPanel;
 import com.bingbaihanji.soka.ui.graph.CfgAnalyzer;
 import com.bingbaihanji.soka.ui.graph.GraphDialog;
 import com.bingbaihanji.soka.ui.graph.GraphService;
@@ -209,62 +211,69 @@ public final class EngineController {
         var window = area.getScene() == null ? owner.stage() : area.getScene().getWindow();
         var dialog = new GraphDialog(window, I18nUtil.getString("context.cfg"));
         dialog.show();
-        if (context.workspace() != null && context.workspace().kind().isAndroid()) {
-            dialog.showMessage(I18nUtil.getString("cfg.jvmOnly"));
+        boolean dex = context.workspace() != null && context.workspace().kind().isAndroid();
+        var view = CodeViewPanel.forEditor(area);
+        var origin = new WeakReference<>(view);
+        var smali = dex && view != null && view.getDeck().getActivePanel() instanceof SmaliContentPanel p
+                && p.getCodeArea() == area ? p : null;
+        var raw = smali == null ? null : smali.methodAt(position.index());
+        if (smali != null && raw == null) {
+            dialog.showMessage(I18nUtil.getString("cfg.outside"));
             return;
         }
-        String source = area.getText();
-        var origin = new WeakReference<>(findPanel(area));
+        String source = raw == null ? area.getText() : null;
+        String unresolved = dex ? "cfg.dexUnresolved" : "cfg.unresolved";
         var work = BackgroundTasks.run("CFG", () -> {
             try {
-                var index = owner.searchController().awaitWorkspaceIndex(context.workspace());
-                if (index == WorkspaceIndex.EMPTY && context.workspaceIndex() != null) {
-                    index = context.workspaceIndex();
-                }
-                var target = JavaSymbolResolver.enclosingMethod(source, index, position.index() + 1,
-                        position.offset(), context.workspaceHash());
-                if (target == null || target.symbol() == null) {
-                    cfgMessage(dialog, target != null && target.local() == null ? "cfg.outside" : "cfg.unresolved");
-                    return;
-                }
-                var method = target.symbol();
-                byte[] bytes = owner.classBytesForContext(context);
-                boolean sameClass = bytes != null && bytes.length > 0
-                        && method.owner().equals(new ClassReader(bytes).getClassName());
-                // 外层页可能内联了成员类或匿名类. 不对外层的同名方法构图.
-                if (!sameClass) {
-                    bytes = index.getClassBytes(method.owner());
-                    if (bytes == null || !method.owner().equals(new ClassReader(bytes).getClassName())) {
-                        cfgMessage(dialog, "cfg.unresolved");
+                String ownerName = ClassNameUtil.normalizeInternalName(context.classInternalName());
+                JavaSymbolResolver.Symbol method;
+                var index = context.workspaceIndex();
+                if (raw != null) {
+                    method = new JavaSymbolResolver.Symbol(ownerName, raw.name(), raw.descriptor());
+                } else {
+                    var current = owner.searchController().awaitWorkspaceIndex(context.workspace());
+                    if (current != WorkspaceIndex.EMPTY || index == null) {
+                        index = current;
+                    }
+                    var target = JavaSymbolResolver.enclosingMethod(source, index, position.index() + 1,
+                            position.offset(), context.workspaceHash());
+                    if (target == null || target.symbol() == null) {
+                        cfgMessage(dialog, target != null && target.local() == null ? "cfg.outside" : unresolved);
                         return;
                     }
+                    method = target.symbol();
                 }
                 if (Thread.currentThread().isInterrupted()) {
                     return;
                 }
-                var graph = CfgAnalyzer.analyze(bytes, method.name(), method.descriptor());
-                String key = method.name() + graph.descriptor();
-                var request = new WeakReference<>(context);
-                Platform.runLater(() -> {
-                    if (!dialog.isShowing()) {
-                        return;
-                    }
-                    dialog.setTitle("CFG - " + method.owner().replace('/', '.') + "." + key);
-                    dialog.showCfg(graph, range -> {
-                        var panel = origin.get();
-                        // 原标签已关闭或已替换时, 仍可在图内查看 JVM 指令快照.
-                        if (sameClass && panel != null && panel.getScene() != null && request.get() != null
-                                && panel.getContextMenuContext() == request.get()) {
-                            panel.getDeck().showInstructions(key, range.start(), range.end());
+                boolean sameClass;
+                CfgAnalyzer.Graph graph;
+                if (dex) {
+                    sameClass = method.owner().equals(ownerName);
+                    graph = CfgAnalyzer.analyzeDex(context.workspace(), method.owner(), method.name(),
+                            method.descriptor());
+                } else {
+                    byte[] bytes = owner.classBytesForContext(context);
+                    sameClass = bytes != null && bytes.length > 0
+                            && method.owner().equals(new ClassReader(bytes).getClassName());
+                    // 外层页可能内联了成员类或匿名类. 不对外层的同名方法构图.
+                    if (!sameClass) {
+                        bytes = index.getClassBytes(method.owner());
+                        if (bytes == null || !method.owner().equals(new ClassReader(bytes).getClassName())) {
+                            cfgMessage(dialog, unresolved);
+                            return;
                         }
-                    });
-                });
+                    }
+                    graph = CfgAnalyzer.analyze(bytes, method.name(), method.descriptor());
+                }
+                String key = method.name() + graph.descriptor();
+                showCfgResult(dialog, graph, method.owner(), key, sameClass, origin, new WeakReference<>(context));
             } catch (CfgAnalyzer.UnavailableException e) {
                 cfgMessage(dialog, switch (e.problem()) {
                     case NO_CODE -> "cfg.noCode";
                     case TOO_LARGE -> "cfg.tooLarge";
                     case LEGACY_SUBROUTINE -> "cfg.legacy";
-                    default -> "cfg.unresolved";
+                    default -> unresolved;
                 });
             } catch (Exception ex) {
                 log.error("控制流图构建失败: {}", context.classInternalName(), ex);
@@ -274,14 +283,56 @@ public final class EngineController {
         dialog.setOnHidden(e -> BackgroundTasks.cancel(work));
     }
 
-    // 只从事件来源向上寻找标签, 不查询可能已经切换的当前窗口.
-    private static CodeViewPanel findPanel(CodeArea area) {
-        for (var parent = area.getParent(); parent != null; parent = parent.getParent()) {
-            if (parent instanceof CodeViewPanel panel) {
-                return panel;
+    // 图可以独立于标签存在, 不通过回调长期保留工作区和编辑器.
+    private void showCfgResult(GraphDialog dialog, CfgAnalyzer.Graph graph, String className, String key,
+                               boolean sameClass, WeakReference<CodeViewPanel> origin,
+                               WeakReference<CodeViewContext> request) {
+        Platform.runLater(() -> {
+            if (!dialog.isShowing()) {
+                return;
             }
+            dialog.setTitle("CFG - " + className.replace('/', '.') + "." + key);
+            dialog.showCfg(graph, range -> {
+                var panel = origin.get();
+                var context = request.get();
+                // 原标签已关闭或已替换时, 仍可在图内查看指令快照.
+                if (panel == null || panel.getScene() == null || context == null
+                        || panel.getContextMenuContext() != context) {
+                    return;
+                }
+                if (sameClass) {
+                    panel.getDeck().showInstructions(key, range.start(), range.end());
+                } else if (graph.dex()) {
+                    showNestedSmali(panel, context, className, key, range);
+                }
+            });
+        });
+    }
+
+    // 反编译源码可能内联匿名类. 在来源分屏打开真正拥有该方法的类, 不向外层类套用其行号.
+    private void showNestedSmali(CodeViewPanel panel, CodeViewContext context, String className, String key,
+                                 CfgAnalyzer.Range range) {
+        var workspace = context.workspace();
+        if (workspace.isClosed()) {
+            return;
         }
-        return null;
+        for (var parent = panel.getParent(); parent != null; parent = parent.getParent()) {
+            if (!(parent instanceof TabPane pane)) {
+                continue;
+            }
+            String path = className + ".class";
+            var node = workspace.findNodeByPath(path);
+            if (node != null && path.equals(node.getFullPath())) {
+                owner.classTabOpener().openClassAt(node, workspace, pane, context.openFile().engine(),
+                        owner.lineNumbersEnabled(), tab -> {
+                            if (tab.isSelected() && tab.getTabPane() == pane && !workspace.isClosed()
+                                    && path.equals(tab.getOpenFile().fullPath())) {
+                                tab.getCodeViewPanel().getDeck().showInstructions(key, range.start(), range.end());
+                            }
+                        });
+            }
+            return;
+        }
     }
 
     // 已关闭的弹窗不再更新.

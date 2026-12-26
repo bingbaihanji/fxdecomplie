@@ -1,5 +1,12 @@
 package com.bingbaihanji.soka.ui.graph;
 
+import com.bingbaihanji.soka.api.util.ClassNameUtil;
+import com.bingbaihanji.soka.bytecode.MethodFlow;
+import com.bingbaihanji.soka.bytecode.MethodFlow.Handler;
+import com.bingbaihanji.soka.bytecode.MethodFlow.Instruction;
+import com.bingbaihanji.soka.bytecode.MethodFlow.Target;
+import com.bingbaihanji.soka.model.workspace.Workspace;
+import com.bingbaihanji.soka.service.android.DexDisassembly;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.MethodVisitor;
@@ -15,6 +22,7 @@ import org.objectweb.asm.util.Printer;
 import org.objectweb.asm.util.Textifier;
 import org.objectweb.asm.util.TraceMethodVisitor;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.HashMap;
@@ -22,9 +30,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.StringJoiner;
+import java.util.Objects;
 
-/** 从真实 JVM 指令构建控制流图. 标签, 栈帧和调试信息不占用指令序号. */
+/** 从真实 JVM 或 DEX 指令构建控制流图. 标签, 栈帧和调试信息不占用指令序号. */
 public final class CfgAnalyzer {
     // 限制场景图规模, 超限时不返回缺边的局部图.
     private static final int MAX_BLOCKS = 200;
@@ -34,7 +42,13 @@ public final class CfgAnalyzer {
     public record Range(int start, int end) { }
 
     /** 图形与完整方法指令快照, 点击通过节点 ID 而不是显示文本定位. */
-    public record Graph(String descriptor, String dot, List<String> instructions, Map<String, Range> blocks) { }
+    public record Graph(String descriptor, String dot, List<String> instructions, Map<String, Range> blocks,
+                        boolean dex) {
+        /** 保留原 JVM 图构造入口. */
+        public Graph(String descriptor, String dot, List<String> instructions, Map<String, Range> blocks) {
+            this(descriptor, dot, instructions, blocks, false);
+        }
+    }
 
     /** 区分不适用的输入与真正的字节码解析错误. */
     public enum Problem { NOT_FOUND, NO_CODE, TOO_LARGE, LEGACY_SUBROUTINE }
@@ -99,10 +113,15 @@ public final class CfgAnalyzer {
         if (method == null) {
             throw new UnavailableException(Problem.NOT_FOUND);
         }
-        if (method.instructions.size() == 0) {
-            throw new UnavailableException(Problem.NO_CODE);
-        }
-        return build(reader.getClassName(), method);
+        return build(reader.getClassName(), method.name, jvmFlow(method), false);
+    }
+
+    /** 从工作区选中的原始 DEX 构图, 不依赖 JVM 转换结果. */
+    public static Graph analyzeDex(Workspace workspace, String owner, String name, String descriptor)
+            throws IOException {
+        var flow = DexDisassembly.method(workspace, owner, name, actual -> matches(descriptor, actual))
+                .orElseThrow(() -> new UnavailableException(Problem.NOT_FOUND));
+        return build(ClassNameUtil.normalizeInternalName(owner), name, flow, true);
     }
 
     // 单 class 缺少依赖时, 仅对 javac 未绑定的引用类型按简单名核对, 仍要求候选唯一.
@@ -144,7 +163,7 @@ public final class CfgAnalyzer {
     }
 
     // 标签统一映射到下一条可执行指令. 方法末尾的标签只作为区间上界.
-    private static Graph build(String owner, MethodNode method) {
+    private static MethodFlow jvmFlow(MethodNode method) {
         var labels = new HashMap<LabelNode, Integer>();
         var code = new ArrayList<AbstractInsnNode>();
         for (var insn : method.instructions) {
@@ -154,32 +173,55 @@ public final class CfgAnalyzer {
                 code.add(insn);
             }
         }
-        var leaders = new BitSet();
-        leaders.set(0);
-        leaders.set(code.size());
+        var handlers = new ArrayList<Handler>();
         for (var handler : method.tryCatchBlocks) {
-            leaders.set(labels.get(handler.start));
-            leaders.set(labels.get(handler.end));
-            leaders.set(labels.get(handler.handler));
+            handlers.add(new Handler(labels.get(handler.start), labels.get(handler.end),
+                    labels.get(handler.handler), handler.type));
         }
+        var transfers = new HashMap<Integer, List<Target>>();
         for (int i = 0; i < code.size(); i++) {
             var insn = code.get(i);
             if (insn.getOpcode() == Opcodes.JSR || insn.getOpcode() == Opcodes.RET) {
                 throw new UnavailableException(Problem.LEGACY_SUBROUTINE);
             }
             if (insn instanceof JumpInsnNode jump) {
-                leaders.set(labels.get(jump.label));
+                transfers.put(i, MethodFlow.jump(i, labels.get(jump.label), jump.getOpcode() != Opcodes.GOTO));
             } else if (insn instanceof TableSwitchInsnNode table) {
-                leaders.set(labels.get(table.dflt));
-                table.labels.forEach(label -> leaders.set(labels.get(label)));
+                transfers.put(i, MethodFlow.cases(table.labels.size(), j -> table.min + j,
+                        j -> labels.get(table.labels.get(j)), labels.get(table.dflt)));
             } else if (insn instanceof LookupSwitchInsnNode lookup) {
-                leaders.set(labels.get(lookup.dflt));
-                lookup.labels.forEach(label -> leaders.set(labels.get(label)));
-            } else if (!terminal(insn)) {
-                continue;
+                transfers.put(i, MethodFlow.cases(lookup.labels.size(), lookup.keys::get,
+                        j -> labels.get(lookup.labels.get(j)), labels.get(lookup.dflt)));
+            } else if (terminal(insn)) {
+                transfers.put(i, List.of());
             }
-            leaders.set(i + 1);
         }
+        return new MethodFlow(method.desc, instructions(code, labels), transfers, handlers);
+    }
+
+    // 两种指令集共享基本块划分和边生成. 方法末尾只允许作为保护范围上界.
+    private static Graph build(String owner, String name, MethodFlow flow, boolean dex) {
+        var code = flow.instructions();
+        if (code.isEmpty()) {
+            throw new UnavailableException(Problem.NO_CODE);
+        }
+        var leaders = new BitSet();
+        leaders.set(0);
+        leaders.set(code.size());
+        for (var handler : flow.handlers()) {
+            if (handler.start() >= handler.end() || handler.end() > code.size()) {
+                throw new IllegalArgumentException("Invalid exception range");
+            }
+            leaders.set(handler.start());
+            leaders.set(handler.end());
+            leaders.set(Objects.checkIndex(handler.handler(), code.size()));
+        }
+        flow.transfers().forEach((i, targets) -> {
+            leaders.set(i + 1);
+            for (var target : targets) {
+                leaders.set(Objects.checkIndex(target.index(), code.size()));
+            }
+        });
         if (leaders.cardinality() > MAX_BLOCKS + 1) {
             throw new UnavailableException(Problem.TOO_LARGE);
         }
@@ -190,12 +232,16 @@ public final class CfgAnalyzer {
             ids.put(start, id);
             blocks.put(id, new Range(start, leaders.nextSetBit(start + 1)));
         }
-        var dot = new StringBuilder("digraph \"").append(escape(owner + "." + method.name + method.desc))
+        var dot = new StringBuilder("digraph \"").append(escape(owner + "." + name + flow.descriptor()))
                 .append("\" {\n  rankdir=TB;\n  bgcolor=\"#1e1e1e\";\n")
                 .append("  node [shape=box,style=filled,fontname=\"Consolas\"];\n");
-        blocks.forEach((id, range) -> node(dot, id, range, code));
-        edges(dot, method, blocks, code, labels, ids);
-        return new Graph(method.desc, dot.append("}\n").toString(), instructions(code, labels), Map.copyOf(blocks));
+        blocks.forEach((id, range) -> node(dot, id, range, flow));
+        edges(dot, flow, blocks, ids);
+        var lines = new ArrayList<String>(code.size());
+        for (var instruction : code) {
+            lines.add(lines.size() + ": " + instruction.text());
+        }
+        return new Graph(flow.descriptor(), dot.append("}\n").toString(), List.copyOf(lines), Map.copyOf(blocks), dex);
     }
 
     // 正常返回和显式抛出均无顺序后继, 抛出仍可由异常处理器捕获.
@@ -205,9 +251,11 @@ public final class CfgAnalyzer {
     }
 
     // 图中仅预览首尾指令, 入口和出口可能属于同一个基本块.
-    private static void node(StringBuilder dot, String id, Range range, List<AbstractInsnNode> code) {
+    private static void node(StringBuilder dot, String id, Range range, MethodFlow flow) {
+        var code = flow.instructions();
         boolean entry = range.start() == 0;
-        boolean exit = terminal(code.get(range.end() - 1));
+        var targets = flow.transfers().get(range.end() - 1);
+        boolean exit = targets != null && targets.isEmpty();
         String fill = entry ? "#17543d" : exit ? "#702f3b" : "#24384d";
         dot.append("  ").append(id).append(" [fillcolor=\"").append(fill)
                 .append("\",fontcolor=\"#f1f5f9\",label=\"").append(id);
@@ -215,49 +263,40 @@ public final class CfgAnalyzer {
             dot.append("  ENTRY");
         }
         if (exit) {
-            dot.append(code.get(range.end() - 1).getOpcode() == Opcodes.ATHROW ? "  THROW" : "  RETURN");
+            String opcode = code.get(range.end() - 1).opcode();
+            dot.append("athrow".equals(opcode) || "throw".equals(opcode) ? "  THROW" : "  RETURN");
         }
         for (int i = range.start(); i < range.end(); i++) {
             if (i == range.start() + 2 && range.end() - i > 2) {
                 dot.append("\\n...");
                 i = range.end() - 1;
             }
-            dot.append("\\n").append(i).append(": ")
-                    .append(Printer.OPCODES[code.get(i).getOpcode()].toLowerCase(Locale.ROOT));
+            dot.append("\\n").append(i).append(": ").append(code.get(i).opcode());
         }
         dot.append("\"];\n");
     }
 
     // 普通边按块末指令建立, 异常边严格遵循异常表的 [start,end) 范围.
-    private static void edges(StringBuilder dot, MethodNode method, Map<String, Range> blocks,
-                              List<AbstractInsnNode> code, Map<LabelNode, Integer> labels, Map<Integer, String> ids) {
+    private static void edges(StringBuilder dot, MethodFlow flow, Map<String, Range> blocks, Map<Integer, String> ids) {
         int count = 0;
         for (var block : blocks.entrySet()) {
             Range range = block.getValue();
-            var last = code.get(range.end() - 1);
             String from = block.getKey();
-            String next = ids.get(range.end());
-            if (last instanceof JumpInsnNode jump) {
-                boolean conditional = last.getOpcode() != Opcodes.GOTO;
-                edge(dot, from, ids.get(labels.get(jump.label)), conditional ? "true" : "", false);
-                count++;
-                if (conditional) {
-                    edge(dot, from, next, "false", false);
+            var targets = flow.transfers().get(range.end() - 1);
+            if (targets != null) {
+                for (var target : targets) {
+                    edge(dot, from, ids.get(target.index()), target.label(), false);
                     count++;
                 }
-            } else if (last instanceof TableSwitchInsnNode table) {
-                count += cases(dot, from, table.labels, table.dflt, i -> table.min + i, labels, ids);
-            } else if (last instanceof LookupSwitchInsnNode lookup) {
-                count += cases(dot, from, lookup.labels, lookup.dflt, lookup.keys::get, labels, ids);
-            } else if (!terminal(last) && next != null) {
-                edge(dot, from, next, "", false);
+            } else if (ids.containsKey(range.end())) {
+                edge(dot, from, ids.get(range.end()), "", false);
                 count++;
             }
-            for (var handler : method.tryCatchBlocks) {
-                if (range.start() >= labels.get(handler.start) && range.start() < labels.get(handler.end)) {
-                    String type = handler.type == null ? "any"
-                            : handler.type.substring(handler.type.lastIndexOf('/') + 1);
-                    edge(dot, from, ids.get(labels.get(handler.handler)), type, true);
+            for (var handler : flow.handlers()) {
+                if (range.start() >= handler.start() && range.start() < handler.end()) {
+                    String type = handler.type() == null ? "any"
+                            : handler.type().substring(handler.type().lastIndexOf('/') + 1);
+                    edge(dot, from, ids.get(handler.handler()), type, true);
                     if (++count > MAX_EDGES) {
                         throw new UnavailableException(Problem.TOO_LARGE);
                     }
@@ -267,24 +306,6 @@ public final class CfgAnalyzer {
                 throw new UnavailableException(Problem.TOO_LARGE);
             }
         }
-    }
-
-    // 合并指向同一目标的 case, 保留具体键值和 default 标签.
-    private static int cases(StringBuilder dot, String from, List<LabelNode> targets, LabelNode fallback,
-                             java.util.function.IntUnaryOperator key, Map<LabelNode, Integer> labels,
-                             Map<Integer, String> ids) {
-        var groups = new LinkedHashMap<LabelNode, StringJoiner>();
-        for (int i = 0; i < targets.size(); i++) {
-            groups.computeIfAbsent(targets.get(i), k -> new StringJoiner(", ", "case ", ""))
-                    .add(Integer.toString(key.applyAsInt(i)));
-        }
-        if (groups.containsKey(fallback)) {
-            groups.get(fallback).add("default");
-        } else {
-            groups.put(fallback, new StringJoiner(", ").add("default"));
-        }
-        groups.forEach((target, text) -> edge(dot, from, ids.get(labels.get(target)), text.toString(), false));
-        return groups.size();
     }
 
     // DOT 导出和 JavaFX 视图共用边颜色.
@@ -308,8 +329,8 @@ public final class CfgAnalyzer {
     }
 
     // 保留 JVM 操作数, 跳转目标使用与图中一致的指令序号而非 ASM 标签序号.
-    private static List<String> instructions(List<AbstractInsnNode> code, Map<LabelNode, Integer> labels) {
-        var result = new ArrayList<String>(code.size());
+    private static List<Instruction> instructions(List<AbstractInsnNode> code, Map<LabelNode, Integer> labels) {
+        var result = new ArrayList<Instruction>(code.size());
         var printer = new Textifier();
         var trace = new TraceMethodVisitor(printer);
         for (var insn : code) {
@@ -323,7 +344,8 @@ public final class CfgAnalyzer {
                 text = String.join("", printer.getText().stream().map(Object::toString).toList()).strip();
                 printer.getText().clear();
             }
-            result.add(result.size() + ": " + text.replace('\n', ' ').replace('\r', ' '));
+            String opcode = Printer.OPCODES[insn.getOpcode()].toLowerCase(Locale.ROOT);
+            result.add(new Instruction(opcode, text.replace('\n', ' ').replace('\r', ' ')));
         }
         return List.copyOf(result);
     }

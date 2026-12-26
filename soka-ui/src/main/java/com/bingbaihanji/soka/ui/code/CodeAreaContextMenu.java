@@ -119,8 +119,7 @@ public class CodeAreaContextMenu extends ContextMenu {
         inheritanceGraphItem.setDisable(!hasClassContext);
         umlDiagramItem.setDisable(!hasClassContext);
         methodGraphItem.setDisable(!hasClassContext);
-        controlFlowGraphItem.setDisable(!hasClassContext || codeArea == null
-                || context.workspace() != null && context.workspace().kind().isAndroid());
+        controlFlowGraphItem.setDisable(!hasClassContext || codeArea == null);
         addCommentItem.setDisable(codeArea == null);
     }
 

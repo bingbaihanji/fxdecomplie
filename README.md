@@ -156,6 +156,7 @@ soka-plugin  ←  soka-api  ←  soka-core  ←  soka-ui
 - 源码导航可以直接用 DEX 的类、方法、字段签名解析声明。仅供 javac 分析的声明头不作为 class 输出。调用指令分析、桥接委托等仍需转换后的字节码。
 - APK 信息页可打开 Application、主 Activity 和组件。解码后的清单、布局、导航图中，使用 Ctrl+点击或 Ctrl+B 跳转到组件、Fragment 和自定义 View；`activity-alias` 跳到 `targetActivity`。`get_android_info` 保留组件 `name`，另返回清单声明名 `declaredName` 和存在时的 `classPath`。
 - Android 标签的 **Smali** 直接从原始 DEX 按类反汇编，不由 JVM 指令模拟。普通 class 的同一标签为 **JVM 指令**。MCP 可用 `get_class_bytecode(format="smali")` 分页读取原始指令，不要求 class 转换成功；`method` 过滤仅支持 `asm`。
+- 在 Android 源码或 **Smali** 的方法内右键选择 **查看控制流图 (CFG)**。构图直接使用原始 DEX 的跳转指令、switch 表和异常表，不依赖 class 转换。点击基本块会选中相应的 Smali 指令，光标停在块入口。图中数字是方法内从 0 开始的指令序号，不是字节偏移。源码无法唯一匹配重载时，可直接在 Smali 中选择目标方法。
 - `ApkManifestDecoder` 由可选 JADX 插件提供。默认方法 `decodeXml` 允许扩展解码 `res/**/*.xml`；不支持时可查看原始二进制。MCP 的 `get_resource` 可传 `decodeXml: true`。这不等于完整解析 `resources.arsc` 或支持全部资源引用跳转。
 
 ### 线程模型

@@ -201,25 +201,15 @@ public final class DexClassProvider implements AutoCloseable {
     /** 从原始 DEX 只解析所选类, 不依赖 dex2jar 转换是否成功. */
     public String readSmali(String internalName) throws IOException {
         String name = ClassNameUtil.normalizeInternalName(internalName);
-        DexSource source = classSources.get(name);
-        if (closed || source == null) {
+        var input = inputFor(name);
+        if (input == null) {
             throw new IOException("DEX 类不可用: " + name);
         }
+        var node = DexDisassembly.readClass(input, name);
         try {
-            DexFileReader reader = new DexFileReader(source.readVerified());
-            String descriptor = "L" + name + ";";
-            int index = reader.getClassNames().indexOf(descriptor);
-            if (closed || index < 0 || Thread.currentThread().isInterrupted()) {
-                throw new IOException("DEX 类不可用: " + name);
-            }
-            DexFileNode file = new DexFileNode();
-            reader.accept(file, index, 0);
-            if (file.clzs.size() != 1 || !descriptor.equals(file.clzs.getFirst().className)) {
-                throw new IOException("DEX 类名不匹配: " + name);
-            }
             StringWriter text = new StringWriter();
             try (BufferedWriter out = new BufferedWriter(text)) {
-                new BaksmaliDumper().baksmaliClass(file.clzs.getFirst(), out);
+                new BaksmaliDumper().baksmaliClass(node, out);
             }
             return text.toString();
         } catch (RuntimeException e) {
@@ -329,7 +319,8 @@ public final class DexClassProvider implements AutoCloseable {
         }
     }
 
-    private static String internalName(String descriptor) {
+    // 将 DEX 类描述符转换为工作区内部名.
+    static String internalName(String descriptor) {
         if (descriptor == null || descriptor.isBlank()) {
             return "";
         }

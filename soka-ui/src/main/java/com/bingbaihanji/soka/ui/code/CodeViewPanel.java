@@ -1,5 +1,6 @@
 package com.bingbaihanji.soka.ui.code;
 
+import com.bingbaihanji.soka.service.android.DexDisassembly;
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
 import com.bingbaihanji.soka.ui.CodeLinkHandler;
 import javafx.scene.control.CheckBox;
@@ -150,10 +151,21 @@ public class CodeViewPanel extends VBox {
             var workspace = ctx.workspace();
             String path = ctx.classInternalName();
             var node = ctx.node();
-            deck.bindAndroidReaders(() -> workspace.readSmali(path), node == null ? null : node::resolveBytes);
+            deck.bindAndroidReaders(() -> DexDisassembly.listing(workspace, path),
+                    node == null ? null : node::resolveBytes);
         }
         contextMenuHandler = handler;
         installContextMenuOnCurrentSource();
+    }
+
+    /** 只从事件来源向上寻找标签, 不查询可能已经切换的当前窗口. */
+    public static CodeViewPanel forEditor(javafx.scene.Node editor) {
+        for (var parent = editor.getParent(); parent != null; parent = parent.getParent()) {
+            if (parent instanceof CodeViewPanel panel) {
+                return panel;
+            }
+        }
+        return null;
     }
 
     /** @return 当前源码右键菜单上下文,供标签复制/迁移时复用 */
