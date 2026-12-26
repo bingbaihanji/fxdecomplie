@@ -1,13 +1,14 @@
 package com.bingbaihanji.soka.service.search;
 
-import com.bingbaihanji.soka.bytecode.ClassFileMetadata;
-import com.bingbaihanji.soka.bytecode.ClassFileParser;
+import com.bingbaihanji.soka.model.search.UsageResult.Member;
+import com.bingbaihanji.soka.model.search.UsageResult.Site;
 import com.bingbaihanji.soka.model.workspace.ClassIndexEntry;
 import com.bingbaihanji.soka.model.search.UsageResult;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.soka.service.navigation.JavaSymbolResolver.Symbol;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.FieldVisitor;
 import org.objectweb.asm.Handle;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
@@ -16,7 +17,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -69,12 +71,11 @@ public final class UsageSearchService {
             return List.of();
         }
         List<UsageResult> results = new ArrayList<>();
-        Set<String> seen = new LinkedHashSet<>();
         for (ClassIndexEntry cls : index.classes()) {
             if (Thread.currentThread().isInterrupted()) {
                 break;
             }
-            scanClass(cls, target, results, seen);
+            scanClass(cls, target, results, index);
         }
         return results;
     }
@@ -124,220 +125,197 @@ public final class UsageSearchService {
         return List.copyOf(sites);
     }
 
-    /**
-     * 对单个类进行 ASM 字节码扫描,查找目标引用
-     *
-     * @param cls     工作区索引中的类条目
-     * @param target  解析后的搜索目标(类名 + 可选成员名)
-     * @param results 累积的匹配结果列表
-     * @param seen    已见键集合,用于去重
-     */
-    private static void scanClass(ClassIndexEntry cls, Target target,
-                                  List<UsageResult> results, Set<String> seen) {
+    // 一次 ASM 扫描同时收集声明和指令, 不按行号合并不同的调用点.
+    private static void scanClass(ClassIndexEntry cls, Target target, List<UsageResult> results, WorkspaceIndex index) {
         byte[] bytes = cls.readBytes();
         if (bytes == null) {
             return;
         }
-        if (target.memberPart() == null) {
-            addClassHeaderUsages(cls, target, results, seen, bytes);
-        }
         try {
-            ClassReader reader = new ClassReader(bytes);
+            var reader = new ClassReader(bytes);
+            String owner = reader.getClassName();
             reader.accept(new ClassVisitor(Opcodes.ASM9) {
+                // 无行号的签名引用直接定位声明.
+                private void header(String name, String desc, UsageResult.UsageType kind, String text) {
+                    var site = new Site(new Member(owner, name, desc), null, 0, 0, 0);
+                    results.add(new UsageResult(cls.fullPath(), 1, kind, text, site));
+                }
 
                 @Override
                 public void visit(int version, int access, String name, String signature,
                                   String superName, String[] interfaces) {
                     if (matchesClass(target, superName)) {
-                        add(results, seen, cls.fullPath(), 1,
-                                UsageResult.UsageType.CLASS_REFERENCE,
-                                "extends " + superName);
+                        header("", "", UsageResult.UsageType.CLASS_REFERENCE, "extends " + superName);
                     }
-                    if (interfaces != null) {
-                        for (String iface : interfaces) {
-                            if (matchesClass(target, iface)) {
-                                add(results, seen, cls.fullPath(), 1,
-                                        UsageResult.UsageType.CLASS_REFERENCE,
-                                        "implements " + iface);
-                            }
+                    for (String iface : interfaces) {
+                        if (matchesClass(target, iface)) {
+                            String keyword = (access & Opcodes.ACC_INTERFACE) != 0 ? "extends " : "implements ";
+                            header("", "", UsageResult.UsageType.CLASS_REFERENCE, keyword + iface);
                         }
                     }
-                    super.visit(version, access, name, signature, superName, interfaces);
                 }
 
                 @Override
-                public MethodVisitor visitMethod(int access, String name, String descriptor,
-                                                 String signature, String[] exceptions) {
-                    return new MethodVisitor(Opcodes.ASM9) {
+                public FieldVisitor visitField(int access, String name, String desc, String signature, Object value) {
+                    if (matchesDescriptor(target, desc)) {
+                        header(name, desc, UsageResult.UsageType.FIELD_ACCESS, "field " + name + " " + desc);
+                    }
+                    return null;
+                }
 
-                        private int currentLine = 1;
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String desc,
+                                                 String signature, String[] exceptions) {
+                    if (matchesDescriptor(target, desc)) {
+                        header(name, desc, UsageResult.UsageType.METHOD_CALL, "method " + name + desc);
+                    }
+                    return new MethodVisitor(Opcodes.ASM9) {
+                        private final Member caller = new Member(owner, name, desc);
+                        private final int first = results.size();
+                        private final HashMap<Member, Integer> counts = new HashMap<>();
+                        private int line;
 
                         @Override
-                        public void visitLineNumber(int line, org.objectweb.asm.Label start) {
-                            currentLine = Math.max(1, line);
-                            super.visitLineNumber(line, start);
+                        public void visitLineNumber(int number, org.objectweb.asm.Label start) {
+                            line = number;
+                        }
+
+                        // 引用可见的继承成员时, 常量池中的接收类型并不一定声明了成员.
+                        private void record(String receiver, String member, String descriptor,
+                                            UsageResult.UsageType kind, String instruction) {
+                            if (target.memberPart() != null && (!target.memberPart().equals(member)
+                                    || target.descriptor() != null && !target.descriptor().equals(descriptor))) {
+                                return;
+                            }
+                            if (target.memberPart() == null && !target.matchesOwner(receiver)) {
+                                return;
+                            }
+                            String declaration = receiver;
+                            if (!member.isEmpty() && !member.startsWith("<")) {
+                                declaration = declaringOwner(index, receiver, member, descriptor);
+                            }
+                            if (!target.matchesOwner(receiver)
+                                    && (target.memberPart() == null || !target.matchesOwner(declaration))) {
+                                return;
+                            }
+                            // 只为真正命中的指令拼接显示文本, 避免扫描大型归档时逐条分配字符串.
+                            String text = instruction;
+                            if (!member.isEmpty()) {
+                                String separator = descriptor.startsWith("(") ? "" : " ";
+                                text += " " + receiver + "." + member + separator + descriptor;
+                            }
+                            var ref = new Member(declaration, member, descriptor);
+                            var site = new Site(caller, ref, line, counts.merge(ref, 1, Integer::sum) - 1, 0);
+                            results.add(new UsageResult(cls.fullPath(), line, kind, text, site));
+                        }
+
+                        @Override
+                        public void visitEnd() {
+                            // 记录总数用于检测反编译器折叠或展开表达式, 避免序号错位.
+                            for (int i = first; i < results.size(); i++) {
+                                var hit = results.get(i);
+                                var site = hit.site();
+                                int count = counts.get(site.reference());
+                                var completed = new Site(caller, site.reference(), site.bytecodeLine(),
+                                        site.occurrence(), count);
+                                results.set(i, new UsageResult(hit.sourcePath(), hit.lineNumber(), hit.type(),
+                                        hit.displayText(), completed));
+                            }
                         }
 
                         @Override
                         public void visitTypeInsn(int opcode, String type) {
-                            if (matchesClass(target, type)) {
-                                add(results, seen, cls.fullPath(), currentLine,
-                                        UsageResult.UsageType.CLASS_REFERENCE,
+                            String element = type.startsWith("[") ? elementInternalName(Type.getType(type)) : type;
+                            if (matchesClass(target, element)) {
+                                record(element, "", "", UsageResult.UsageType.CLASS_REFERENCE,
                                         opcodeName(opcode) + " " + type);
                             }
-                            super.visitTypeInsn(opcode, type);
                         }
 
                         @Override
-                        public void visitFieldInsn(int opcode, String owner,
-                                                   String name, String descriptor) {
-                            if (matchesReference(target, owner, name, descriptor)) {
-                                add(results, seen, cls.fullPath(), currentLine,
-                                        UsageResult.UsageType.FIELD_ACCESS,
-                                        opcodeName(opcode) + " " + owner + "." + name + " " + descriptor);
-                            }
-                            super.visitFieldInsn(opcode, owner, name, descriptor);
+                        public void visitFieldInsn(int opcode, String receiver, String field, String descriptor) {
+                            record(receiver, field, descriptor, UsageResult.UsageType.FIELD_ACCESS,
+                                    opcodeName(opcode));
                         }
 
                         @Override
-                        public void visitMethodInsn(int opcode, String owner,
-                                                    String name, String descriptor,
+                        public void visitMethodInsn(int opcode, String receiver, String method, String descriptor,
                                                     boolean isInterface) {
-                            if (matchesReference(target, owner, name, descriptor)) {
-                                add(results, seen, cls.fullPath(), currentLine,
-                                        UsageResult.UsageType.METHOD_CALL,
-                                        opcodeName(opcode) + " " + owner + "." + name + descriptor);
-                            }
-                            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                            record(receiver, method, descriptor, UsageResult.UsageType.METHOD_CALL,
+                                    opcodeName(opcode));
                         }
 
                         @Override
                         public void visitLdcInsn(Object value) {
                             if (value instanceof Type type) {
-                                addIfTypeMatches(cls, target, results, seen, currentLine, type);
+                                String element = elementInternalName(type);
+                                if (matchesClass(target, element)) {
+                                    record(element, "", "", UsageResult.UsageType.CLASS_REFERENCE, "class " + element);
+                                }
+                            } else if (value instanceof Handle handle) {
+                                boolean field = handle.getTag() <= Opcodes.H_PUTSTATIC;
+                                record(handle.getOwner(), handle.getName(), handle.getDesc(),
+                                        field ? UsageResult.UsageType.FIELD_ACCESS : UsageResult.UsageType.METHOD_CALL,
+                                        "handle");
                             }
-                            super.visitLdcInsn(value);
                         }
 
                         @Override
                         public void visitMultiANewArrayInsn(String descriptor, int numDimensions) {
-                            Type type = Type.getType(descriptor);
-                            addIfTypeMatches(cls, target, results, seen, currentLine, type);
-                            super.visitMultiANewArrayInsn(descriptor, numDimensions);
+                            visitLdcInsn(Type.getType(descriptor));
                         }
 
                         @Override
-                        public void visitInvokeDynamicInsn(String name, String descriptor,
-                                                           Handle bootstrapMethodHandle,
-                                                           Object... bootstrapMethodArguments) {
-                            scanHandle(cls, target, results, seen, currentLine,
-                                    bootstrapMethodHandle);
-                            for (Object arg : bootstrapMethodArguments) {
-                                if (arg instanceof Handle handle) {
-                                    scanHandle(cls, target, results, seen, currentLine, handle);
-                                } else if (arg instanceof Type type) {
-                                    addIfTypeMatches(cls, target, results, seen, currentLine, type);
-                                }
+                        public void visitInvokeDynamicInsn(String method, String descriptor, Handle bootstrap,
+                                                           Object... arguments) {
+                            visitLdcInsn(bootstrap);
+                            for (Object arg : arguments) {
+                                visitLdcInsn(arg);
                             }
-                            super.visitInvokeDynamicInsn(name, descriptor,
-                                    bootstrapMethodHandle, bootstrapMethodArguments);
                         }
                     };
                 }
             }, ClassReader.SKIP_FRAMES);
-        } catch (Exception e) {
-            log.debug("ASM 扫描类体失败: {}", cls.fullPath(), e);
+        } catch (RuntimeException ex) {
+            log.debug("ASM 扫描类体失败: {}", cls.fullPath(), ex);
         }
     }
 
-    /**
-     * 扫描类文件头信息(超类 接口 字段/方法描述符),补充 ASM visitor 无法覆盖的引用
-     *
-     * @param cls     工作区索引中的类条目
-     * @param target  解析后的搜索目标
-     * @param results 累积的匹配结果列表
-     * @param seen    已见键集合,用于去重
-     * @param bytes   类文件的原始字节数组
-     */
-    private static void addClassHeaderUsages(ClassIndexEntry cls, Target target,
-                                             List<UsageResult> results, Set<String> seen,
-                                             byte[] bytes) {
-        ClassFileParser.tryParse(bytes).ifPresent(metadata -> {
-            if (matchesClass(target, metadata.superName())) {
-                add(results, seen, cls.fullPath(), 1,
-                        UsageResult.UsageType.CLASS_REFERENCE,
-                        "extends " + metadata.superName());
+    // 优先查找类链, 接口存在多个独立声明时保留原始 owner. 循环继承不能阻塞搜索.
+    private static String declaringOwner(WorkspaceIndex index, String receiver, String name, String desc) {
+        var visited = new HashSet<String>();
+        var interfaces = new ArrayList<String>();
+        var entry = index.findClass(receiver);
+        while (entry != null && visited.add(entry.internalName())) {
+            if (declares(entry, name, desc)) {
+                return entry.internalName();
             }
-            for (String iface : metadata.interfaces()) {
-                if (matchesClass(target, iface)) {
-                    add(results, seen, cls.fullPath(), 1,
-                            UsageResult.UsageType.CLASS_REFERENCE,
-                            "implements " + iface);
+            interfaces.addAll(entry.interfaces());
+            entry = entry.superName() == null ? null : index.findClass(entry.superName());
+        }
+        String found = null;
+        for (int i = 0; i < interfaces.size(); i++) {
+            String iface = interfaces.get(i);
+            if (!visited.add(iface)) {
+                continue;
+            }
+            entry = index.findClass(iface);
+            if (entry != null && declares(entry, name, desc)) {
+                if (found != null) {
+                    return receiver;
                 }
+                found = iface;
+            } else if (entry != null) {
+                interfaces.addAll(entry.interfaces());
             }
-            for (ClassFileMetadata.MemberInfo field : metadata.fields()) {
-                if (matchesDescriptor(target, field.descriptor())) {
-                    add(results, seen, cls.fullPath(), 1,
-                            UsageResult.UsageType.FIELD_ACCESS,
-                            "field " + field.name() + " " + field.descriptor());
-                }
-            }
-            for (ClassFileMetadata.MemberInfo method : metadata.methods()) {
-                if (matchesDescriptor(target, method.descriptor())) {
-                    add(results, seen, cls.fullPath(), 1,
-                            UsageResult.UsageType.METHOD_CALL,
-                            "method " + method.name() + method.descriptor());
-                }
-            }
-        });
+        }
+        return found == null ? receiver : found;
     }
 
-    /**
-     * 扫描 invokedynamic 中的 Bootstrap Method Handle,检查其所有者类/成员是否匹配目标
-     *
-     * @param cls         当前扫描的类条目
-     * @param target      解析后的搜索目标
-     * @param results     累积的匹配结果列表
-     * @param seen        已见键集合,用于去重
-     * @param currentLine 当前字节码行号
-     * @param handle      invokedynamic 的 Bootstrap Method Handle
-     */
-    private static void scanHandle(ClassIndexEntry cls, Target target,
-                                   List<UsageResult> results, Set<String> seen,
-                                   int currentLine, Handle handle) {
-        if (handle == null) {
-            return;
-        }
-        UsageResult.UsageType type = handle.getTag() >= Opcodes.H_GETFIELD
-                && handle.getTag() <= Opcodes.H_PUTSTATIC
-                ? UsageResult.UsageType.FIELD_ACCESS
-                : UsageResult.UsageType.METHOD_CALL;
-        if (matchesReference(target, handle.getOwner(), handle.getName(), handle.getDesc())) {
-            add(results, seen, cls.fullPath(), currentLine, type,
-                    "handle " + handle.getOwner() + "." + handle.getName()
-                            + handle.getDesc());
-        }
-    }
-
-    /**
-     * 检查 ASM Type 是否匹配目标类,若匹配则添加到结果列表
-     *
-     * @param cls         当前扫描的类条目
-     * @param target      解析后的搜索目标
-     * @param results     累积的匹配结果列表
-     * @param seen        已见键集合,用于去重
-     * @param currentLine 当前字节码行号
-     * @param type        ASM Type 实例(来自 LDC 或 multianewarray 指令)
-     */
-    private static void addIfTypeMatches(ClassIndexEntry cls, Target target,
-                                         List<UsageResult> results, Set<String> seen,
-                                         int currentLine, Type type) {
-        String internalName = elementInternalName(type);
-        if (matchesClass(target, internalName)) {
-            add(results, seen, cls.fullPath(), currentLine,
-                    UsageResult.UsageType.CLASS_REFERENCE,
-                    "class " + internalName);
-        }
+    // 字段隐藏与方法重载都按完整描述符判断.
+    private static boolean declares(ClassIndexEntry entry, String name, String desc) {
+        var members = desc.startsWith("(") ? entry.methods() : entry.fields();
+        return members.stream().anyMatch(m -> name.equals(m.name()) && desc.equals(m.descriptor()));
     }
 
     /**
@@ -359,13 +337,6 @@ public final class UsageSearchService {
         return target.memberPart() == null && target.matchesOwner(owner);
     }
 
-    // 普通调用, 字段指令和 invokedynamic 句柄统一使用完整的 JVM 身份.
-    private static boolean matchesReference(Target target, String owner, String name, String descriptor) {
-        return target.matchesOwner(owner) && (target.memberPart() == null
-                || (target.memberPart().equals(name)
-                && (target.descriptor() == null || target.descriptor().equals(descriptor))));
-    }
-
     // 描述符中的对象类型由 L 和分号界定, 不对包名或类名做子串匹配.
     private static boolean matchesDescriptor(Target target, String descriptor) {
         if (target.memberPart() != null || descriptor == null) {
@@ -383,24 +354,6 @@ public final class UsageSearchService {
             start = descriptor.indexOf('L', end + 1);
         }
         return false;
-    }
-
-    /**
-     * 向结果列表中添加一条用法记录,自动去重
-     *
-     * @param results    累积的匹配结果列表
-     * @param seen       已见键集合({@code path\nlineNumber\ntype\ntext} 格式)
-     * @param sourcePath 源类全路径
-     * @param lineNumber 行号
-     * @param type       用法类型(类引用/字段访问/方法调用)
-     * @param text       匹配文本描述
-     */
-    private static void add(List<UsageResult> results, Set<String> seen, String sourcePath,
-                            int lineNumber, UsageResult.UsageType type, String text) {
-        String key = sourcePath + '\n' + lineNumber + '\n' + type + '\n' + text;
-        if (seen.add(key)) {
-            results.add(new UsageResult(sourcePath, lineNumber, type, text));
-        }
     }
 
     /** 将 ASM 操作码转为可读的 JVM 指令助记符 */

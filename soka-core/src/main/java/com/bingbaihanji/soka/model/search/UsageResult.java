@@ -12,8 +12,20 @@ public record UsageResult(
         String sourcePath,
         int lineNumber,
         UsageType type,
-        String displayText
+        String displayText,
+        Site site
 ) {
+
+    /** 类名为 JVM 内部名, 空成员名表示类型. */
+    public record Member(String owner, String name, String descriptor) { }
+
+    /** 原始调试行号为 0 表示缺失. occurrence 为同一方法中同一符号的零基指令序号. */
+    public record Site(Member caller, Member reference, int bytecodeLine, int occurrence, int count) { }
+
+    /** 保留旧构造入口及从 1 开始的 lineNumber. */
+    public UsageResult(String path, int line, UsageType type, String text) {
+        this(path, line, type, text, null);
+    }
 
     public UsageResult {
         Objects.requireNonNull(sourcePath, "sourcePath");

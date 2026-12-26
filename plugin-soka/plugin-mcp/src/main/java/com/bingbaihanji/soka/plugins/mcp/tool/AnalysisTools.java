@@ -229,13 +229,16 @@ public final class AnalysisTools {
                 "workspaceId", Map.of("type", "string"),
                 "target", Map.of("type", "string",
                         "description", "Class internal name, class#member, class#method(I)V or class#field:I"),
+                "mapSource", Map.of("type", "boolean", "description", "Resolve up to 5 sites to displayed source"),
+                "engine", Map.of("type", "string"),
                 "offset", Map.of("type", "integer", "minimum", 0),
                 "limit", Map.of("type", "integer", "minimum", 1, "maximum", 500)));
         schema.put("required", List.of("target"));
         schema.put("additionalProperties", false);
         return new McpToolDefinition(
                 "find_usages",
-                "Find class references, method calls and field accesses in workspace bytecode.",
+                "Find bytecode usages. bytecodeLine=0 means missing debug info. With mapSource=true (limit <= 5), "
+                        + "sourceLine (1-based) and sourceColumn (0-based) refer to mappedSourcePath.",
                 schema,
                 (context, args) -> {
                     WorkspaceSession session = ClassResolver.session(context, args);
@@ -252,7 +255,8 @@ public final class AnalysisTools {
                         target = resolved.internalName() + target.substring(hash);
                     }
                     int offset = McpArgs.intValue(args, "offset", 0, 0, Integer.MAX_VALUE - 1);
-                    int limit = McpArgs.intValue(args, "limit", 100, 1, 500);
+                    boolean mapSource = McpArgs.booleanValue(args, "mapSource", false);
+                    int limit = McpArgs.intValue(args, "limit", mapSource ? 5 : 100, 1, mapSource ? 5 : 500);
                     List<UsageResult> usages = UsageSearchService.findUsages(index, target);
                     int total = usages.size();
                     int end = (int) Math.min(total, (long) offset + limit);
@@ -261,6 +265,28 @@ public final class AnalysisTools {
                         Map<String, Object> item = new LinkedHashMap<>();
                         item.put("sourcePath", usage.sourcePath());
                         item.put("lineNumber", usage.lineNumber());
+                        item.put("bytecodeLine", usage.site().bytecodeLine());
+                        item.put("caller", usage.site().caller());
+                        item.put("occurrence", usage.site().occurrence());
+                        if (mapSource) {
+                            var engine = ClassTools.parseEngine(args, context.config().decompiler().defaultEngine());
+                            String path = JavaSymbolResolver.sourcePath(index, usage.sourcePath());
+                            item.put("mappedSourcePath", path);
+                            var resolved = ClassResolver.resolve(workspace, path);
+                            var source = context.classSource().load(new ClassSourceRequest(workspace, path,
+                                    ClassTools.sourceBytes(resolved, engine), engine, Map.of(), true, true, 30,
+                                    () -> !workspace.isClosed()));
+                            item.put("engine", source.engine().name());
+                            var match = source.failure() ? null : JavaSymbolResolver.usage(source.sourceCode(), index,
+                                    usage, source.workspaceHash());
+                            if (match != null && match.local() != null) {
+                                item.put("sourceLine", match.local().line());
+                                item.put("sourceColumn", match.local().column());
+                                item.put("mapping", match.atDeclaration() ? "declaration" : "reference");
+                            } else {
+                                item.put("mapping", "unavailable");
+                            }
+                        }
                         item.put("type", usage.type().name());
                         item.put("displayText", usage.displayText());
                         items.add(item);

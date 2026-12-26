@@ -1,10 +1,15 @@
 package com.bingbaihanji.soka.service.navigation;
 
+import com.bingbaihanji.soka.model.search.UsageResult;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.soka.rename.JavaSourceScanner;
+import com.sun.source.tree.AssignmentTree;
 import com.sun.source.tree.BlockTree;
+import com.sun.source.tree.MethodInvocationTree;
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompilationUnitTree;
+import com.sun.source.tree.CompoundAssignmentTree;
+import com.sun.source.tree.UnaryTree;
 import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.MemberReferenceTree;
 import com.sun.source.tree.MemberSelectTree;
@@ -17,12 +22,17 @@ import com.sun.source.util.JavacTask;
 import com.sun.source.util.TreePath;
 import com.sun.source.util.TreePathScanner;
 import com.sun.source.util.Trees;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.Opcodes;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
+import javax.lang.model.element.Modifier;
+import javax.lang.model.element.NestingKind;
 import javax.lang.model.element.TypeElement;
 import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.ArrayType;
@@ -35,6 +45,8 @@ import javax.tools.ToolProvider;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.net.URI;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -78,7 +90,7 @@ public final class JavaSymbolResolver {
 
     /** 使用重命名后的显示源码定位, 返回原始 JVM 标识. */
     public static Target resolve(String source, WorkspaceIndex index, int line, int column, String workspaceHash) {
-        return analyze(source, index, line, column, null, workspaceHash);
+        return analyze(source, index, line, column, null, workspaceHash, null);
     }
 
     /** 在目标页按精确签名定位声明, 同时供 MCP 切片使用. */
@@ -88,13 +100,68 @@ public final class JavaSymbolResolver {
 
     /** 支持项目级别重命名. */
     public static Declaration declaration(String source, WorkspaceIndex index, Symbol symbol, String workspaceHash) {
-        Target target = analyze(source, index, -1, -1, symbol, workspaceHash);
+        Target target = analyze(source, index, -1, -1, symbol, workspaceHash, null);
         return target == null ? null : target.local();
+    }
+
+    /** 在后台按 EnclosingMethod 和 InnerClasses 查找源码所在类. 不把合法的含 $ 顶层类当成内部类. */
+    public static String sourcePath(WorkspaceIndex index, String classPath) {
+        var entry = index.findClass(classPath);
+        var seen = new HashSet<String>();
+        String result = classPath;
+        while (entry != null && entry.dexInfo() == null && entry.internalName().contains("$")
+                && seen.add(entry.internalName()) && !Thread.currentThread().isInterrupted()) {
+            byte[] bytes = entry.readBytes();
+            if (bytes == null) {
+                break;
+            }
+            try {
+                var reader = new ClassReader(bytes);
+                var enclosing = new ClassVisitor(Opcodes.ASM9) {
+                    private String parent;
+
+                    @Override
+                    public void visitOuterClass(String owner, String name, String descriptor) {
+                        parent = owner;
+                    }
+
+                    @Override
+                    public void visitInnerClass(String name, String outerName, String innerName, int access) {
+                        if (outerName != null && name.equals(reader.getClassName())) {
+                            parent = outerName;
+                        }
+                    }
+                };
+                reader.accept(enclosing, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+                if (enclosing.parent == null || !entry.internalName().startsWith(enclosing.parent + "$")) {
+                    break;
+                }
+                entry = index.findClass(enclosing.parent);
+                if (entry != null) {
+                    result = entry.fullPath();
+                }
+            } catch (RuntimeException ex) {
+                log.debug("读取内部类归属失败: {}", result, ex);
+                break;
+            }
+        }
+        return result;
+    }
+
+    /** 按包含成员和指令序号映射到当前源码. atDeclaration 表示仅能定位包含成员. */
+    public static Target usage(String source, WorkspaceIndex index, UsageResult usage, String workspaceHash) {
+        var site = usage.site();
+        if (site == null || site.caller() == null) {
+            return null;
+        }
+        var caller = site.caller();
+        var symbol = new Symbol(caller.owner(), caller.name(), caller.descriptor());
+        return analyze(source, index, -1, -1, symbol, workspaceHash, site);
     }
 
     /** 每次请求独占编译上下文, 不跨工作区保留符号或字节码. */
     private static Target analyze(String source, WorkspaceIndex index, int line, int column,
-                                  Symbol wanted, String workspaceHash) {
+                                  Symbol wanted, String workspaceHash, UsageResult.Site site) {
         if (source == null || source.isBlank() || Thread.currentThread().isInterrupted()) {
             return null;
         }
@@ -137,7 +204,7 @@ public final class JavaSymbolResolver {
                                 && offset < d.getEndPosition())) {
                     return scanner.ambiguous(index);
                 }
-                return scanner.result();
+                return site == null ? scanner.result() : scanner.usage(site, diagnostics);
             }
         } catch (IOException | RuntimeException | LinkageError | StackOverflowError ex) {
             log.debug("源码符号分析不可用", ex);
@@ -181,6 +248,10 @@ public final class JavaSymbolResolver {
         private Element selected;
         private Declaration match;
         private boolean duplicate;
+        // 只对命中方法的 AST 做第二次遍历, 不跨请求保存 javac 对象.
+        private TreePath matchPath;
+        private TypeElement receiverType;
+        private int argumentCount = -1;
 
         Scanner(JavacTask task, CompilationUnitTree unit, String source, int offset, Symbol wanted,
                 NavigationNames names) {
@@ -197,8 +268,10 @@ public final class JavaSymbolResolver {
         Target ambiguous(WorkspaceIndex index) {
             List<Symbol> candidates = List.of();
             if (selected instanceof ExecutableElement method && method.getEnclosingElement() instanceof TypeElement type) {
-                candidates = task.getElements().getAllMembers(type).stream()
+                var receiver = receiverType == null ? type : receiverType;
+                candidates = task.getElements().getAllMembers(receiver).stream()
                         .filter(e -> e instanceof ExecutableElement && e.getSimpleName().equals(method.getSimpleName()))
+                        .filter(e -> acceptsArity((ExecutableElement) e))
                         .map(this::symbol).map(names::original).filter(Objects::nonNull)
                         .filter(s -> !s.descriptor().contains("?"))
                         .distinct().toList();
@@ -216,6 +289,163 @@ public final class JavaSymbolResolver {
                         .map(c -> new Symbol(c.internalName(), "", "")).distinct().toList();
             }
             return new Target(null, null, false, candidates);
+        }
+
+        // 歧义候选排除参数数量不可能匹配的重载, 保留可变参数.
+        private boolean acceptsArity(ExecutableElement method) {
+            int size = method.getParameters().size();
+            return argumentCount < 0 || size == argumentCount || method.isVarArgs() && argumentCount >= size - 1;
+        }
+
+        // 合成桥接, 表达式折叠和缺失依赖可能破坏一一对应, 此时只返回方法声明.
+        private Target usage(UsageResult.Site site, DiagnosticCollector<JavaFileObject> diagnostics) {
+            if (duplicate || match == null) {
+                return null;
+            }
+            var ref = site.reference();
+            if (ref != null && matchPath != null) {
+                var expected = new Symbol(ref.owner(), ref.name(), ref.descriptor());
+                var references = new References(expected);
+                references.scan(matchPath, null);
+                if (references.locations.size() == site.count() && site.occurrence() >= 0
+                        && site.occurrence() < site.count()) {
+                    var position = references.locations.get(site.occurrence());
+                    boolean ambiguous = diagnostics.getDiagnostics().stream().anyMatch(d ->
+                            d.getCode().contains("ambiguous") && d.getStartPosition() <= position.start()
+                                    && position.start() < d.getEndPosition());
+                    if (!ambiguous) {
+                        return new Target(expected, position, false);
+                    }
+                }
+            }
+            return new Target(wanted, match, true);
+        }
+
+        /** 按 Java 求值顺序对齐指令, 嵌套调用先处理参数, 简单字段赋值最后处理写操作. */
+        private final class References extends TreePathScanner<Void, Void> {
+            private final Symbol expected;
+            private final List<Declaration> locations = new ArrayList<>();
+
+            References(Symbol expected) {
+                this.expected = expected;
+            }
+
+            // 排除内部类和 lambda 独立生成的方法体.
+            @Override
+            public Void visitClass(ClassTree tree, Void unused) {
+                return null;
+            }
+
+            @Override
+            public Void visitLambdaExpression(com.sun.source.tree.LambdaExpressionTree tree, Void unused) {
+                return null;
+            }
+
+            @Override
+            public Void visitMethod(MethodTree tree, Void unused) {
+                return scan(tree.getBody(), unused);
+            }
+
+            @Override
+            public Void visitAssignment(AssignmentTree tree, Void unused) {
+                var variable = tree.getVariable();
+                if (variable instanceof MemberSelectTree member) {
+                    var receiver = new References(expected);
+                    var left = new TreePath(getCurrentPath(), variable);
+                    receiver.scan(new TreePath(left, member.getExpression()), unused);
+                    locations.addAll(receiver.locations);
+                } else if (!(variable instanceof IdentifierTree)) {
+                    return super.visitAssignment(tree, unused);
+                }
+                scan(tree.getExpression(), unused);
+                add(new TreePath(getCurrentPath(), variable), variable);
+                return null;
+            }
+
+            // 复合赋值和自增自减只有一个源码标识符, 但对应读写两条字段指令.
+            @Override
+            public Void visitCompoundAssignment(CompoundAssignmentTree tree, Void unused) {
+                super.visitCompoundAssignment(tree, unused);
+                addWrite(tree.getVariable());
+                return null;
+            }
+
+            @Override
+            public Void visitUnary(UnaryTree tree, Void unused) {
+                super.visitUnary(tree, unused);
+                switch (tree.getKind()) {
+                    case PREFIX_INCREMENT, PREFIX_DECREMENT, POSTFIX_INCREMENT, POSTFIX_DECREMENT ->
+                            addWrite(tree.getExpression());
+                    default -> { /* 其它一元运算不写字段. */ }
+                }
+                return null;
+            }
+
+            // 数组元素写入不等于字段写入.
+            private void addWrite(Tree variable) {
+                if (variable instanceof IdentifierTree || variable instanceof MemberSelectTree) {
+                    add(new TreePath(getCurrentPath(), variable), variable);
+                }
+            }
+
+            @Override
+            public Void visitMethodInvocation(MethodInvocationTree tree, Void unused) {
+                super.visitMethodInvocation(tree, unused);
+                add(getCurrentPath(), tree.getMethodSelect());
+                return null;
+            }
+
+            @Override
+            public Void visitNewClass(NewClassTree tree, Void unused) {
+                super.visitNewClass(tree, unused);
+                Tree id = tree.getIdentifier();
+                add(getCurrentPath(), id instanceof ParameterizedTypeTree t ? t.getType() : id);
+                return null;
+            }
+
+            @Override
+            public Void visitMemberReference(MemberReferenceTree tree, Void unused) {
+                super.visitMemberReference(tree, unused);
+                add(getCurrentPath(), tree);
+                return null;
+            }
+
+            @Override
+            public Void visitIdentifier(IdentifierTree tree, Void unused) {
+                if (!expected.descriptor().startsWith("(")) {
+                    add(getCurrentPath(), tree);
+                }
+                return null;
+            }
+
+            @Override
+            public Void visitMemberSelect(MemberSelectTree tree, Void unused) {
+                super.visitMemberSelect(tree, unused);
+                if (!expected.descriptor().startsWith("(")) {
+                    add(getCurrentPath(), tree);
+                }
+                return null;
+            }
+
+            // 只使用有真实源码范围的树, 不计 javac 注入的隐式 super 调用.
+            private void add(TreePath path, Tree token) {
+                int end = end(token);
+                int at = start(token);
+                if (at < 0 || end <= at || end > source.length()) {
+                    return;
+                }
+                Element element = trees.getElement(path);
+                if (element == null || !expected.equals(names.original(symbol(element)))) {
+                    return;
+                }
+                if (token instanceof MemberSelectTree member) {
+                    at = end - member.getIdentifier().length();
+                } else if (token instanceof MemberReferenceTree reference) {
+                    at = end - (reference.getMode() == MemberReferenceTree.ReferenceMode.NEW
+                            ? 3 : reference.getName().length());
+                }
+                locations.add(position(at, at, end));
+            }
         }
 
         /** 无显式默认构造器时定位到类声明. */
@@ -262,6 +492,7 @@ public final class JavaSymbolResolver {
                     && names.map(wanted.owner()).equals(internalName(type))) {
                 duplicate |= match != null;
                 match = location(tree, type);
+                matchPath = new TreePath(getCurrentPath(), tree);
             }
             if (tree instanceof ClassTree || tree instanceof MethodTree || tree instanceof VariableTree) {
                 Element element = trees.getElement(new TreePath(getCurrentPath(), tree));
@@ -271,6 +502,7 @@ public final class JavaSymbolResolver {
                         if (wanted != null) {
                             duplicate |= match != null;
                             match = location;
+                            matchPath = new TreePath(getCurrentPath(), tree);
                         } else if (isNameAt(location, element)) {
                             selected = element;
                             match = location;
@@ -320,8 +552,22 @@ public final class JavaSymbolResolver {
             }
             TreePath parent = path.getParentPath();
             if (parent.getLeaf() instanceof NewClassTree ctor && ctor.getIdentifier() == path.getLeaf()) {
-                selected = trees.getElement(parent);
+                argumentCount = ctor.getArguments().size();
+                // 匿名类的构造器由编译器生成, 点击显式类型应导航到基类或接口.
+                selected = trees.getElement(ctor.getClassBody() == null ? parent : path);
                 return;
+            }
+            if (parent.getLeaf() instanceof MethodInvocationTree invocation
+                    && invocation.getMethodSelect() == path.getLeaf()) {
+                argumentCount = invocation.getArguments().size();
+                if (path.getLeaf() instanceof MemberSelectTree member) {
+                    var mirror = trees.getTypeMirror(new TreePath(path, member.getExpression()));
+                    if (mirror instanceof DeclaredType type && type.asElement() instanceof TypeElement receiver) {
+                        receiverType = receiver;
+                    }
+                } else {
+                    receiverType = trees.getScope(path).getEnclosingClass();
+                }
             }
             selected = trees.getElement(getCurrentPath());
             if ((name.equals("this") || name.equals("super")) && !(selected instanceof ExecutableElement)) {
@@ -362,6 +608,8 @@ public final class JavaSymbolResolver {
                 if (method.getBody() != null) {
                     limit = start(method.getBody());
                 }
+            } else if (tree instanceof ClassTree && name.isEmpty()) {
+                return position(start, start, end);
             } else if (tree instanceof ClassTree) {
                 prefix = "(?:class|interface|enum|record)\\s+(";
                 suffix = ")" + suffix;
@@ -384,6 +632,11 @@ public final class JavaSymbolResolver {
             if (at < 0) {
                 return null;
             }
+            return position(at, start, end);
+        }
+
+        // 行号从 1 开始, 列按 UTF-16 偏移计数.
+        private Declaration position(int at, int start, int end) {
             var map = unit.getLineMap();
             int line = (int) map.getLineNumber(at);
             return new Declaration(line, at - (int) map.getStartPosition(line), start, end,
@@ -402,6 +655,16 @@ public final class JavaSymbolResolver {
             String name = element.getSimpleName().toString();
             if (element instanceof ExecutableElement method) {
                 var descriptor = new StringBuilder("(");
+                // 源码构造器签名不含外部实例及枚举的名称和序号.
+                if (method.getKind() == ElementKind.CONSTRUCTOR) {
+                    if (owner.getKind() == ElementKind.ENUM) {
+                        descriptor.append("Ljava/lang/String;I");
+                    } else if (owner.getNestingKind() == NestingKind.MEMBER
+                            && !owner.getModifiers().contains(Modifier.STATIC)
+                            && owner.getEnclosingElement() instanceof TypeElement enclosing) {
+                        descriptor.append(descriptor(enclosing.asType()));
+                    }
+                }
                 for (var parameter : method.getParameters()) {
                     descriptor.append(descriptor(parameter.asType()));
                 }
