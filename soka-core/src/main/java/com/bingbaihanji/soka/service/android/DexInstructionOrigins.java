@@ -82,18 +82,25 @@ public final class DexInstructionOrigins {
         if (type.methods == null || type.methods.size() != 1 || type.methods.getFirst().codeNode == null) {
             return Map.of();
         }
-        var replay = replay(type.methods.getFirst(), flow);
+        var expressions = new DexExpressionOrigins();
+        var replay = replay(type.methods.getFirst(), flow, expressions);
         if (Thread.currentThread().isInterrupted()
                 || !DexReplayVerifier.matches(owner, selector.selected, replay)) {
             return Map.of();
         }
-        return match(replay, flow, offsets);
+        var positions = new HashMap<Integer, Integer>();
+        if (!match(replay, flow, offsets, positions)) {
+            return Map.of();
+        }
+        expressions.addPositions(owner, selector.selected, offsets, positions);
+        return Map.copyOf(positions);
     }
 
     // 临时行号只作为转换内部的一基指令序号, 不写入工作区的 class 或 DEX.
-    private static MethodNode replay(DexMethodNode method, MethodFlow flow) throws IOException {
+    private static MethodNode replay(DexMethodNode method, MethodFlow flow, DexExpressionOrigins expressions)
+            throws IOException {
         var converter = new Dex2Asm();
-        var ir = markOrigins(converter, method, flow);
+        var ir = markOrigins(converter, method, flow, expressions);
         var result = new MethodNode(method.access, method.method.getName(), method.method.getDesc(), null, null);
         var context = new Dex2Asm.ClzCtx();
         context.classDescriptor = method.method.getOwner();
@@ -102,7 +109,8 @@ public final class DexInstructionOrigins {
     }
 
     // 标记每条真实指令, 转入 IR 后只保留跨过优化的语句身份.
-    private static IrMethod markOrigins(Dex2Asm converter, DexMethodNode method, MethodFlow flow) throws IOException {
+    private static IrMethod markOrigins(Dex2Asm converter, DexMethodNode method, MethodFlow flow,
+                                        DexExpressionOrigins expressions) throws IOException {
         var code = method.codeNode;
         // 调试标签会影响 dex2jar 内联策略. 优化前还原它们, 绝不用于计算编辑器行号.
         var debug = DexDisassembly.debugLines(code);
@@ -146,6 +154,7 @@ public final class DexInstructionOrigins {
                 label.lineNumber = marker > 0 ? original[marker] : -1;
             } else {
                 markers.put(stmt, marker);
+                expressions.capture(stmt, marker, flow);
                 if (stmt.st == Stmt.ST.ASSIGN && stmt.getOp2() instanceof AbstractInvokeExpr call) {
                     calls.put(call, marker);
                 }
@@ -174,9 +183,9 @@ public final class DexInstructionOrigins {
         return ir;
     }
 
-    // 只认每个存活 IR 语句的末指令, 内联到该语句中的操作数可能来自其他 DEX 指令.
-    private static Map<Integer, Integer> match(MethodNode replay, MethodFlow flow, List<Integer> offsets) {
-        var result = new HashMap<Integer, Integer>();
+    // 第一轮只认每个存活 IR 语句的末指令. 返回 false 表示指令计数不符, 禁止继续匹配表达式.
+    private static boolean match(MethodNode replay, MethodFlow flow, List<Integer> offsets,
+                                 Map<Integer, Integer> result) {
         int index = offsets.size();
         int last = -1;
         for (var instruction = replay.instructions.getLast(); instruction != null;
@@ -188,7 +197,7 @@ public final class DexInstructionOrigins {
                 last = -1;
             } else if (instruction.getOpcode() >= 0) {
                 if (--index < 0) {
-                    return Map.of();
+                    return false;
                 }
                 // bdec 以调用本身为语句来源, 跳过紧随其后用于丢弃返回值的 POP 或 POP2.
                 int opcode = instruction.getOpcode();
@@ -201,6 +210,6 @@ public final class DexInstructionOrigins {
                 }
             }
         }
-        return index == 0 ? Map.copyOf(result) : Map.of();
+        return index == 0;
     }
 }

@@ -115,29 +115,29 @@ public class TextBlockRewriter implements RewriteRule {
         if (e instanceof LitExpr lit) {
             Object val = lit.value();
             if (val instanceof String s && shouldConvert(s)) {
-                return new LitExpr(s, JavaType.classType("java/lang/String"));
+                return e.derived(new LitExpr(s, JavaType.classType("java/lang/String")));
                 // 代码生成器将负责多行字符串的格式化输出
                 // 此处仅标记 —— 实际的文本块格式化在代码生成器中完成
             }
             return e;
         }
         if (e instanceof BinExpr be) {
-            return new BinExpr(be.operator(),
-                    rewriteExpr(be.left()), rewriteExpr(be.right()));
+            return e.derived(new BinExpr(be.operator(),
+                    rewriteExpr(be.left()), rewriteExpr(be.right())));
         }
         if (e instanceof InvocationExpr inv) {
             List<Expression> newArgs = new ArrayList<>();
             for (Expression arg : inv.arguments()) {
                 newArgs.add(rewriteExpr(arg));
             }
-            return new InvocationExpr(
+            return e.derived(new InvocationExpr(
                     inv.target() != null ? rewriteExpr(inv.target()) : null,
-                    inv.methodName(), newArgs, inv.returnType());
+                    inv.methodName(), newArgs, inv.returnType()));
         }
         if (e instanceof AssignExpr assign) {
-            return new AssignExpr(rewriteExpr(assign.target()),
+            return e.derived(new AssignExpr(rewriteExpr(assign.target()),
                     rewriteExpr(assign.value()),
-                    assign.compoundOp());
+                    assign.compoundOp()));
         }
         return e;
     }

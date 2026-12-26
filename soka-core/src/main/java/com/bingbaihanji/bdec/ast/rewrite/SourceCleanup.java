@@ -157,9 +157,9 @@ public class SourceCleanup implements RewriteRule {
                             List.of(), List.of(new VarExpr(c.varName())));
                     cb = new BlockStatement(List.of(new ThrowStatement(err)));
                 }
-                catches.add(new TryStatement.CatchClause(c.exceptionType(), c.varName(), cb));
+                catches.add(c.withBody(cb));
             }
-            TryStatement newTry = new TryStatement(new BlockStatement(stmts),
+            TryStatement newTry = t.rebuild(new BlockStatement(stmts),
                     catches, t.finallyBody(), t.resources());
             return inner == body ? newTry
                     : new BlockStatement(java.util.List.of(newTry));
@@ -468,8 +468,7 @@ public class SourceCleanup implements RewriteRule {
             Statement tryBody = cleanupResourceArtifacts(t.tryBody());
             List<TryStatement.CatchClause> cc = new ArrayList<>();
             for (var c : t.catchClauses()) {
-                cc.add(new TryStatement.CatchClause(c.exceptionType(), c.varName(),
-                        cleanupResourceArtifacts(c.body())));
+                cc.add(c.withBody(cleanupResourceArtifacts(c.body())));
             }
             Statement fin = t.finallyBody() != null
                     ? cleanupResourceArtifacts(t.finallyBody()) : null;
@@ -478,7 +477,7 @@ public class SourceCleanup implements RewriteRule {
                         "leaked-try-resource-cleanup", null);
                 fin = null;
             }
-            return new TryStatement(tryBody, cc, fin, t.resources());
+            return t.rebuild(tryBody, cc, fin, t.resources());
         }
         if (s instanceof IfStatement i) {
             return i.derived(new IfStatement(i.condition(),
@@ -518,8 +517,8 @@ public class SourceCleanup implements RewriteRule {
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement sy) {
             Statement body = cleanupResourceArtifacts(sy.body());
             return body != sy.body()
-                    ? new com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement(
-                    sy.monitorObject(), body) : sy;
+                    ? sy.derived(new com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement(
+                    sy.monitorObject(), body)) : sy;
         }
         return s;
     }
@@ -660,7 +659,7 @@ public class SourceCleanup implements RewriteRule {
                         if (newBody == null) {
                             newBody = new BlockStatement(List.of());
                         }
-                        s = new TryStatement(newBody, t.catchClauses(),
+                        s = t.rebuild(newBody, t.catchClauses(),
                                 t.finallyBody(), t.resources());
                     }
                 }
@@ -743,12 +742,11 @@ public class SourceCleanup implements RewriteRule {
             Statement tb = demoteDeclarations(t.tryBody(), names);
             List<TryStatement.CatchClause> cc = new ArrayList<>();
             for (var c : t.catchClauses()) {
-                cc.add(new TryStatement.CatchClause(c.exceptionType(), c.varName(),
-                        demoteDeclarations(c.body(), names)));
+                cc.add(c.withBody(demoteDeclarations(c.body(), names)));
             }
             Statement fin = t.finallyBody() != null
                     ? demoteDeclarations(t.finallyBody(), names) : null;
-            return new TryStatement(tb != null ? tb : new BlockStatement(List.of()), cc, fin,
+            return t.rebuild(tb != null ? tb : new BlockStatement(List.of()), cc, fin,
                     t.resources());
         }
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.SwitchStatement sw) {
@@ -770,8 +768,8 @@ public class SourceCleanup implements RewriteRule {
                     sw.discriminant(), cases, sw.isExpression()));
         }
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement sy) {
-            return new com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement(
-                    sy.monitorObject(), demoteDeclarations(sy.body(), names));
+            return sy.derived(new com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement(
+                    sy.monitorObject(), demoteDeclarations(sy.body(), names)));
         }
         return s;
     }
@@ -1169,11 +1167,10 @@ public class SourceCleanup implements RewriteRule {
                     // 防止自动声明逻辑在 catch 体内重复声明该变量
                     Set<String> extParams = new HashSet<>(resourceParams);
                     extParams.add(c.varName());
-                    cc.add(new TryStatement.CatchClause(c.exceptionType(), c.varName(),
-                            fix(c.body(), nonVoid, retType, fieldNames, extParams,
+                    cc.add(c.withBody(fix(c.body(), nonVoid, retType, fieldNames, extParams,
                                     ctx, methodName)));
                 }
-                return new TryStatement(
+                return t.rebuild(
                         fix(t.tryBody(), nonVoid, retType, fieldNames, resourceParams,
                                 ctx, methodName), cc,
                         t.finallyBody() != null
@@ -1336,7 +1333,7 @@ public class SourceCleanup implements RewriteRule {
                     changed = true;
                 }
                 catches.add(new TryStatement.CatchClause(
-                        cc.exceptionType(), chosen, processedBody));
+                        cc.exceptionType(), chosen, processedBody, cc.origins()));
             }
             if (!changed) {
                 return t;
@@ -1396,7 +1393,7 @@ public class SourceCleanup implements RewriteRule {
                     changed = true;
                 }
                 newCatches.add(body == cc.body() ? cc
-                        : new TryStatement.CatchClause(cc.exceptionType(), cc.varName(), body));
+                        : cc.withBody(body));
             }
             Statement fin = s.finallyBody() != null ? transformStmt(s.finallyBody()) : null;
             if (fin != s.finallyBody()) {
@@ -1575,7 +1572,7 @@ public class SourceCleanup implements RewriteRule {
                                 newTryBody.add(tbStmts.get(j));
                             }
                         }
-                        TryStatement newTry = new TryStatement(new BlockStatement(newTryBody),
+                        TryStatement newTry = t.rebuild(new BlockStatement(newTryBody),
                                 t.catchClauses(), t.finallyBody(), t.resources());
                         reportFallback(FallbackLevel.SEMANTIC_REPAIR,
                                 "repair-break-loop-return", null);
@@ -1903,8 +1900,8 @@ public class SourceCleanup implements RewriteRule {
             Expression newCond = new BinExpr(
                     com.bingbaihanji.bdec.ast.expr.BinaryOperator.INSTANCEOF,
                     tested, new VarExpr(typeName + " " + name));
-            out.set(i + 1, new ReturnStatement(new com.bingbaihanji.bdec.ast.expr.CondExpr(
-                    newCond, ce.trueExpr(), ce.falseExpr())));
+            var folded = new com.bingbaihanji.bdec.ast.expr.CondExpr(newCond, ce.trueExpr(), ce.falseExpr());
+            out.set(i + 1, Statement.folded(new ReturnStatement(folded), vd, rs));
             out.remove(i);
             i--;
         }

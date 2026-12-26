@@ -90,7 +90,7 @@ public final class ExprCleanup {
     public static Expression coerceBooleanLiterals(Expression e) {
         if (e instanceof LitExpr lit && lit.value() instanceof Integer i) {
             if (i == 0 || i == 1) {
-                return new LitExpr(i != 0, JavaType.BOOLEAN);
+                return e.derived(new LitExpr(i != 0, JavaType.BOOLEAN));
             }
             return e;
         }
@@ -98,7 +98,7 @@ public final class ExprCleanup {
             Expression t = coerceBooleanLiterals(c.trueExpr());
             Expression f = coerceBooleanLiterals(c.falseExpr());
             if (t != c.trueExpr() || f != c.falseExpr()) {
-                return new CondExpr(c.condition(), t, f);
+                return c.derived(new CondExpr(c.condition(), t, f));
             }
         }
         return e;

@@ -125,8 +125,10 @@ public final class BdecDecompiler implements Decompiler {
                 }
             }
         }
+        // 同一条 DEX 调用可以同时生成 invoke 和 store, 同一源码行只保留一对位置.
         return positions.isEmpty() ? Optional.empty()
-                : Optional.of(new DexDecompiler.SourceMap(result.decompiledCode(), positions));
+                : Optional.of(new DexDecompiler.SourceMap(result.decompiledCode(),
+                        positions.stream().distinct().toList()));
     }
 
     @Override

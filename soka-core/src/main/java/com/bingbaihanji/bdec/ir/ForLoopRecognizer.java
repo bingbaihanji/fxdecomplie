@@ -79,7 +79,12 @@ public final class ForLoopRecognizer {
                             loop.condition(),
                             incr,
                             cleanBody);
-                    result.add(loop.derived(forLoop));
+                    // 只有被移入循环头的更新语句才归入 for 行.
+                    if (incr != null && body instanceof BlockStatement loopBody) {
+                        result.add(Statement.folded(forLoop, loop, s, loopBody.statements().getLast()));
+                    } else {
+                        result.add(Statement.folded(forLoop, loop, s));
+                    }
                     i++; // 跳过已处理的while循环
                     continue;
                 }

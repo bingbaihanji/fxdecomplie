@@ -212,12 +212,11 @@ public class AnonymousClassRewriter implements RewriteRule {
             Statement tryBody = asSingle(rewriteStatement(t.tryBody(), anonTypes));
             List<TryStatement.CatchClause> catches = new ArrayList<>();
             for (TryStatement.CatchClause cc : t.catchClauses()) {
-                catches.add(new TryStatement.CatchClause(cc.exceptionType(), cc.varName(),
-                        asSingle(rewriteStatement(cc.body(), anonTypes))));
+                catches.add(cc.withBody(asSingle(rewriteStatement(cc.body(), anonTypes))));
             }
             Statement finBody = t.finallyBody() != null
                     ? asSingle(rewriteStatement(t.finallyBody(), anonTypes)) : null;
-            return List.of(new TryStatement(tryBody, catches, finBody, t.resources()));
+            return List.of(t.rebuild(tryBody, catches, finBody, t.resources()));
         }
         if (s instanceof SwitchStatement sw) {
             List<SwitchStatement.CaseGroup> cases = new ArrayList<>();
@@ -228,8 +227,8 @@ public class AnonymousClassRewriter implements RewriteRule {
             return List.of(sw.derived(new SwitchStatement(sw.discriminant(), cases, sw.isExpression())));
         }
         if (s instanceof SynchronizedStatement sync) {
-            return List.of(new SynchronizedStatement(sync.monitorObject(),
-                    asSingle(rewriteStatement(sync.body(), anonTypes))));
+            return List.of(sync.derived(new SynchronizedStatement(sync.monitorObject(),
+                    asSingle(rewriteStatement(sync.body(), anonTypes)))));
         }
         // 叶语句:内联表达式并前置重建的捕获局部变量声明
         InlineTransformer tr = new InlineTransformer(anonTypes);

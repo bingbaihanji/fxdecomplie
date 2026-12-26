@@ -220,10 +220,12 @@ public final class SynchronizedTranslator {
     static SynchronizedStatement wrapSynchronized(Statement body,
                                                   BlockGroup group, LinearIr ir) {
         // 从 MONITOR_ENTER 注解中找到监视器对象
+        int monitorOffset = -1;
         String monitorObj = "obj";
         for (IrInstruction insn : group.allIrInstructions(ir)) {
             if (insn.opcode() == IrOpcode.MONITOR_ENTER
                     && insn.hasTag(SemanticTag.SYNCHRONIZED_BLOCK)) {
+                monitorOffset = insn.sourceOffset();
                 var ann = insn.getAnnotation(SemanticTag.SYNCHRONIZED_BLOCK);
                 if (ann != null) {
                     String desc = ann.getString(SemanticAnnotation.KEY_MONITOR_OBJECT);
@@ -259,6 +261,6 @@ public final class SynchronizedTranslator {
                 new VarExpr(monitorObj), body);
         // 剥离 monitorexit 异常处理器的伪影
         //(Throwable varN; throw varN; 等)
-        return AstCleanup.stripSyncPreamble(syncStmt);
+        return StatementUtils.trace(AstCleanup.stripSyncPreamble(syncStmt), ir, monitorOffset);
     }
 }

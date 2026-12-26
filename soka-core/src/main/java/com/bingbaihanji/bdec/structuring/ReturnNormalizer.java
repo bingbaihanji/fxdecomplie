@@ -114,7 +114,7 @@ final class ReturnNormalizer {
                             || isVoidRet) {
                         result.add(child); // 保留原样(void 方法中表达式语句不是返回值)
                     } else {
-                        result.add(new ReturnStatement(boolLiteral(e, isBoolRet)));
+                        result.add(es.derived(new ReturnStatement(boolLiteral(e, isBoolRet))));
                         addedReturn = true;
                     }
                 } else if (child instanceof BlockStatement inner) {
@@ -171,7 +171,7 @@ final class ReturnNormalizer {
     /** 对 boolean 返回方法,将整数字面量转为布尔值 */
     static Expression boolLiteral(Expression e, boolean isBoolRet) {
         if (isBoolRet && e instanceof LitExpr lit && lit.value() instanceof Integer i) {
-            return new LitExpr(i != 0, JavaType.BOOLEAN);
+            return e.derived(new LitExpr(i != 0, JavaType.BOOLEAN));
         }
         return e;
     }

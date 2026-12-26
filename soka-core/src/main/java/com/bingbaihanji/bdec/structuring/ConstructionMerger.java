@@ -4,7 +4,6 @@ import com.bingbaihanji.bdec.ir.InstructionRef;
 import com.bingbaihanji.bdec.ir.IrInstruction;
 import com.bingbaihanji.bdec.ir.IrOpcode;
 import com.bingbaihanji.bdec.ir.LinearIr;
-import com.bingbaihanji.bdec.ir.Value;
 import com.bingbaihanji.bdec.semantic.SemanticTag;
 
 import java.util.ArrayList;
@@ -39,19 +38,10 @@ final class ConstructionMerger {
      * <pre>{@code RecordDemo r = new RecordDemo("Alice", 25);}</pre>
      */
     static MergeResult merge(List<BlockGroup> groups, LinearIr ir) {
-        // 收集所有组中的所有指令,并计算跨组 consumed 集合
-        Set<Integer> allConsumed = new HashSet<>();
+        // 接收者可以跨组定义, 因此在整个方法内查找初始化调用.
         List<IrInstruction> allInsns = new ArrayList<>();
         for (BlockGroup group : groups) {
-            List<IrInstruction> groupInsns = group.allIrInstructions(ir);
-            allInsns.addAll(groupInsns);
-            for (IrInstruction insn : groupInsns) {
-                for (Value op : insn.operands()) {
-                    if (op instanceof InstructionRef ref) {
-                        allConsumed.add(ref.instruction().id());
-                    }
-                }
-            }
+            allInsns.addAll(group.allIrInstructions(ir));
         }
 
         // 合并所有 CONSTRUCTOR_DELEGATION INVOKE(非 this/super)到其对应的 NEW 指令中
@@ -62,15 +52,11 @@ final class ConstructionMerger {
                     && insn.hasTag(SemanticTag.CONSTRUCTOR_DELEGATION)
                     && !insn.hasTag(SemanticTag.THIS_CONSTRUCTOR)
                     && !insn.hasTag(SemanticTag.SUPER_CONSTRUCTOR)) {
-                for (Value op : insn.operands()) {
-                    if (op instanceof InstructionRef ref) {
-                        IrInstruction def = ref.instruction();
-                        if (def.opcode() == IrOpcode.NEW && allConsumed.contains(def.id())) {
-                            newToInit.computeIfAbsent(def.id(), k -> new ArrayList<>()).add(insn);
-                            initToSkip.add(insn.id());
-                            break;
-                        }
-                    }
+                // 只有第一个操作数是接收者. 构造参数中的其他 new 不能绑定到本次调用.
+                if (!insn.operands().isEmpty() && insn.operands().getFirst() instanceof InstructionRef ref
+                        && ref.instruction().opcode() == IrOpcode.NEW) {
+                    newToInit.computeIfAbsent(ref.instruction().id(), k -> new ArrayList<>()).add(insn);
+                    initToSkip.add(insn.id());
                 }
             }
         }

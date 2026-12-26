@@ -139,33 +139,33 @@ public class BoxingRewriter implements RewriteRule {
             for (Expression arg : inv.arguments()) {
                 newArgs.add(rewriteExpr(arg));
             }
-            return new InvocationExpr(
+            return e.derived(new InvocationExpr(
                     inv.target() != null ? rewriteExpr(inv.target()) : null,
-                    inv.methodName(), newArgs, inv.returnType());
+                    inv.methodName(), newArgs, inv.returnType()));
         }
         // 二元表达式:重写左右操作数
         if (e instanceof BinExpr bin) {
-            return new BinExpr(bin.operator(),
-                    rewriteExpr(bin.left()), rewriteExpr(bin.right()));
+            return e.derived(new BinExpr(bin.operator(),
+                    rewriteExpr(bin.left()), rewriteExpr(bin.right())));
         }
         // 一元表达式:重写操作数
         if (e instanceof UnExpr un) {
-            return new UnExpr(un.operator(), rewriteExpr(un.operand()));
+            return e.derived(new UnExpr(un.operator(), rewriteExpr(un.operand())));
         }
         // 类型转换:重写内部表达式
         if (e instanceof CastExpr cast) {
-            return new CastExpr(cast.targetType(), rewriteExpr(cast.operand()),
-                    cast.typeAnnotations());
+            return e.derived(new CastExpr(cast.targetType(), rewriteExpr(cast.operand()),
+                    cast.typeAnnotations()));
         }
         // 赋值表达式:重写左右侧
         if (e instanceof AssignExpr assign) {
-            return new AssignExpr(rewriteExpr(assign.target()),
-                    rewriteExpr(assign.value()), assign.compoundOp());
+            return e.derived(new AssignExpr(rewriteExpr(assign.target()),
+                    rewriteExpr(assign.value()), assign.compoundOp()));
         }
         // 条件表达式(a ? b : c):重写所有分支
         if (e instanceof CondExpr cond) {
-            return new CondExpr(rewriteExpr(cond.condition()),
-                    rewriteExpr(cond.trueExpr()), rewriteExpr(cond.falseExpr()));
+            return e.derived(new CondExpr(rewriteExpr(cond.condition()),
+                    rewriteExpr(cond.trueExpr()), rewriteExpr(cond.falseExpr())));
         }
         // Lambda表达式体:重写内部表达式
         if (e instanceof LambdaExpr lambda) {

@@ -47,10 +47,8 @@ final class StatementUtils {
 
     // 在结构化时绑定原始方法, 后续匿名类内联或方法改名不会改变指令归属.
     static <T extends Statement> T trace(T statement, LinearIr ir, int offset) {
-        if (statement != null && ir != null && ir.owner() != null && offset >= 0) {
-            var method = ir.method();
-            String key = method.name() + method.descriptor();
-            statement.setOrigins(List.of(new Statement.Origin(ir.owner(), key, offset)));
+        if (statement != null && !(statement instanceof BlockStatement)) {
+            statement.setOrigins(origins(ir, offset));
         }
         return statement;
     }
@@ -58,6 +56,15 @@ final class StatementUtils {
     // 分支语句锚定实际测试指令, 而不是可能包含其他计算的基本块首地址.
     static <T extends Statement> T branch(T statement, LinearIr ir, BasicBlock block) {
         return block != null && block.endsWithConditionalJump() ? trace(statement, ir, block.endOffset()) : statement;
+    }
+
+    // 只接受真实方法的指令地址, 不从分组或前后语句猜测来源.
+    static List<Statement.Origin> origins(LinearIr ir, int offset) {
+        if (ir == null || ir.owner() == null || offset < 0) {
+            return List.of();
+        }
+        var method = ir.method();
+        return List.of(new Statement.Origin(ir.owner(), method.name() + method.descriptor(), offset));
     }
 
     private StatementUtils() {}

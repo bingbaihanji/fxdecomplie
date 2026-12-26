@@ -157,9 +157,9 @@ public class StringConcatRewriter implements RewriteRule {
             for (Expression arg : inv.arguments()) {
                 newArgs.add(rewriteExpr(arg));
             }
-            return new InvocationExpr(
+            return e.derived(new InvocationExpr(
                     inv.target() != null ? rewriteExpr(inv.target()) : null,
-                    inv.methodName(), newArgs, inv.returnType());
+                    inv.methodName(), newArgs, inv.returnType()));
         }
 
         return e;

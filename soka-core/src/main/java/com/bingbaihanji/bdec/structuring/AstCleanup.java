@@ -227,7 +227,7 @@ final class AstCleanup {
             return expr;
         }
         boolean boolVal = ann.getBoolean(com.bingbaihanji.bdec.semantic.SemanticAnnotation.KEY_BOOLEAN_VALUE);
-        return new LitExpr(boolVal, JavaType.BOOLEAN);
+        return expr.derived(new LitExpr(boolVal, JavaType.BOOLEAN));
     }
 
     /** 检查语句树是否包含 synchronized 块注解.
@@ -647,9 +647,7 @@ final class AstCleanup {
                 if (cb != c.body()) {
                     changed = true;
                 }
-                cc.add(cb == c.body() ? c : new TryStatement.CatchClause(
-                        c.exceptionType(), c.varName(),
-                        cb != null ? cb : new BlockStatement(List.of())));
+                cc.add(cb == c.body() ? c : c.withBody(cb != null ? cb : new BlockStatement(List.of())));
             }
             Statement fin = t.finallyBody() != null
                     ? stripSyntheticVoidReturns(t.finallyBody()) : null;
@@ -773,9 +771,7 @@ final class AstCleanup {
                 if (cb != c.body()) {
                     changed = true;
                 }
-                cc.add(cb == c.body() ? c : new TryStatement.CatchClause(
-                        c.exceptionType(), c.varName(),
-                        cb != null ? cb : new BlockStatement(List.of())));
+                cc.add(cb == c.body() ? c : c.withBody(cb != null ? cb : new BlockStatement(List.of())));
             }
             Statement fin = t.finallyBody() != null
                     ? stripByOffsetRanges(t.finallyBody(), ranges) : null;

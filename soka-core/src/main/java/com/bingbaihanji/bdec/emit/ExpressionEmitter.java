@@ -404,6 +404,7 @@ public class ExpressionEmitter implements AstVisitor<Void, Void> {
      * @param expr 要发射的表达式节点
      */
     public void emit(Expression expr) {
+        w.mark(expr.origins());
         switch (expr.kind()) {
             case VARIABLE -> emitVar((VarExpr) expr);
             case LITERAL -> emitLiteral((LitExpr) expr);

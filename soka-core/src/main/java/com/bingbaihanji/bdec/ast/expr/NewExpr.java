@@ -142,8 +142,8 @@ public final class NewExpr extends Expression {
         if (diamond) {
             return this;
         }
-        return new NewExpr(instantiatedType, dimensions, constructorArgs,
-                anonymousBody, arrayInitializer, typeAnnotations, true);
+        return derived(new NewExpr(instantiatedType, dimensions, constructorArgs,
+                anonymousBody, arrayInitializer, typeAnnotations, true));
     }
 
     @Override

@@ -1,7 +1,10 @@
 package com.bingbaihanji.bdec.ast.expr;
 
 import com.bingbaihanji.bdec.ast.AstNode;
+import com.bingbaihanji.bdec.ast.stmt.Statement;
 import com.bingbaihanji.bdec.type.JavaType;
+
+import java.util.List;
 
 /**
  * 表达式抽象基类.
@@ -14,6 +17,25 @@ import com.bingbaihanji.bdec.type.JavaType;
  * </ul>
  */
 public abstract class Expression implements AstNode {
+
+    // 只记录当前运算自身的指令. 子表达式在各自的发射行定位, 不跨入匿名类或 lambda 体.
+    private List<Statement.Origin> origins = List.of();
+
+    /** 返回此运算的真实来源, 合成节点默认为空. */
+    public List<Statement.Origin> origins() {
+        return origins;
+    }
+
+    /** 记录当前表达式对应的指令, 包括合并的分配与构造调用. */
+    public void setOrigins(List<Statement.Origin> origins) {
+        this.origins = List.copyOf(origins);
+    }
+
+    /** 将运算来源传递给同一表达式的重建节点, 不用于已有的共享子节点. */
+    public <T extends Expression> T derived(T replacement) {
+        replacement.setOrigins(origins);
+        return replacement;
+    }
 
     /** 表达式推断出的结果类型 */
     private JavaType inferredType;

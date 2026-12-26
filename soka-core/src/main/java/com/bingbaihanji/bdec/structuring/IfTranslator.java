@@ -171,6 +171,7 @@ public final class IfTranslator {
                 }
                 com.bingbaihanji.bdec.ast.stmt.ReturnStatement ret =
                         new com.bingbaihanji.bdec.ast.stmt.ReturnStatement(retCond);
+                StatementUtils.branch(ret, ir, ifInfo.header());
                 // 保留头组中条件之前的语句(如 new Alert(...)/setTitle 等
                 // 构造与配置调用)——此前直接返回会丢失这些语句导致引用未声明变量.
                 if (!preIfStmts.isEmpty()) {
@@ -224,6 +225,7 @@ public final class IfTranslator {
                 retCond = ExprCleanup.applyGenericReturnCast(retCond,
                         ops.genericMethodReturnType(), null);
                 Statement ret = new com.bingbaihanji.bdec.ast.stmt.ReturnStatement(retCond);
+                StatementUtils.branch(ret, ir, ifInfo.header());
                 // 前置头组的非条件语句(如 Integer a = 1000; b = 1000; 位于
                 // 条件之前)——此前直接返回会丢失这些声明(引用未声明变量).
                 if (!preIfStmts.isEmpty()) {
@@ -262,6 +264,8 @@ public final class IfTranslator {
                             && ue.operator() == UnaryOperator.NOT)
                             ? new CondExpr(ue.operand(), falseVal, trueVal)
                             : new CondExpr(branchCond, trueVal, falseVal);
+                    // 分支折叠进值时, 消费该值的语句才是条件的实际输出位置.
+                    ternary.setOrigins(StatementUtils.origins(ir, ifInfo.header().endOffset()));
                     ops.registerPhiReplacement(phi.id(), ternary);
                     // 抑制空 if,声明由 follow 组生成;但头组的非条件语句
                     //(条件之前的局部声明)必须保留,否则引用未声明变量.
@@ -1253,6 +1257,10 @@ public final class IfTranslator {
         // 值块在合并块(follow)汇合为 RETURN←PHI(方法直接返回布尔)
         // 或 STORE←PHI(布尔结果存入变量,后续使用,如 boolean r = a && b).
         // 仅从值块求公共后继(consume 含双后继的 C2 会干扰).
+        // 两次跳转共同决定短路表达式, 不扩展到分支体中的其他指令.
+        var branches = new ArrayList<>(StatementUtils.origins(ir, header.endOffset()));
+        branches.addAll(StatementUtils.origins(ir, c2.endOffset()));
+        combined.setOrigins(branches);
         BasicBlock merge = commonSuccessorOf(valueBlocks, graph);
         // STORE 形态:registerPhiReplacement 使 follow 的 STORE r←PHI 还原为
         // r = (a OP b),声明语句由 follow 组生成——故不消费合并块,

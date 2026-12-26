@@ -135,19 +135,17 @@ public class SwitchPatternMatchRewriter implements RewriteRule {
         if (s instanceof TryStatement t) {
             List<TryStatement.CatchClause> newCatches = new ArrayList<>();
             for (TryStatement.CatchClause cc : t.catchClauses()) {
-                newCatches.add(new TryStatement.CatchClause(
-                        cc.exceptionType(), cc.varName(),
-                        rewriteStatement(cc.body())));
+                newCatches.add(cc.withBody(rewriteStatement(cc.body())));
             }
-            return new TryStatement(
+            return t.rebuild(
                     rewriteStatement(t.tryBody()),
                     newCatches,
                     t.finallyBody() != null ? rewriteStatement(t.finallyBody()) : null,
                     t.resources());
         }
         if (s instanceof SynchronizedStatement sync) {
-            return new SynchronizedStatement(sync.monitorObject(),
-                    rewriteStatement(sync.body()));
+            return sync.derived(new SynchronizedStatement(sync.monitorObject(),
+                    rewriteStatement(sync.body())));
         }
         if (s instanceof SwitchStatement sw) {
             List<SwitchStatement.CaseGroup> newCases = new ArrayList<>();

@@ -90,7 +90,7 @@ public class TryResourceRewriter implements RewriteRule {
             return detectTryResource(new BlockStatement(stmts));
         }
         if (stmt instanceof TryStatement ts) {
-            TryStatement rewritten = new TryStatement(
+            TryStatement rewritten = ts.rebuild(
                     rewriteBlock(ts.tryBody()),
                     rewriteCatches(ts.catchClauses()),
                     ts.finallyBody() != null ? rewriteBlock(ts.finallyBody()) : null,
@@ -131,8 +131,8 @@ public class TryResourceRewriter implements RewriteRule {
         if (stmt instanceof com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement sy) {
             Statement body = rewriteBlock(sy.body());
             return body != sy.body()
-                    ? new com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement(
-                    sy.monitorObject(), body) : sy;
+                    ? sy.derived(new com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement(
+                    sy.monitorObject(), body)) : sy;
         }
         return stmt;
     }
@@ -157,7 +157,7 @@ public class TryResourceRewriter implements RewriteRule {
         Statement newFinally = removeCloseFromFinally(ts.finallyBody(), res.varName());
         List<TryStatement.Resource> resources = new ArrayList<>(ts.resources());
         resources.add(0, res);
-        return foldInnerResources(new TryStatement(new BlockStatement(stmts),
+        return foldInnerResources(ts.rebuild(new BlockStatement(stmts),
                 ts.catchClauses(), newFinally, resources));
     }
 
@@ -167,7 +167,7 @@ public class TryResourceRewriter implements RewriteRule {
         for (TryStatement.CatchClause cc : clauses) {
             Statement body = rewriteBlock(cc.body());
             out.add(body == cc.body() ? cc
-                    : new TryStatement.CatchClause(cc.exceptionType(), cc.varName(), body));
+                    : cc.withBody(body));
         }
         return out;
     }
@@ -280,7 +280,7 @@ public class TryResourceRewriter implements RewriteRule {
             stmts.remove(i);
 
             TryStatement newTry = foldInnerResources(
-                    new TryStatement(newTryBody, catchClauses, newFinally, resources));
+                    ts.rebuild(newTryBody, catchClauses, newFinally, resources));
             stmts.add(i, newTry);
             return new BlockStatement(stmts);
         }
@@ -370,7 +370,7 @@ public class TryResourceRewriter implements RewriteRule {
         if (!changed) {
             return ts;
         }
-        return new TryStatement(new BlockStatement(stmts), ts.catchClauses(),
+        return ts.rebuild(new BlockStatement(stmts), ts.catchClauses(),
                 ts.finallyBody(), resources);
     }
 

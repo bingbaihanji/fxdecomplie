@@ -193,11 +193,9 @@ public class EnumSwitchRewriter implements RewriteRule {
         if (s instanceof TryStatement t) {
             List<TryStatement.CatchClause> newCatches = new ArrayList<>();
             for (TryStatement.CatchClause cc : t.catchClauses()) {
-                newCatches.add(new TryStatement.CatchClause(
-                        cc.exceptionType(), cc.varName(),
-                        rewriteStatement(cc.body(), switchMapFieldNames, context)));
+                newCatches.add(cc.withBody(rewriteStatement(cc.body(), switchMapFieldNames, context)));
             }
-            return new TryStatement(
+            return t.rebuild(
                     rewriteStatement(t.tryBody(), switchMapFieldNames, context),
                     newCatches,
                     t.finallyBody() != null
@@ -205,8 +203,8 @@ public class EnumSwitchRewriter implements RewriteRule {
                     t.resources());
         }
         if (s instanceof SynchronizedStatement sync) {
-            return new SynchronizedStatement(sync.monitorObject(),
-                    rewriteStatement(sync.body(), switchMapFieldNames, context));
+            return sync.derived(new SynchronizedStatement(sync.monitorObject(),
+                    rewriteStatement(sync.body(), switchMapFieldNames, context)));
         }
         if (s instanceof SwitchStatement sw) {
             return rewriteSwitch(sw, switchMapFieldNames, context);

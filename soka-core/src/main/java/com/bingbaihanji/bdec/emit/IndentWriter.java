@@ -17,7 +17,12 @@ public class IndentWriter {
 
     // 记录最终写入行, 保留同一行内所有真实来源.
     void mark(Statement statement) {
-        for (var origin : statement.origins()) {
+        mark(statement.origins());
+    }
+
+    // 在真正输出运算或处理器头时记录当前行, 与语句共享最终行号修正.
+    void mark(List<Statement.Origin> origins) {
+        for (var origin : origins) {
             positions.add(new SourcePosition(origin.owner(), origin.method(), origin.offset(), currentLine));
         }
     }

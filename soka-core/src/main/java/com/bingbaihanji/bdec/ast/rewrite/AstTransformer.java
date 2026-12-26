@@ -84,7 +84,14 @@ public abstract class AstTransformer implements AstVisitor<AstNode, Void> {
 
     protected Expression transformExpr(Expression e) {
         AstNode r = visitExpression(e, null);
-        return r instanceof Expression expr ? expr : e;
+        if (r instanceof Expression expr && expr != e) {
+            // 重建同一运算时保留原始地址, 不覆盖替换成已有操作数时的来源.
+            if (expr.origins().isEmpty() && expr.kind() == e.kind()) {
+                expr.setOrigins(e.origins());
+            }
+            return expr;
+        }
+        return e;
     }
 
     protected Statement transformStmt(Statement s) {
@@ -249,8 +256,7 @@ public abstract class AstTransformer implements AstVisitor<AstNode, Void> {
             if (body != cc.body()) {
                 changed = true;
             }
-            newCatches.add(new TryStatement.CatchClause(
-                    cc.exceptionType(), cc.varName(), body));
+            newCatches.add(cc.withBody(body));
         }
         Statement finBody = s.finallyBody() != null
                 ? transformStmt(s.finallyBody()) : null;

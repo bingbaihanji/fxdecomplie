@@ -120,9 +120,12 @@ public class ForEachRewriter implements RewriteRule {
                 ForEachCandidate arrayResult = matchArrayForEach(stmts, i);
                 if (arrayResult != null) {
                     Statement arrayLoop = stmts.remove(i + 2);
-                    stmts.remove(i + 1);
-                    stmts.remove(i);
-                    stmts.add(i, arrayLoop.derived(buildForEach(arrayResult)));
+                    Statement index = stmts.remove(i + 1);
+                    Statement array = stmts.remove(i);
+                    // 数组初始化, 元素读取和自增都被折叠进循环头. 循环体仍单独发射.
+                    var body = getBodyStatements(((LoopStatement) arrayLoop).body());
+                    stmts.add(i, Statement.folded(buildForEach(arrayResult), arrayLoop, array, index,
+                            body.getFirst(), body.getLast()));
                     changed = true;
                     break;
                 }
@@ -152,7 +155,7 @@ public class ForEachRewriter implements RewriteRule {
                 // 用增强 for-each 循环替换 Iterator 声明和 while 循环
                 stmts.remove(i + 1);
                 stmts.remove(i);
-                stmts.add(i, loop.derived(buildForEach(result)));
+                stmts.add(i, Statement.folded(buildForEach(result), loop, s));
                 changed = true;
                 break;
             }

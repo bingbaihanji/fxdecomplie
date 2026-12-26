@@ -151,7 +151,9 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
         if (stmt.sourceOffset() >= 0) {
             lineMapping.putIfAbsent(w.currentLine(), stmt.sourceOffset());
         }
-        if (!(stmt instanceof LoopStatement loop && loop.loopKind() == LoopStatement.LoopKind.DO_WHILE)) {
+        // finally 与 do-while 的来源属于尾部关键字, 不是起始行.
+        if (!(stmt instanceof TryStatement)
+                && !(stmt instanceof LoopStatement loop && loop.loopKind() == LoopStatement.LoopKind.DO_WHILE)) {
             w.mark(stmt);
         }
         switch (stmt.kind()) {
@@ -558,11 +560,13 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
             }
             emitBranched(tryStmt.tryBody());
             for (TryStatement.CatchClause cc : tryStmt.catchClauses()) {
+                w.mark(cc.origins());
                 w.space().token("catch").space().write("(")
                         .write(cc.exceptionType()).space().write(cc.varName()).write(")").space();
                 emitBranched(cc.body());
             }
             if (hasFinally) {
+                w.mark(tryStmt);
                 w.space().token("finally").space();
                 emitBranched(tryStmt.finallyBody());
             }

@@ -47,8 +47,7 @@ final class DexReplayVerifier {
         }
         int locals = Math.max(actual.maxLocals, slots.stream().mapToInt(Integer::intValue).max().orElse(0) + 2);
         int count = actual.instructions.size();
-        // dex2jar 可能低估 maxStack. 每条指令最多新增两个栈槽, 同时限制所有分析帧的总容量.
-        int stack = Math.min(2 * count, MAX_FRAME_CELLS / count - locals);
+        int stack = stackLimit(count, locals);
         if (stack <= 0 || Thread.currentThread().isInterrupted()) {
             return false;
         }
@@ -73,6 +72,11 @@ final class DexReplayVerifier {
             actual.maxLocals = oldLocals;
             actual.maxStack = oldStack;
         }
+    }
+
+    // dex2jar 可能低估 maxStack. 每条指令最多新增两个栈槽, 同时限制所有分析帧的总容量.
+    static int stackLimit(int count, int locals) {
+        return count <= 0 ? 0 : Math.min(2 * count, MAX_FRAME_CELLS / count - locals);
     }
 
     // 只变更本次分析的临时槽号, 不影响真实 class 和重放行号标记.

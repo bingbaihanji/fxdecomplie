@@ -100,7 +100,7 @@ public final class ExprTranslator {
                             new com.bingbaihanji.bdec.ast.stmt.VariableDeclaration(
                                     JavaType.classType("java/lang/Throwable"),
                                     v.name(), null),
-                            new ThrowStatement(thrown)));
+                            StatementUtils.trace(new ThrowStatement(thrown), ops.currentIr(), insn.sourceOffset())));
                 }
                 yield new ThrowStatement(thrown);
             }
@@ -189,6 +189,30 @@ public final class ExprTranslator {
      * INSTANCE_OF,ARRAY_LOAD,ARRAY_STORE,ARRAY_LENGTH,INC,THROW,PHI 等.
      */
     public Expression translateExpr(IrInstruction insn) {
+        Expression result = buildExpression(insn);
+        // PHI 和栈占位没有物理指令. THROW 复用被抛表达式, 其自身由语句记录.
+        if (result == null || insn.opcode() == IrOpcode.PHI || insn.opcode() == IrOpcode.THROW
+                || insn.opcode() == IrOpcode.STACK_LOAD || insn.opcode() == IrOpcode.STACK_STORE) {
+            return result;
+        }
+        var ir = ops.currentIr();
+        var origins = StatementUtils.origins(ir, insn.sourceOffset());
+        if (insn.opcode() == IrOpcode.NEW && ops.currentNewToInit().containsKey(insn.id())) {
+            // 只关联通过接收者身份验证的初始化调用, 不按类名匹配嵌套 new.
+            origins = new ArrayList<>(origins);
+            for (var init : ops.currentNewToInit().get(insn.id())) {
+                origins.addAll(StatementUtils.origins(ir, init.sourceOffset()));
+            }
+        }
+        // 布尔条件可能直接返回共享的 PHI 操作数, 不将本次分支回写到其他引用.
+        if (result.origins().isEmpty()) {
+            result.setOrigins(origins);
+        }
+        return result;
+    }
+
+    // 构造当前运算, 递归操作数仍通过 translateExpr 独立记录.
+    private Expression buildExpression(IrInstruction insn) {
         return switch (insn.opcode()) {
 
             // 常量

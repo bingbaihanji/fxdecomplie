@@ -728,8 +728,7 @@ public final class BlockReducer implements ReducerOps {
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.TryStatement t) {
             List<com.bingbaihanji.bdec.ast.stmt.TryStatement.CatchClause> catches = new ArrayList<>();
             for (var cc : t.catchClauses()) {
-                catches.add(new com.bingbaihanji.bdec.ast.stmt.TryStatement.CatchClause(
-                        cc.exceptionType(), cc.varName(), flattenNestedBlocks(cc.body())));
+                catches.add(cc.withBody(flattenNestedBlocks(cc.body())));
             }
             return Statement.inheritSourceOffset(t, new com.bingbaihanji.bdec.ast.stmt.TryStatement(
                     flattenNestedBlocks(t.tryBody()), catches,

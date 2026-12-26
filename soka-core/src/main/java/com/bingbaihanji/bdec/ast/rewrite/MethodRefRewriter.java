@@ -173,7 +173,7 @@ public class MethodRefRewriter implements RewriteRule {
                 }
             }
 
-            return new InvocationExpr(newTarget, name, newArgs, inv.returnType());
+            return e.derived(new InvocationExpr(newTarget, name, newArgs, inv.returnType()));
         }
         // 方法引用 LambdaExpr:附着显式类型实参上的类型注解(C::<@A String>id)
         if (annotator != null && e instanceof LambdaExpr lambda && lambda.isMethodRef()) {

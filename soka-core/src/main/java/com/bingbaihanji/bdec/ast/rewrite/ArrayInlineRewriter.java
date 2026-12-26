@@ -109,6 +109,12 @@ public class ArrayInlineRewriter implements RewriteRule {
                             ? stripArrayDim(vd.type()) : vd.type();
                     NewExpr inline = new NewExpr(vd.type(), List.of(), List.of(),
                             List.of(), elems);
+                    // 数组和各元素写入被折叠为同一初始化表达式, 保留被删除语句的来源.
+                    var origins = new ArrayList<>(ne.origins());
+                    for (var removed : stmts.subList(i, j)) {
+                        origins.addAll(removed.origins());
+                    }
+                    inline.setOrigins(origins);
                     // 删除声明与赋值;替换引用处
                     List<Statement> newStmts = new ArrayList<>();
                     for (int k = 0; k < i; k++) {
@@ -226,9 +232,8 @@ public class ArrayInlineRewriter implements RewriteRule {
             return es.derived(new ExpressionStatement(replaceVarInExpr(es.expression(), varName, inline)));
         }
         if (s instanceof VariableDeclaration vd && vd.initializer() != null) {
-            return new VariableDeclaration(vd.type(), vd.name(),
-                    replaceVarInExpr(vd.initializer(), varName, inline),
-                    vd.typeAnnotations());
+            return vd.derived(new VariableDeclaration(vd.type(), vd.name(),
+                    replaceVarInExpr(vd.initializer(), varName, inline), vd.typeAnnotations()));
         }
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.ReturnStatement rs && rs.value() != null) {
             return rs.derived(new com.bingbaihanji.bdec.ast.stmt.ReturnStatement(
@@ -257,22 +262,22 @@ public class ArrayInlineRewriter implements RewriteRule {
             return varName.equals(v.name()) ? inline : e;
         }
         if (e instanceof com.bingbaihanji.bdec.ast.expr.BinExpr b) {
-            return new com.bingbaihanji.bdec.ast.expr.BinExpr(b.operator(),
+            return e.derived(new com.bingbaihanji.bdec.ast.expr.BinExpr(b.operator(),
                     replaceVarInExpr(b.left(), varName, inline),
-                    replaceVarInExpr(b.right(), varName, inline));
+                    replaceVarInExpr(b.right(), varName, inline)));
         }
         if (e instanceof com.bingbaihanji.bdec.ast.expr.InvocationExpr inv) {
             List<Expression> args = new ArrayList<>();
             for (Expression a : inv.arguments()) {
                 args.add(replaceVarInExpr(a, varName, inline));
             }
-            return new com.bingbaihanji.bdec.ast.expr.InvocationExpr(
+            return e.derived(new com.bingbaihanji.bdec.ast.expr.InvocationExpr(
                     inv.target() != null ? replaceVarInExpr(inv.target(), varName, inline) : null,
-                    inv.methodName(), args, inv.returnType());
+                    inv.methodName(), args, inv.returnType()));
         }
         if (e instanceof com.bingbaihanji.bdec.ast.expr.CastExpr cast) {
-            return new com.bingbaihanji.bdec.ast.expr.CastExpr(cast.targetType(),
-                    replaceVarInExpr(cast.operand(), varName, inline));
+            return e.derived(new com.bingbaihanji.bdec.ast.expr.CastExpr(cast.targetType(),
+                    replaceVarInExpr(cast.operand(), varName, inline)));
         }
         return e;
     }

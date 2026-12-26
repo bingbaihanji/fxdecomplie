@@ -55,7 +55,14 @@ public final class TryStatement extends Statement {
         this.resources = resources != null ? List.copyOf(resources) : List.of();
     }
 
-    /** @return try 块体语句 */
+    /** 重建 try 时保留仍在输出的 finally 处理器入口. */
+    public TryStatement rebuild(Statement body, List<CatchClause> catches, Statement cleanup, List<Resource> items) {
+        var result = new TryStatement(body, catches, cleanup, items);
+        // 仅保留仍然存在的 finally 入口, 不将它移到资源声明行.
+        return cleanup == null ? result : derived(result);
+    }
+
+    /** 返回 try 正文. */
     public Statement tryBody() {return tryBody;}
 
     /** @return catch 子句列表(不可变) */
@@ -89,7 +96,22 @@ public final class TryStatement extends Statement {
     /**
      * 单个 catch 子句:异常类型名称,变量名称和子句体.
      */
-    public record CatchClause(String exceptionType, String varName, Statement body) {}
+    public record CatchClause(String exceptionType, String varName, Statement body, List<Origin> origins) {
+        /** 保留旧构造入口, 合成 catch 不声明真实处理器地址. */
+        public CatchClause(String exceptionType, String varName, Statement body) {
+            this(exceptionType, varName, body, List.of());
+        }
+
+        /** 处理器入口独立于正文, 空 catch 也可定位. */
+        public CatchClause {
+            origins = List.copyOf(origins);
+        }
+
+        /** 重写正文时保留异常表对应的入口. */
+        public CatchClause withBody(Statement replacement) {
+            return new CatchClause(exceptionType, varName, replacement, origins);
+        }
+    }
 
     /**
      * try-with-resources 的单个资源声明:{@code Type varName = init}.

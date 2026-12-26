@@ -88,10 +88,9 @@ public class PatternMatchRewriter implements RewriteRule {
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.TryStatement t) {
             List<com.bingbaihanji.bdec.ast.stmt.TryStatement.CatchClause> catches = new ArrayList<>();
             for (var cc : t.catchClauses()) {
-                catches.add(new com.bingbaihanji.bdec.ast.stmt.TryStatement.CatchClause(
-                        cc.exceptionType(), cc.varName(), rewriteStatement(cc.body())));
+                catches.add(cc.withBody(rewriteStatement(cc.body())));
             }
-            return new com.bingbaihanji.bdec.ast.stmt.TryStatement(
+            return t.rebuild(
                     rewriteStatement(t.tryBody()), catches,
                     t.finallyBody() != null ? rewriteStatement(t.finallyBody()) : null,
                     t.resources());
@@ -110,8 +109,8 @@ public class PatternMatchRewriter implements RewriteRule {
                     sw.discriminant(), cases, sw.isExpression()));
         }
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement sync) {
-            return new com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement(
-                    sync.monitorObject(), rewriteStatement(sync.body()));
+            return sync.derived(new com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement(
+                    sync.monitorObject(), rewriteStatement(sync.body())));
         }
         return s;
     }
@@ -204,7 +203,7 @@ public class PatternMatchRewriter implements RewriteRule {
             Statement newThen = newBindBody;
             Statement newElse = negated ? ifStmt.thenBranch() : ifStmt.elseBranch();
 
-            stmts.set(i, new IfStatement(newCondition, newThen, newElse));
+            stmts.set(i, ifStmt.derived(new IfStatement(newCondition, newThen, newElse)));
             return new BlockStatement(stmts);
         }
         return bs;
@@ -274,7 +273,7 @@ public class PatternMatchRewriter implements RewriteRule {
                 match.testExpr, new VarExpr(match.typeName + " " + varName));
         Statement body = rest.size() == 1 ? rest.get(0) : new BlockStatement(rest);
         List<Statement> out = new ArrayList<>(stmts.subList(0, i));
-        out.add(new IfStatement(newCond, body, null));
+        out.add(stmts.get(i).derived(new IfStatement(newCond, body, null)));
         return new BlockStatement(out);
     }
 

@@ -65,7 +65,7 @@ public final class FinallyRecognizer {
         // 合并:遍历扁平的语句列表,将具有相同处理器的相邻 TryStatement 合并为一个
         List<Statement> result = new ArrayList<>();
         List<Statement> pendingTryBodies = null;
-        Statement pendingFinally = null;
+        TryStatement pendingFinally = null;
         BasicBlock pendingHandler = null;
 
         for (Statement s : stmts) {
@@ -88,7 +88,7 @@ public final class FinallyRecognizer {
                 // 开始新的待处理组
                 pendingTryBodies = new ArrayList<>();
                 pendingTryBodies.add(ts.tryBody());
-                pendingFinally = ts.finallyBody();
+                pendingFinally = ts;
                 pendingHandler = handler;
             } else {
                 // 非 try 语句:先刷新待处理组
@@ -116,14 +116,14 @@ public final class FinallyRecognizer {
     }
 
     /** 从多个 try 体和单个共享 finally 构建合并后的 TryStatement */
-    private TryStatement buildMergedTry(List<Statement> tryBodies, Statement finallyBody) {
+    private TryStatement buildMergedTry(List<Statement> tryBodies, TryStatement original) {
         Statement mergedBody;
         if (tryBodies.size() == 1) {
             mergedBody = tryBodies.get(0);
         } else {
             mergedBody = new BlockStatement(new ArrayList<>(tryBodies));
         }
-        return new TryStatement(mergedBody, List.of(), finallyBody);
+        return original.rebuild(mergedBody, List.of(), original.finallyBody(), original.resources());
     }
 
     /** 递归处理嵌套的 BlockStatement */
@@ -147,15 +147,14 @@ public final class FinallyRecognizer {
             List<TryStatement.CatchClause> catchClauses = ts.catchClauses();
             Statement finallyBody = ts.finallyBody() != null
                     ? processNested(ts.finallyBody(), tryCatchAnns) : null;
-            return new TryStatement(tryBody, catchClauses, finallyBody);
+            return ts.rebuild(tryBody, catchClauses, finallyBody, ts.resources());
         }
         return s;
     }
 
     /**
      * 使用 tryCatchAnns 将 TryStatement 映射到其处理器块.
-     * 通过检查 try 体的结构(try 入口块 ID 在 buildTryCatch 期间存储)
-     * 来推断哪个 TryStatement 源自哪个 TryCatchInfo.
+     * 只合并入口地址一致的片段, 不依赖异常表排列顺序.
      */
     private void findTryStatements(Statement s,
                                    List<TryCatchInfo> tryCatchAnns,
@@ -165,11 +164,9 @@ public final class FinallyRecognizer {
             return;
         }
         if (s instanceof TryStatement ts && ts.finallyBody() != null) {
-            // 通过检查 try 体找到匹配的 TryCatchInfo
             for (TryCatchInfo tci : tryCatchAnns) {
-                // 启发式匹配:如果是 try-finally(无 catch 子句),
-                // 大概率来自 catch-all 处理器.将其映射到处理器块用于合并.
-                if (ts.catchClauses().isEmpty()) {
+                if (ts.catchClauses().isEmpty() && ts.origins().size() == 1 && tci.handlerBlock() != null
+                        && ts.origins().getFirst().offset() == tci.handlerBlock().startOffset()) {
                     result.put(s, tci.handlerBlock());
                     break;
                 }

@@ -9,6 +9,7 @@ import com.bingbaihanji.bdec.ast.stmt.Statement;
 import com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement;
 import com.bingbaihanji.bdec.ast.stmt.ThrowStatement;
 import com.bingbaihanji.bdec.ast.stmt.TryStatement;
+import com.bingbaihanji.bdec.bytecode.opcode.Opcode;
 import com.bingbaihanji.bdec.cfg.BasicBlock;
 import com.bingbaihanji.bdec.cfg.ControlFlowGraph;
 import com.bingbaihanji.bdec.cfg.EdgeKind;
@@ -640,6 +641,23 @@ public final class TryTranslator {
         return buildTryCatch(ops, info, tryBody, ir, null);
     }
 
+    // 从异常表指向的处理器入口取异常对象绑定位置.
+    private static List<Statement.Origin> handlerOrigins(TryCatchInfo info, LinearIr ir) {
+        // 只绑定入口实际消费异常对象的指令, 不把处理器里的第一条业务语句归到 catch 行.
+        var block = info.handlerBlock();
+        if (block == null || block.instructions().isEmpty()) {
+            return List.of();
+        }
+        var first = block.instructions().getFirst();
+        int op = first.opcode();
+        if (op == Opcode.ASTORE.code() || op == Opcode.POP.code()
+                || (op >= Opcode.ASTORE_0.code() && op <= Opcode.ASTORE_3.code())) {
+            return StatementUtils.origins(ir, first.offset());
+        }
+        return List.of();
+    }
+
+    // 从受保护区域和处理器构造 try 语句.
     static TryStatement buildTryCatch(ReducerOps ops, TryCatchInfo info, Statement tryBody,
                                       LinearIr ir, Set<BasicBlock> exitBlocks) {
         // 沿 handler 区域收集所有处理器指令.
@@ -703,7 +721,9 @@ public final class TryTranslator {
             }
             tryBody = AstCleanup.stripSyntheticVoidReturns(tryBody);
 
-            return new TryStatement(tryBody, List.of(), finallyBody);
+            var result = new TryStatement(tryBody, List.of(), finallyBody);
+            result.setOrigins(handlerOrigins(info, ir));
+            return result;
         }
 
         // 常规 catch 子句
@@ -745,7 +765,7 @@ public final class TryTranslator {
         catchClauses.add(new TryStatement.CatchClause(
                 excType != null ? excType : "Exception",
                 catchVarName,
-                handlerBody));
+                handlerBody, handlerOrigins(info, ir)));
         tryBody = AstCleanup.stripSyntheticVoidReturns(tryBody);
         return new TryStatement(tryBody, catchClauses, null);
     }
