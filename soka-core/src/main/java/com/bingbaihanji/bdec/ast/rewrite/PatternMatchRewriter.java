@@ -78,9 +78,9 @@ public class PatternMatchRewriter implements RewriteRule {
             return detectPatternMatch(new BlockStatement(rewritten));
         }
         if (s instanceof IfStatement i) {
-            return new IfStatement(i.condition(),
+            return i.derived(new IfStatement(i.condition(),
                     rewriteStatement(i.thenBranch()),
-                    i.elseBranch() != null ? rewriteStatement(i.elseBranch()) : null);
+                    i.elseBranch() != null ? rewriteStatement(i.elseBranch()) : null));
         }
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.LoopStatement l) {
             return withLoopBody(l, rewriteStatement(l.body()));
@@ -106,8 +106,8 @@ public class PatternMatchRewriter implements RewriteRule {
                 cases.add(new com.bingbaihanji.bdec.ast.stmt.SwitchStatement.CaseGroup(
                         cg.labels(), body, cg.isDefault()));
             }
-            return new com.bingbaihanji.bdec.ast.stmt.SwitchStatement(
-                    sw.discriminant(), cases, sw.isExpression());
+            return sw.derived(new com.bingbaihanji.bdec.ast.stmt.SwitchStatement(
+                    sw.discriminant(), cases, sw.isExpression()));
         }
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement sync) {
             return new com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement(

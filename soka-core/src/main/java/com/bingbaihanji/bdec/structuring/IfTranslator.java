@@ -298,7 +298,7 @@ public final class IfTranslator {
                 && cond != null) {
             Statement smallIf = new IfStatement(AstCleanup.negateCond(cond), elseBody, null);
             List<Statement> combined = new ArrayList<>(preIfStmts);
-            combined.add(smallIf);
+            combined.add(StatementUtils.branch(smallIf, ir, ifInfo.header()));
             combined.add(thenBody);
             return new BlockStatement(combined);
         }
@@ -307,6 +307,7 @@ public final class IfTranslator {
                 thenBody != null ? thenBody : new BlockStatement(List.of()),
                 elseBody);
 
+        StatementUtils.branch(s, ir, ifInfo.header());
         // 如有前导语句,将其前置到 IfStatement 之前
         if (!preIfStmts.isEmpty()) {
             List<Statement> combined = new ArrayList<>(preIfStmts);

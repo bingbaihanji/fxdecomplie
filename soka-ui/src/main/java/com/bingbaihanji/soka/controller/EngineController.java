@@ -310,7 +310,9 @@ public final class EngineController {
             try {
                 var engine = context.openFile().engine();
                 var options = DecompilerOptions.forEngine(owner.config(), engine);
-                DecompilerRunner.dexSourceMap(context.workspace(), path, engine, options).ifPresent(map -> {
+                var positions = DecompilerRunner.dexSourceMap(context.workspace(), path, engine, options,
+                        method.owner(), key, flow);
+                positions.ifPresent(map -> {
                     String generated = RenameService.applyRenames(map.source(), context.workspaceHash(), ownerName);
                     links.addPositions(flow, method.owner(), key, source, generated, map.positions());
                 });

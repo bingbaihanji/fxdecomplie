@@ -1,18 +1,22 @@
 package com.bingbaihanji.soka.service.decompile;
 
 import com.bingbaihanji.soka.api.decompiler.DecompilerContext;
-import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
-import com.bingbaihanji.soka.decompiler.DecompilerFactory;
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
+import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
+import com.bingbaihanji.soka.bytecode.MethodFlow;
+import com.bingbaihanji.soka.decompiler.BdecDecompiler;
+import com.bingbaihanji.soka.decompiler.DecompileOutcome;
+import com.bingbaihanji.soka.decompiler.DecompilerFactory;
+import com.bingbaihanji.soka.decompiler.FailureKind;
 import com.bingbaihanji.soka.model.comment.CommentScope;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
-import com.bingbaihanji.soka.decompiler.DecompileOutcome;
-import com.bingbaihanji.soka.decompiler.FailureKind;
-import com.bingbaihanji.soka.util.cache.LruCache;
-import com.bingbaihanji.soka.util.i18n.I18nUtil;
+import com.bingbaihanji.soka.service.android.DexInstructionOrigins;
 import com.bingbaihanji.soka.service.archive.WorkspaceByteReader;
 import com.bingbaihanji.soka.service.task.BackgroundTasks;
+import com.bingbaihanji.soka.service.workspace.WorkspaceClassBytecodeProvider;
+import com.bingbaihanji.soka.util.cache.LruCache;
+import com.bingbaihanji.soka.util.i18n.I18nUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -302,17 +306,35 @@ public final class DecompilerRunner {
     /** 位置查询不读取转换后的 class, 不触发引擎回退, 失败时仍可使用原始 Smali. */
     public static Optional<DexDecompiler.SourceMap> dexSourceMap(Workspace workspace, String path,
                                                                DecompilerTypeEnum engine, Map<String, String> options) {
+        return dexSourceMap(workspace, path, engine, options, null, null, null);
+    }
+
+    /** bdec 仅为当前 CFG 方法关联 class 和 DEX, 其他引擎沿用原生位置接口. */
+    public static Optional<DexDecompiler.SourceMap> dexSourceMap(Workspace workspace, String path,
+            DecompilerTypeEnum engine, Map<String, String> options, String owner, String key, MethodFlow flow) {
         Future<Optional<DexDecompiler.SourceMap>> work = null;
         try {
-            if (!ClassSourceService.usesDex(workspace, engine)) {
+            if (DecompilerTypeEnum.BDEC.equals(engine) && workspace.kind().isAndroid() && flow != null) {
+                work = executor.submit(() -> {
+                    var provider = new WorkspaceClassBytecodeProvider(workspace);
+                    var input = workspace.dexInput(owner).orElseThrow();
+                    byte[] bytes = provider.getClassBytes(owner);
+                    var offsets = DexInstructionOrigins.trace(input, owner, key, flow, bytes);
+                    // 查询源码时复用已核验的字节, 匿名类由外层类的依赖解析回调加载.
+                    var context = DecompilerContext.of(name -> owner.equals(name) ? bytes : provider.getClassBytes(name),
+                            options, null, CommentScope.workspaceHash(workspace));
+                    return BdecDecompiler.sourceMap(path, context, owner, key, offsets);
+                });
+            } else if (ClassSourceService.usesDex(workspace, engine)) {
+                var input = workspace.dexInput(path).orElseThrow();
+                var context = DecompilerContext.withOptions(options, CommentScope.workspaceHash(workspace));
+                work = executor.submit(() -> {
+                    var plugin = (DexDecompiler) DecompilerFactory.getDecompiler(engine);
+                    return plugin.sourceMap(path, input, context);
+                });
+            } else {
                 return Optional.empty();
             }
-            var input = workspace.dexInput(path).orElseThrow();
-            var context = DecompilerContext.withOptions(options, CommentScope.workspaceHash(workspace));
-            work = executor.submit(() -> {
-                var plugin = (DexDecompiler) DecompilerFactory.getDecompiler(engine);
-                return plugin.sourceMap(path, input, context);
-            });
             return work.get(5, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

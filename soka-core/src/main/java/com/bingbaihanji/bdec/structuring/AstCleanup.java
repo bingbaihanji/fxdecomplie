@@ -156,7 +156,7 @@ final class AstCleanup {
                     && !StatementUtils.isVoidExpr(es.expression())
                     && !StatementUtils.isAssignExpr(es.expression())
                     && isCompatibleReturnValue(es.expression(), returnType)) {
-                result.set(i, new ReturnStatement(es.expression()));
+                result.set(i, es.derived(new ReturnStatement(es.expression())));
                 // 截断其后的所有语句(return 后不可达)
                 if (i + 1 < result.size()) {
                     result = new ArrayList<>(result.subList(0, i + 1));
@@ -512,17 +512,17 @@ final class AstCleanup {
                 Statement thenStripped = stripMatchingFinally(i.thenBranch(), patterns);
                 Statement elseStripped = i.elseBranch() != null
                         ? stripMatchingFinally(i.elseBranch(), patterns) : null;
-                return new IfStatement(i.condition(),
+                return i.derived(new IfStatement(i.condition(),
                         thenStripped != null ? thenStripped : new BlockStatement(List.of()),
-                        elseStripped);
+                        elseStripped));
             }
 
             // 递归处理 LoopStatement 的方法体
             case LoopStatement l -> {
                 Statement bodyStripped = stripMatchingFinally(l.body(), patterns);
-                return new LoopStatement(
+                return l.derived(new LoopStatement(
                         l.loopKind(), l.condition(),
-                        bodyStripped != null ? bodyStripped : new BlockStatement(List.of()));
+                        bodyStripped != null ? bodyStripped : new BlockStatement(List.of())));
             }
 
             // 不递归剥离嵌套 TryStatement 的 try/catch 体:

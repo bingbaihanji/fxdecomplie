@@ -203,7 +203,7 @@ public class AnonymousClassRewriter implements RewriteRule {
             Statement thenB = asSingle(rewriteStatement(i.thenBranch(), anonTypes));
             Statement elseB = i.elseBranch() != null
                     ? asSingle(rewriteStatement(i.elseBranch(), anonTypes)) : null;
-            return List.of(new IfStatement(i.condition(), thenB, elseB));
+            return List.of(i.derived(new IfStatement(i.condition(), thenB, elseB)));
         }
         if (s instanceof LoopStatement l) {
             return List.of(withLoopBody(l, asSingle(rewriteStatement(l.body(), anonTypes))));
@@ -225,7 +225,7 @@ public class AnonymousClassRewriter implements RewriteRule {
                 cases.add(new SwitchStatement.CaseGroup(cg.labels(),
                         rewriteStatements(cg.body(), anonTypes), cg.isDefault()));
             }
-            return List.of(new SwitchStatement(sw.discriminant(), cases, sw.isExpression()));
+            return List.of(sw.derived(new SwitchStatement(sw.discriminant(), cases, sw.isExpression())));
         }
         if (s instanceof SynchronizedStatement sync) {
             return List.of(new SynchronizedStatement(sync.monitorObject(),

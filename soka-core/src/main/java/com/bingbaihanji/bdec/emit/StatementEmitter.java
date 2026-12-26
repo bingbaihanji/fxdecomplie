@@ -151,6 +151,9 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
         if (stmt.sourceOffset() >= 0) {
             lineMapping.putIfAbsent(w.currentLine(), stmt.sourceOffset());
         }
+        if (!(stmt instanceof LoopStatement loop && loop.loopKind() == LoopStatement.LoopKind.DO_WHILE)) {
+            w.mark(stmt);
+        }
         switch (stmt.kind()) {
             case BLOCK -> emitBlock((BlockStatement) stmt);
             case IF -> emitIf((IfStatement) stmt);
@@ -256,6 +259,7 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
             case DO_WHILE -> {
                 w.token("do").space();
                 emitBranched(l.body());
+                w.mark(l);
                 w.space().token("while").space().write("(");
                 if (l.condition() != null) {
                     exprs.emit(l.condition());
@@ -654,6 +658,7 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
                         w.dedent();
                         w.write("}").newLine();
                     } else if (s instanceof ExpressionStatement es) {
+                        w.mark(es);
                         exprs.emit(es.expression());
                         w.write(";").newLine();
                     } else {
@@ -683,6 +688,7 @@ public class StatementEmitter implements AstVisitor<Void, Void> {
                             w.dedent();
                             w.write("}").newLine();
                         } else if (s instanceof ExpressionStatement es) {
+                            w.mark(es);
                             exprs.emit(es.expression());
                             w.write(";").newLine();
                         } else {

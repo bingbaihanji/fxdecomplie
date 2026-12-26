@@ -22,6 +22,19 @@ import java.util.Set;
  */
 public class LinearIr {
 
+    // 在 SSA 重建完成后由管线绑定, 不保留类模型或加载器.
+    private String owner;
+
+    /** 保存原始 JVM 内部类名, 不使用源码中的别名. */
+    public void bindOwner(String owner) {
+        this.owner = owner;
+    }
+
+    /** 返回所属类的内部名, 单独构造的 IR 允许没有归属. */
+    public String owner() {
+        return owner;
+    }
+
     /** 关联的方法模型 */
     private final MethodModel method;
 

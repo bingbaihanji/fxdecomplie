@@ -1,0 +1,210 @@
+package com.bingbaihanji.soka.service.android;
+
+import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
+import com.bingbaihanji.soka.bytecode.MethodFlow;
+import com.googlecode.d2j.DexLabel;
+import com.googlecode.d2j.dex.Dex2Asm;
+import com.googlecode.d2j.node.DexDebugNode;
+import com.googlecode.d2j.node.DexMethodNode;
+import com.googlecode.d2j.node.insn.DexLabelStmtNode;
+import com.googlecode.d2j.node.insn.DexStmtNode;
+import com.googlecode.dex2jar.ir.IrMethod;
+import com.googlecode.dex2jar.ir.stmt.LabelStmt;
+import com.googlecode.dex2jar.ir.stmt.Stmt;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.LineNumberNode;
+import org.objectweb.asm.tree.MethodNode;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.BitSet;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** 仅在请求 CFG 时重放单个方法的转换, 将实际 class 的 JVM 字节偏移关联到原始 DEX 代码单元. */
+public final class DexInstructionOrigins {
+    // 限制额外 IR 和临时标签的规模, 超限不影响原始 DEX 构图.
+    private static final int MAX_INSTRUCTIONS = 16_384;
+
+    // 禁止实例化.
+    private DexInstructionOrigins() {
+        throw new AssertionError("utility class");
+    }
+
+    /** 只接受原始方法签名和实际转换结果都一致的指令, 不以调试行或相邻地址插值. */
+    public static Map<Integer, Integer> trace(DexDecompiler.Input input, String owner, String key,
+                                               MethodFlow flow, byte[] bytes) throws IOException {
+        if (bytes == null || flow.instructions().isEmpty() || flow.instructions().size() > MAX_INSTRUCTIONS
+                || !key.endsWith(flow.descriptor()) || Thread.currentThread().isInterrupted()) {
+            return Map.of();
+        }
+        var offsets = new ArrayList<Integer>();
+        // 直接读取原始字节位置, 不按 ASM 展开后的宽指令, 常量池索引或 switch 对齐估算长度.
+        var reader = new ClassReader(bytes) {
+            // 只回调已选方法中可执行指令的偏移.
+            @Override
+            protected void readBytecodeInstructionOffset(int offset) {
+                offsets.add(offset);
+            }
+        };
+        if (!owner.equals(reader.getClassName())) {
+            return Map.of();
+        }
+        var selector = new ClassVisitor(Opcodes.ASM9) {
+            // 参数注解解析依赖原始描述符, 不能使用无描述符的空方法节点.
+            private MethodNode selected;
+
+            // 跳过其他方法, 保证偏移表只属于目标重载.
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] errors) {
+                if (!key.equals(name + desc)) {
+                    return null;
+                }
+                if (selected != null) {
+                    throw new IllegalArgumentException("重复的 JVM 方法: " + key);
+                }
+                selected = new MethodNode(access, name, desc, signature, errors);
+                return selected;
+            }
+        };
+        reader.accept(selector, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        if (offsets.isEmpty()) {
+            return Map.of();
+        }
+        var type = DexDisassembly.readClass(input, owner, m -> key.equals(m.getName() + m.getDesc()));
+        if (type.methods == null || type.methods.size() != 1 || type.methods.getFirst().codeNode == null) {
+            return Map.of();
+        }
+        var replay = replay(type.methods.getFirst(), flow);
+        if (Thread.currentThread().isInterrupted()
+                || !Arrays.equals(normalize(selector.selected), normalize(replay))) {
+            return Map.of();
+        }
+        return match(replay, flow, offsets);
+    }
+
+    // 临时行号只作为转换内部的一基指令序号, 不写入工作区的 class 或 DEX.
+    private static MethodNode replay(DexMethodNode method, MethodFlow flow) throws IOException {
+        var converter = new Dex2Asm();
+        var ir = markOrigins(converter, method, flow);
+        var result = new MethodNode(method.access, method.method.getName(), method.method.getDesc(), null, null);
+        var context = new Dex2Asm.ClzCtx();
+        context.classDescriptor = method.method.getOwner();
+        converter.ir2j(ir, result, context);
+        return result;
+    }
+
+    // 标记每条真实指令, 转入 IR 后只保留跨过优化的语句身份.
+    private static IrMethod markOrigins(Dex2Asm converter, DexMethodNode method, MethodFlow flow) throws IOException {
+        var code = method.codeNode;
+        // 调试标签会影响 dex2jar 内联策略. 优化前还原它们, 绝不用于计算编辑器行号.
+        var debug = DexDisassembly.debugLines(code);
+        var original = new int[flow.instructions().size() + 1];
+        var marked = new ArrayList<DexStmtNode>();
+        var synthetic = new BitSet();
+        code.debugNode = new DexDebugNode();
+        int index = 0;
+        for (var stmt : code.stmts) {
+            if (!(stmt instanceof DexLabelStmtNode)) {
+                if (index >= flow.instructions().size()
+                        || !stmt.op.displayName.equals(flow.instructions().get(index).opcode())) {
+                    throw new IOException("DEX 指令序列不匹配");
+                }
+                if (marked.isEmpty() || !(marked.getLast() instanceof DexLabelStmtNode)) {
+                    marked.add(new DexLabelStmtNode(new DexLabel()));
+                    synthetic.set(index + 1);
+                }
+                var label = ((DexLabelStmtNode) marked.getLast()).label;
+                code.debugNode.visitLineNumber(++index, label);
+                original[index] = debug.getOrDefault(label, -1);
+            }
+            marked.add(stmt);
+        }
+        if (index != flow.instructions().size()) {
+            throw new IOException("DEX 指令数量不匹配");
+        }
+        code.stmts = marked;
+        var ir = converter.dex2ir(method);
+
+        var markers = new IdentityHashMap<Stmt, Integer>();
+        var extra = new ArrayList<LabelStmt>();
+        int marker = 0;
+        for (var stmt : ir.stmts) {
+            if (stmt instanceof LabelStmt label) {
+                marker = label.lineNumber > 0 && label.lineNumber < original.length ? label.lineNumber : 0;
+                if (synthetic.get(marker)) {
+                    extra.add(label);
+                }
+                label.lineNumber = marker > 0 ? original[marker] : -1;
+            } else {
+                markers.put(stmt, marker);
+            }
+        }
+        // 必须先撤掉人工标签, 否则优化器可能改变分支合并和临时变量分配.
+        extra.forEach(ir.stmts::remove);
+        if (Thread.currentThread().isInterrupted()) {
+            throw new IOException("DEX 指令追踪被中断");
+        }
+        converter.optimize(ir);
+        for (var stmt : ir.stmts) {
+            if (stmt instanceof LabelStmt existing) {
+                existing.lineNumber = -1;
+            } else {
+                var label = new LabelStmt();
+                // 合成语句显式截断上一条的来源, 不按优化后的顺序猜测.
+                label.lineNumber = markers.getOrDefault(stmt, 0);
+                ir.stmts.insertBefore(stmt, label);
+            }
+        }
+        return ir;
+    }
+
+    // 用相同的空常量池重编码指令, 校验操作数和跳转目标, 忽略调试行, 帧和不参与跳转的标签.
+    private static byte[] normalize(MethodNode method) {
+        var writer = new ClassWriter(0);
+        writer.visit(Opcodes.V17, 0, "Trace", null, "java/lang/Object", null);
+        var visitor = writer.visitMethod(0, "trace", "()V", null, null);
+        visitor.visitCode();
+        method.tryCatchBlocks.forEach(block -> block.accept(visitor));
+        for (var instruction : method.instructions) {
+            if (!(instruction instanceof LineNumberNode)) {
+                instruction.accept(visitor);
+            }
+        }
+        visitor.visitMaxs(0, 0);
+        visitor.visitEnd();
+        writer.visitEnd();
+        return writer.toByteArray();
+    }
+
+    // 只认每个存活 IR 语句的末指令, 内联到该语句中的操作数可能来自其他 DEX 指令.
+    private static Map<Integer, Integer> match(MethodNode replay, MethodFlow flow, List<Integer> offsets) {
+        var result = new HashMap<Integer, Integer>();
+        int index = offsets.size();
+        int last = -1;
+        for (var instruction = replay.instructions.getLast(); instruction != null;
+             instruction = instruction.getPrevious()) {
+            if (instruction instanceof LineNumberNode marker) {
+                if (last >= 0 && marker.line > 0 && marker.line <= flow.instructions().size()) {
+                    result.put(last, flow.instructions().get(marker.line - 1).dexOffset());
+                }
+                last = -1;
+            } else if (instruction.getOpcode() >= 0) {
+                if (--index < 0) {
+                    return Map.of();
+                }
+                if (last < 0) {
+                    last = offsets.get(index);
+                }
+            }
+        }
+        return index == 0 ? Map.copyOf(result) : Map.of();
+    }
+}

@@ -152,9 +152,9 @@ public class ArrayInlineRewriter implements RewriteRule {
             return new BlockStatement(rewritten);
         }
         if (s instanceof IfStatement i) {
-            return new IfStatement(i.condition(),
+            return i.derived(new IfStatement(i.condition(),
                     rewriteStatement(i.thenBranch()),
-                    i.elseBranch() != null ? rewriteStatement(i.elseBranch()) : null);
+                    i.elseBranch() != null ? rewriteStatement(i.elseBranch()) : null));
         }
         if (s instanceof LoopStatement l) {
             return withLoopBody(l, rewriteStatement(l.body()));
@@ -223,7 +223,7 @@ public class ArrayInlineRewriter implements RewriteRule {
     /** 在语句中替换变量引用为内联数组表达式 */
     private Statement replaceVar(Statement s, String varName, NewExpr inline) {
         if (s instanceof ExpressionStatement es) {
-            return new ExpressionStatement(replaceVarInExpr(es.expression(), varName, inline));
+            return es.derived(new ExpressionStatement(replaceVarInExpr(es.expression(), varName, inline)));
         }
         if (s instanceof VariableDeclaration vd && vd.initializer() != null) {
             return new VariableDeclaration(vd.type(), vd.name(),
@@ -231,13 +231,13 @@ public class ArrayInlineRewriter implements RewriteRule {
                     vd.typeAnnotations());
         }
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.ReturnStatement rs && rs.value() != null) {
-            return new com.bingbaihanji.bdec.ast.stmt.ReturnStatement(
-                    replaceVarInExpr(rs.value(), varName, inline));
+            return rs.derived(new com.bingbaihanji.bdec.ast.stmt.ReturnStatement(
+                    replaceVarInExpr(rs.value(), varName, inline)));
         }
         if (s instanceof IfStatement i) {
-            return new IfStatement(replaceVarInExpr(i.condition(), varName, inline),
+            return i.derived(new IfStatement(replaceVarInExpr(i.condition(), varName, inline),
                     replaceVar(i.thenBranch(), varName, inline),
-                    i.elseBranch() != null ? replaceVar(i.elseBranch(), varName, inline) : null);
+                    i.elseBranch() != null ? replaceVar(i.elseBranch(), varName, inline) : null));
         }
         if (s instanceof BlockStatement bs) {
             List<Statement> inner = new ArrayList<>();

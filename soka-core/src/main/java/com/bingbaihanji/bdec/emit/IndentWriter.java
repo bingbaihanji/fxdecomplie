@@ -1,11 +1,32 @@
 package com.bingbaihanji.bdec.emit;
 
+import com.bingbaihanji.bdec.ast.stmt.Statement;
+
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * 缩进写入器,提供带有缩进控制的流式源代码输出能力.
  * 支持缩进级别的递增/递减,行首自动缩进,行号追踪等功能,
  * 采用链式调用的流畅 API 风格.
  */
 public class IndentWriter {
+
+    // 所有嵌套发射器共用正文写入器, 不共享跨反编译请求的状态.
+    private final List<SourcePosition> positions = new ArrayList<>();
+
+    // 记录最终写入行, 保留同一行内所有真实来源.
+    void mark(Statement statement) {
+        for (var origin : statement.origins()) {
+            positions.add(new SourcePosition(origin.owner(), origin.method(), origin.offset(), currentLine));
+        }
+    }
+
+    // 导入裁剪完成后再平移到最终文件的行号.
+    List<SourcePosition> positions(int headerLines) {
+        return positions.stream().map(p -> new SourcePosition(p.owner(), p.method(), p.offset(),
+                p.line() + headerLines)).distinct().toList();
+    }
 
     /** 内部字符串构建器,累积输出的源代码文本 */
     private final StringBuilder sb = new StringBuilder();

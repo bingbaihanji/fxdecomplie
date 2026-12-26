@@ -182,10 +182,10 @@ public class EnumSwitchRewriter implements RewriteRule {
             return new BlockStatement(newStmts);
         }
         if (s instanceof IfStatement i) {
-            return new IfStatement(i.condition(),
+            return i.derived(new IfStatement(i.condition(),
                     rewriteStatement(i.thenBranch(), switchMapFieldNames, context),
                     i.elseBranch() != null
-                            ? rewriteStatement(i.elseBranch(), switchMapFieldNames, context) : null);
+                            ? rewriteStatement(i.elseBranch(), switchMapFieldNames, context) : null));
         }
         if (s instanceof LoopStatement l) {
             return withLoopBody(l, rewriteStatement(l.body(), switchMapFieldNames, context));
@@ -244,7 +244,7 @@ public class EnumSwitchRewriter implements RewriteRule {
             newCases.add(new SwitchStatement.CaseGroup(newLabels, newBody, cg.isDefault()));
         }
 
-        return new SwitchStatement(newDiscriminant, newCases, sw.isExpression());
+        return sw.derived(new SwitchStatement(newDiscriminant, newCases, sw.isExpression()));
     }
 
     /** 从 SwitchMap 持有类的 &lt;clinit&gt; 解析 整数键 → 枚举常量名 映射. */

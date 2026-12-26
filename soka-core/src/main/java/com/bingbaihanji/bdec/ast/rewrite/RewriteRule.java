@@ -133,14 +133,7 @@ public interface RewriteRule {
      * for-each 的变量与元素类型等全部元数据.
      */
     default LoopStatement withLoopBody(LoopStatement l, Statement newBody) {
-        if (l.loopKind() == LoopStatement.LoopKind.FOR_EACH) {
-            return new LoopStatement(l.loopKind(), l.forEachVar(), l.condition(),
-                    newBody, l.forEachVarType());
-        }
-        if (l.initExpr() != null || l.incrExpr() != null) {
-            return new LoopStatement(l.loopKind(), l.initExpr(), l.condition(),
-                    l.incrExpr(), newBody);
-        }
-        return new LoopStatement(l.loopKind(), l.condition(), newBody);
+        return l.derived(new LoopStatement(l.loopKind(), l.initExpr(), l.condition(), l.incrExpr(),
+                newBody, l.forEachVar(), l.forEachVarType()));
     }
 }

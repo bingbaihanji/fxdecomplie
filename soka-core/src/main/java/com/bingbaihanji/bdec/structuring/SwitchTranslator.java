@@ -342,6 +342,9 @@ public final class SwitchTranslator {
         }
 
         SwitchStatement sw = new SwitchStatement(discriminant, caseGroups);
+        if (info.header().endsWithSwitch()) {
+            StatementUtils.trace(sw, ir, info.header().endOffset());
+        }
         List<Statement> wrapper = new ArrayList<>(preSwitch);
         if (isTypeSwitch) {
             // typeSwitch 判别式是 INDY 结果,Java 中不可表达.
@@ -591,8 +594,8 @@ public final class SwitchTranslator {
                     new ExpressionStatement(new AssignExpr(
                             new VarExpr(varName), falseVal))));
             elseStmts.add(new com.bingbaihanji.bdec.ast.stmt.BreakStatement());
-            result.add(new IfStatement(cond,
-                    new BlockStatement(thenStmts), new BlockStatement(elseStmts)));
+            result.add(StatementUtils.branch(new IfStatement(cond,
+                    new BlockStatement(thenStmts), new BlockStatement(elseStmts)), ir, b));
             return StatementUtils.blockOf(result);
         }
         return null;
@@ -657,7 +660,7 @@ public final class SwitchTranslator {
                                 ? new BlockStatement(List.of()) : StatementUtils.blockOf(trueStmts);
                         Statement elseBody = falseStmts.isEmpty()
                                 ? null : StatementUtils.blockOf(falseStmts);
-                        stmts.add(new IfStatement(cond, thenBody, elseBody));
+                        stmts.add(StatementUtils.branch(new IfStatement(cond, thenBody, elseBody), ir, b));
                     }
                     continue;
                 }

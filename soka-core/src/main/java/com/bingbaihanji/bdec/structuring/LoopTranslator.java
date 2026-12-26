@@ -371,10 +371,11 @@ public final class LoopTranslator {
             if (AstCleanup.endsWithTerminator(trueRegion)) {
                 // 真分支以 return/throw 等终止(如 for-each 内 if(x) return x;):
                 // 直接输出 if(cond){...}(保持源码可读性与 if 形态).
-                result.add(new IfStatement(cond, StatementUtils.blockOf(trueRegion), null));
+                result.add(StatementUtils.branch(new IfStatement(cond,
+                        StatementUtils.blockOf(trueRegion), null), ir, last));
             } else {
-                result.add(new IfStatement(AstCleanup.negateCond(cond),
-                        StatementUtils.continueStmt(), null));
+                result.add(StatementUtils.branch(new IfStatement(AstCleanup.negateCond(cond),
+                        StatementUtils.continueStmt(), null), ir, last));
                 result.addAll(trueRegion);
             }
             return StatementUtils.blockOf(result);
@@ -385,10 +386,10 @@ public final class LoopTranslator {
             List<Statement> falseRegion = translateLoopRegion(ops, falseTarget, latches, header,
                     body, exitTargets, allGroups, ir, consumed, graph);
             if (AstCleanup.endsWithTerminator(falseRegion)) {
-                result.add(new IfStatement(AstCleanup.negateCond(cond),
-                        StatementUtils.blockOf(falseRegion), null));
+                result.add(StatementUtils.branch(new IfStatement(AstCleanup.negateCond(cond),
+                        StatementUtils.blockOf(falseRegion), null), ir, last));
             } else {
-                result.add(new IfStatement(cond, StatementUtils.continueStmt(), null));
+                result.add(StatementUtils.branch(new IfStatement(cond, StatementUtils.continueStmt(), null), ir, last));
                 result.addAll(falseRegion);
             }
             return StatementUtils.blockOf(result);
@@ -396,13 +397,13 @@ public final class LoopTranslator {
         if (fExit && !tExit) {
             if (leadsOnlyToReturn(falseTarget, body, exitTargets, graph, ir, new HashSet<>())) {
                 // FALSE 分支是方法返回:if (!cond) return <值>;(翻译区域产生 return)
-                result.add(new IfStatement(AstCleanup.negateCond(cond),
+                result.add(StatementUtils.branch(new IfStatement(AstCleanup.negateCond(cond),
                         StatementUtils.blockOf(translateLoopRegion(ops, falseTarget, latches, header,
-                                body, exitTargets, allGroups, ir, consumed, graph)), null));
+                                body, exitTargets, allGroups, ir, consumed, graph)), null), ir, last));
             } else {
                 // FALSE 分支是 break:if (!cond) break; + TRUE 区域
-                result.add(new IfStatement(AstCleanup.negateCond(cond),
-                        new com.bingbaihanji.bdec.ast.stmt.BreakStatement(), null));
+                result.add(StatementUtils.branch(new IfStatement(AstCleanup.negateCond(cond),
+                        new com.bingbaihanji.bdec.ast.stmt.BreakStatement(), null), ir, last));
                 if (!tLatch) {
                     result.addAll(translateLoopRegion(ops, trueTarget, latches, header, body, exitTargets,
                             allGroups, ir, consumed, graph));
@@ -414,13 +415,13 @@ public final class LoopTranslator {
             if (leadsOnlyToReturn(trueTarget, body, exitTargets, graph, ir, new HashSet<>())) {
                 // TRUE 分支是方法返回:if (cond) return <值>;(for-each 早返回,
                 // 如 for(e:list){if(...) return e;} —— 出口是方法 RETURN 而非 break)
-                result.add(new IfStatement(cond,
+                result.add(StatementUtils.branch(new IfStatement(cond,
                         StatementUtils.blockOf(translateLoopRegion(ops, trueTarget, latches, header,
-                                body, exitTargets, allGroups, ir, consumed, graph)), null));
+                                body, exitTargets, allGroups, ir, consumed, graph)), null), ir, last));
             } else {
                 // TRUE 分支是 break:if (cond) break; + FALSE 区域
-                result.add(new IfStatement(cond,
-                        new com.bingbaihanji.bdec.ast.stmt.BreakStatement(), null));
+                result.add(StatementUtils.branch(new IfStatement(cond,
+                        new com.bingbaihanji.bdec.ast.stmt.BreakStatement(), null), ir, last));
                 if (!fLatch) {
                     result.addAll(translateLoopRegion(ops, falseTarget, latches, header, body, exitTargets,
                             allGroups, ir, consumed, graph));
@@ -437,8 +438,8 @@ public final class LoopTranslator {
             List<Statement> falseRegion = translateLoopRegion(ops, falseTarget, latches, header, body,
                     exitTargets, allGroups, ir, consumed, graph, trueTarget);
             if (!falseRegion.isEmpty()) {
-                result.add(new IfStatement(AstCleanup.negateCond(cond),
-                        StatementUtils.blockOf(falseRegion), null));
+                result.add(StatementUtils.branch(new IfStatement(AstCleanup.negateCond(cond),
+                        StatementUtils.blockOf(falseRegion), null), ir, last));
             }
             result.addAll(translateLoopRegion(ops, trueTarget, latches, header, body, exitTargets,
                     allGroups, ir, consumed, graph));
@@ -468,14 +469,14 @@ public final class LoopTranslator {
                 && !AstCleanup.endsWithTerminator(thenRegion)) {
             // else 分支以 return/throw 终止而 then 分支继续:规范化为
             // if (!cond) { return/throw } + then 区域(保持"提前返回"的源码形态).
-            result.add(new IfStatement(AstCleanup.negateCond(cond),
-                    StatementUtils.blockOf(elseRegion), null));
+            result.add(StatementUtils.branch(new IfStatement(AstCleanup.negateCond(cond),
+                    StatementUtils.blockOf(elseRegion), null), ir, last));
             result.addAll(thenRegion);
             return StatementUtils.blockOf(result);
         }
         Statement thenBody = StatementUtils.blockOf(thenRegion);
         Statement elseBody = StatementUtils.blockOf(elseRegion);
-        result.add(new IfStatement(cond, thenBody, elseBody));
+        result.add(StatementUtils.branch(new IfStatement(cond, thenBody, elseBody), ir, last));
         return StatementUtils.blockOf(result);
     }
 
@@ -857,12 +858,15 @@ public final class LoopTranslator {
                         isDoWhile ? LoopStatement.LoopKind.DO_WHILE
                                 : LoopStatement.LoopKind.WHILE,
                         cond != null ? cond : new VarExpr("true"), hoisted[1]);
+                StatementUtils.branch(inner, ops.currentIr(), loopInfo.header());
                 return new BlockStatement(List.of(hoisted[0], inner));
             }
         }
-        return new LoopStatement(
+        var loop = new LoopStatement(
                 isDoWhile ? LoopStatement.LoopKind.DO_WHILE : LoopStatement.LoopKind.WHILE,
                 cond != null ? cond : new VarExpr("true"), body);
+        return invertCondition && rawCond != null
+                ? StatementUtils.branch(loop, ops.currentIr(), loopInfo.header()) : loop;
     }
 
 

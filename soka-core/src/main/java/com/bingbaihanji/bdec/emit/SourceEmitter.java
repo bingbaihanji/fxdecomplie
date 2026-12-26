@@ -132,7 +132,7 @@ public class SourceEmitter {
                 ? unit.packageName() + "." + unit.types().getFirst().simpleName()
                 : unit.types().getFirst().simpleName();
 
-        return new SourceFile(className, w.toString(), lineMapping);
+        return new SourceFile(className, w.toString(), lineMapping, bodyW.positions(headerLines));
     }
 
     /**

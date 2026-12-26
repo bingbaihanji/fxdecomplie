@@ -109,9 +109,9 @@ public class StringSwitchRewriter implements RewriteRule {
             return detectStringSwitch(new BlockStatement(rewritten));
         }
         if (s instanceof IfStatement i) {
-            return new IfStatement(i.condition(),
+            return i.derived(new IfStatement(i.condition(),
                     rewriteBlock(i.thenBranch()),
-                    i.elseBranch() != null ? rewriteBlock(i.elseBranch()) : null);
+                    i.elseBranch() != null ? rewriteBlock(i.elseBranch()) : null));
         }
         if (s instanceof LoopStatement l) {
             return withLoopBody(l, rewriteBlock(l.body()));
@@ -126,7 +126,7 @@ public class StringSwitchRewriter implements RewriteRule {
                 }
                 newCases.add(new SwitchStatement.CaseGroup(cg.labels(), newBody, cg.isDefault()));
             }
-            return new SwitchStatement(sw.discriminant(), newCases, sw.isExpression());
+            return sw.derived(new SwitchStatement(sw.discriminant(), newCases, sw.isExpression()));
         }
         return s;
     }

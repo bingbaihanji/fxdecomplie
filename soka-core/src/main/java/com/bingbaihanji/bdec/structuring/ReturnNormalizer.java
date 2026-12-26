@@ -163,7 +163,7 @@ final class ReturnNormalizer {
                                 ? new LitExpr(false, JavaType.BOOLEAN)
                                 : new LitExpr(null, JavaType.classType("java/lang/Object")))));
             }
-            return new ReturnStatement(boolLiteral(es.expression(), isBoolRet));
+            return es.derived(new ReturnStatement(boolLiteral(es.expression(), isBoolRet)));
         }
         return s;
     }

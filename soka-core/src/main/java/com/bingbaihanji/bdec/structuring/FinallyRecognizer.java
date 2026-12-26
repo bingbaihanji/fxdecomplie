@@ -136,11 +136,11 @@ public final class FinallyRecognizer {
             Statement thenBody = processNested(ifStmt.thenBranch(), tryCatchAnns);
             Statement elseBody = ifStmt.elseBranch() != null
                     ? processNested(ifStmt.elseBranch(), tryCatchAnns) : null;
-            return new IfStatement(ifStmt.condition(), thenBody, elseBody);
+            return ifStmt.derived(new IfStatement(ifStmt.condition(), thenBody, elseBody));
         }
         if (s instanceof LoopStatement loop) {
             Statement body = processNested(loop.body(), tryCatchAnns);
-            return new LoopStatement(loop.loopKind(), loop.condition(), body);
+            return loop.derived(new LoopStatement(loop.loopKind(), loop.condition(), body));
         }
         if (s instanceof TryStatement ts) {
             Statement tryBody = processNested(ts.tryBody(), tryCatchAnns);

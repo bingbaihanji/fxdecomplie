@@ -125,9 +125,9 @@ public class SwitchPatternMatchRewriter implements RewriteRule {
             return new BlockStatement(result);
         }
         if (s instanceof IfStatement i) {
-            return new IfStatement(i.condition(),
+            return i.derived(new IfStatement(i.condition(),
                     rewriteStatement(i.thenBranch()),
-                    i.elseBranch() != null ? rewriteStatement(i.elseBranch()) : null);
+                    i.elseBranch() != null ? rewriteStatement(i.elseBranch()) : null));
         }
         if (s instanceof LoopStatement l) {
             return withLoopBody(l, rewriteStatement(l.body()));
@@ -158,7 +158,7 @@ public class SwitchPatternMatchRewriter implements RewriteRule {
                 }
                 newCases.add(new SwitchStatement.CaseGroup(cg.labels(), newBody, cg.isDefault()));
             }
-            return new SwitchStatement(sw.discriminant(), newCases, sw.isExpression());
+            return sw.derived(new SwitchStatement(sw.discriminant(), newCases, sw.isExpression()));
         }
         return s;
     }

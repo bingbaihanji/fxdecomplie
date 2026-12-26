@@ -244,8 +244,8 @@ final class RegionTranslator {
                     if (!body.isEmpty()) {
                         Expression branchCond = trueIsFollow
                                 ? AstCleanup.negateCond(cond) : cond;
-                        result.add(new IfStatement(branchCond,
-                                StatementUtils.blockOf(body), null));
+                        result.add(StatementUtils.branch(new IfStatement(branchCond,
+                                StatementUtils.blockOf(body), null), ir, cur));
                     }
                 }
             } else {
@@ -266,7 +266,7 @@ final class RegionTranslator {
                     Statement thenStmt = StatementUtils.blockOf(thenB);
                     Statement elseStmt = elseB.isEmpty()
                             ? null : StatementUtils.blockOf(elseB);
-                    result.add(new IfStatement(cond, thenStmt, elseStmt));
+                    result.add(StatementUtils.branch(new IfStatement(cond, thenStmt, elseStmt), ir, cur));
                 }
             }
             cur = (follow != null && follow != stopAt && region.contains(follow)) ? follow : null;

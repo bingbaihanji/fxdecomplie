@@ -1,5 +1,7 @@
 package com.bingbaihanji.bdec;
 
+import com.bingbaihanji.bdec.emit.SourcePosition;
+
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -12,6 +14,7 @@ import java.util.Map;
  * @param cause                       失败时的异常原因,成功时为 null
  * @param warnings                    反编译过程中收集的非致命警告,来源于逐方法管线,SSA,
  *                                    不可归约 CFG 回退与 SourceCleanup 兜底等
+ * @param positions 精确的原始指令来源, 不包含组首回填位置
  * @param sourceLineToBytecodeOffset  源代码行号到字节码偏移量的映射
  */
 public record BdecResult(
@@ -19,8 +22,19 @@ public record BdecResult(
         String decompiledCode,
         Throwable cause,
         List<String> warnings,
-        Map<Integer, Integer> sourceLineToBytecodeOffset
+        Map<Integer, Integer> sourceLineToBytecodeOffset,
+        List<SourcePosition> positions
 ) {
+    /** 固化发射时的来源快照. */
+    public BdecResult {
+        positions = List.copyOf(positions);
+    }
+
+    /** 兼容旧调用方的单行单偏移构造方式. */
+    public BdecResult(boolean success, String decompiledCode, Throwable cause, List<String> warnings,
+                      Map<Integer, Integer> sourceLineToBytecodeOffset) {
+        this(success, decompiledCode, cause, warnings, sourceLineToBytecodeOffset, List.of());
+    }
 
     /**
      * 构造一个成功的反编译结果(不含警告信息).

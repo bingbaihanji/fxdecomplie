@@ -112,6 +112,7 @@ public final class MethodPipeline {
         if (runSsa) {
             ir = applySsa(method, cfg, ir, classFile.internalName());
         }
+        ir.bindOwner(classFile.internalName());
         return structurer.structure(ir, context);
     }
 

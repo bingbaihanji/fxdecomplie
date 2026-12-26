@@ -91,9 +91,9 @@ public class SwitchExprRewriter implements RewriteRule {
             return new BlockStatement(rewritten);
         }
         if (s instanceof IfStatement i) {
-            return new IfStatement(i.condition(),
+            return i.derived(new IfStatement(i.condition(),
                     rewriteStatement(i.thenBranch(), nonVoid),
-                    i.elseBranch() != null ? rewriteStatement(i.elseBranch(), nonVoid) : null);
+                    i.elseBranch() != null ? rewriteStatement(i.elseBranch(), nonVoid) : null));
         }
         if (s instanceof LoopStatement l) {
             return withLoopBody(l, rewriteStatement(l.body(), nonVoid));
@@ -112,7 +112,7 @@ public class SwitchExprRewriter implements RewriteRule {
             List<Statement> newBody = new ArrayList<>();
             for (Statement s : cg.body()) {
                 if (s instanceof ReturnStatement rs && rs.value() != null) {
-                    newBody.add(new ExpressionStatement(rs.value()));
+                    newBody.add(rs.derived(new ExpressionStatement(rs.value())));
                 } else if (s instanceof ReturnStatement) {
                     // void return——保留为空表达式
                     newBody.add(new ExpressionStatement(
@@ -123,7 +123,7 @@ public class SwitchExprRewriter implements RewriteRule {
             }
             newCases.add(new SwitchStatement.CaseGroup(cg.labels(), newBody, cg.isDefault()));
         }
-        return new SwitchStatement(sw.discriminant(), newCases, true);
+        return sw.derived(new SwitchStatement(sw.discriminant(), newCases, true));
     }
 
     /**

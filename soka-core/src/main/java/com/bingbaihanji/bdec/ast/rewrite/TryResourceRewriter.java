@@ -100,17 +100,17 @@ public class TryResourceRewriter implements RewriteRule {
         // 嵌套控制流语句内部同样可能出现 try-with-resources 去糖化形态
         // (如 if/else 分支中的资源声明与 try-finally),须递归进入.
         if (stmt instanceof IfStatement i) {
-            return new IfStatement(i.condition(),
+            return i.derived(new IfStatement(i.condition(),
                     rewriteBlock(i.thenBranch()),
-                    i.elseBranch() != null ? rewriteBlock(i.elseBranch()) : null);
+                    i.elseBranch() != null ? rewriteBlock(i.elseBranch()) : null));
         }
         if (stmt instanceof LoopStatement l) {
             Statement body = rewriteBlock(l.body());
             if (body == l.body()) {
                 return l;
             }
-            return new LoopStatement(l.loopKind(), l.initExpr(), l.condition(),
-                    l.incrExpr(), body, l.forEachVar(), l.forEachVarType());
+            return l.derived(new LoopStatement(l.loopKind(), l.initExpr(), l.condition(),
+                    l.incrExpr(), body, l.forEachVar(), l.forEachVarType()));
         }
         if (stmt instanceof SwitchStatement sw) {
             List<SwitchStatement.CaseGroup> cases = new ArrayList<>();
@@ -126,7 +126,7 @@ public class TryResourceRewriter implements RewriteRule {
                 }
                 cases.add(new SwitchStatement.CaseGroup(cg.labels(), body, cg.isDefault()));
             }
-            return changed ? new SwitchStatement(sw.discriminant(), cases, sw.isExpression()) : sw;
+            return changed ? sw.derived(new SwitchStatement(sw.discriminant(), cases, sw.isExpression())) : sw;
         }
         if (stmt instanceof com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement sy) {
             Statement body = rewriteBlock(sy.body());

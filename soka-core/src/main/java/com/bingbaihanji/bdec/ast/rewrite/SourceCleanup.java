@@ -182,7 +182,7 @@ public class SourceCleanup implements RewriteRule {
                 ReturnStatement found = extractNestedReturn(inner);
                 if (found != null) {
                     Statement newThen = inner.size() == 1 ? inner.get(0) : new BlockStatement(inner);
-                    stmts.set(i, new IfStatement(ifSt.condition(), newThen, ifSt.elseBranch()));
+                    stmts.set(i, ifSt.derived(new IfStatement(ifSt.condition(), newThen, ifSt.elseBranch())));
                     return found;
                 }
                 if (ifSt.elseBranch() != null) {
@@ -192,7 +192,7 @@ public class SourceCleanup implements RewriteRule {
                     ReturnStatement efound = extractNestedReturn(els);
                     if (efound != null) {
                         Statement newElse = els.size() == 1 ? els.get(0) : new BlockStatement(els);
-                        stmts.set(i, new IfStatement(ifSt.condition(), ifSt.thenBranch(), newElse));
+                        stmts.set(i, ifSt.derived(new IfStatement(ifSt.condition(), ifSt.thenBranch(), newElse)));
                         return efound;
                     }
                 }
@@ -286,12 +286,12 @@ public class SourceCleanup implements RewriteRule {
             Statement then = replaceBreaksWithReturn(i.thenBranch(), value);
             Statement els = i.elseBranch() != null
                     ? replaceBreaksWithReturn(i.elseBranch(), value) : null;
-            return new IfStatement(i.condition(), then, els);
+            return i.derived(new IfStatement(i.condition(), then, els));
         }
         if (s instanceof LoopStatement l) {
             Statement newBody = replaceBreaksWithReturn(l.body(), value);
             // 此处循环恒为 WHILE(repairBreakLoopReturn 限定),保留 condition
-            return new LoopStatement(l.loopKind(), l.condition(), newBody);
+            return l.derived(new LoopStatement(l.loopKind(), l.condition(), newBody));
         }
         return s;
     }
@@ -481,14 +481,14 @@ public class SourceCleanup implements RewriteRule {
             return new TryStatement(tryBody, cc, fin, t.resources());
         }
         if (s instanceof IfStatement i) {
-            return new IfStatement(i.condition(),
+            return i.derived(new IfStatement(i.condition(),
                     cleanupResourceArtifacts(i.thenBranch()),
-                    i.elseBranch() != null ? cleanupResourceArtifacts(i.elseBranch()) : null);
+                    i.elseBranch() != null ? cleanupResourceArtifacts(i.elseBranch()) : null));
         }
         if (s instanceof LoopStatement l) {
             Statement body = cleanupResourceArtifacts(l.body());
-            return body == l.body() ? l : new LoopStatement(l.loopKind(), l.initExpr(),
-                    l.condition(), l.incrExpr(), body, l.forEachVar(), l.forEachVarType());
+            return body == l.body() ? l : l.derived(new LoopStatement(l.loopKind(), l.initExpr(),
+                    l.condition(), l.incrExpr(), body, l.forEachVar(), l.forEachVarType()));
         }
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.SwitchStatement sw) {
             List<com.bingbaihanji.bdec.ast.stmt.SwitchStatement.CaseGroup> cases = new ArrayList<>();
@@ -512,8 +512,8 @@ public class SourceCleanup implements RewriteRule {
                         cg.labels(), body, cg.isDefault()));
             }
             return changed
-                    ? new com.bingbaihanji.bdec.ast.stmt.SwitchStatement(
-                    sw.discriminant(), cases, sw.isExpression()) : sw;
+                    ? sw.derived(new com.bingbaihanji.bdec.ast.stmt.SwitchStatement(
+                    sw.discriminant(), cases, sw.isExpression())) : sw;
         }
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement sy) {
             Statement body = cleanupResourceArtifacts(sy.body());
@@ -710,8 +710,8 @@ public class SourceCleanup implements RewriteRule {
         }
         if (s instanceof VariableDeclaration vd && names.contains(vd.name())) {
             if (vd.initializer() != null) {
-                return new ExpressionStatement(
-                        new AssignExpr(new VarExpr(vd.name()), vd.initializer()));
+                return vd.derived(new ExpressionStatement(
+                        new AssignExpr(new VarExpr(vd.name()), vd.initializer())));
             }
             return null;
         }
@@ -730,14 +730,14 @@ public class SourceCleanup implements RewriteRule {
         if (s instanceof IfStatement i) {
             Statement then = demoteDeclarations(i.thenBranch(), names);
             Statement els = i.elseBranch() != null ? demoteDeclarations(i.elseBranch(), names) : null;
-            return new IfStatement(i.condition(),
-                    then != null ? then : new BlockStatement(List.of()), els);
+            return i.derived(new IfStatement(i.condition(),
+                    then != null ? then : new BlockStatement(List.of()), els));
         }
         if (s instanceof LoopStatement l) {
             Statement body = demoteDeclarations(l.body(), names);
-            return new LoopStatement(l.loopKind(), l.initExpr(), l.condition(), l.incrExpr(),
+            return l.derived(new LoopStatement(l.loopKind(), l.initExpr(), l.condition(), l.incrExpr(),
                     body != null ? body : new BlockStatement(List.of()),
-                    l.forEachVar(), l.forEachVarType());
+                    l.forEachVar(), l.forEachVarType()));
         }
         if (s instanceof TryStatement t) {
             Statement tb = demoteDeclarations(t.tryBody(), names);
@@ -766,8 +766,8 @@ public class SourceCleanup implements RewriteRule {
                 cases.add(new com.bingbaihanji.bdec.ast.stmt.SwitchStatement.CaseGroup(
                         cg.labels(), body, cg.isDefault()));
             }
-            return new com.bingbaihanji.bdec.ast.stmt.SwitchStatement(
-                    sw.discriminant(), cases, sw.isExpression());
+            return sw.derived(new com.bingbaihanji.bdec.ast.stmt.SwitchStatement(
+                    sw.discriminant(), cases, sw.isExpression()));
         }
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement sy) {
             return new com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement(
@@ -1076,8 +1076,8 @@ public class SourceCleanup implements RewriteRule {
                         if (!seen.add(vd.name()) && vd.initializer() != null) {
                             reportFallback(FallbackLevel.COMPILE_SAFETY_NET,
                                     "duplicate-declaration", vd.name());
-                            cleaned.add(new ExpressionStatement(
-                                    new AssignExpr(new VarExpr(vd.name()), vd.initializer())));
+                            cleaned.add(vd.derived(new ExpressionStatement(
+                                    new AssignExpr(new VarExpr(vd.name()), vd.initializer()))));
                             continue;
                         }
                     }
@@ -1114,12 +1114,12 @@ public class SourceCleanup implements RewriteRule {
                 }
                 Set<String> branchDeclared = new HashSet<>(fieldNames);
                 branchDeclared.addAll(patternVars);
-                return new IfStatement(i.condition(),
+                return i.derived(new IfStatement(i.condition(),
                         fix(i.thenBranch(), nonVoid, retType, branchDeclared, paramNames,
                                 ctx, methodName),
                         i.elseBranch() != null
                                 ? fix(i.elseBranch(), nonVoid, retType, branchDeclared, paramNames,
-                                ctx, methodName) : null);
+                                ctx, methodName) : null));
             }
             case LoopStatement l -> {
                 // 检查循环条件中的未声明变量(仅 WHILE/DO_WHILE;
@@ -1211,8 +1211,8 @@ public class SourceCleanup implements RewriteRule {
                     cases.add(new com.bingbaihanji.bdec.ast.stmt.SwitchStatement.CaseGroup(
                             cg.labels(), body, cg.isDefault()));
                 }
-                return new com.bingbaihanji.bdec.ast.stmt.SwitchStatement(
-                        sw.discriminant(), cases, sw.isExpression());
+                return sw.derived(new com.bingbaihanji.bdec.ast.stmt.SwitchStatement(
+                        sw.discriminant(), cases, sw.isExpression()));
             }
             default -> {
             }
@@ -1287,8 +1287,8 @@ public class SourceCleanup implements RewriteRule {
                 cases.add(new com.bingbaihanji.bdec.ast.stmt.SwitchStatement.CaseGroup(
                         cg.labels(), body, cg.isDefault()));
             }
-            return changed ? new com.bingbaihanji.bdec.ast.stmt.SwitchStatement(
-                    sw.discriminant(), cases, sw.isExpression()) : sw;
+            return changed ? sw.derived(new com.bingbaihanji.bdec.ast.stmt.SwitchStatement(
+                    sw.discriminant(), cases, sw.isExpression())) : sw;
         }
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement sy) {
             Statement body = uniquifyCatchVariables(sy.body(), activeCatchNames);
@@ -1458,7 +1458,7 @@ public class SourceCleanup implements RewriteRule {
                 // 折叠:Type varN = v; return varN; → return v;
                 reportFallback(FallbackLevel.SEMANTIC_REPAIR,
                         "fold-synthetic-temp", vd.name());
-                result.add(new ReturnStatement(init));
+                result.add(Statement.folded(new ReturnStatement(init), vd, rs));
                 i += 2;
                 continue;
             }
@@ -1570,7 +1570,7 @@ public class SourceCleanup implements RewriteRule {
                             if (j == loopIdx) {
                                 newTryBody.add(newLoop);
                             } else if (j == retIdx) {
-                                newTryBody.add(new ReturnStatement(deadRet.value()));
+                                newTryBody.add(deadRet.derived(new ReturnStatement(deadRet.value())));
                             } else {
                                 newTryBody.add(tbStmts.get(j));
                             }
@@ -1663,9 +1663,9 @@ public class SourceCleanup implements RewriteRule {
                     }
                     pre.add(new VariableDeclaration(t != null ? t : JavaType.INT, name, null));
                 }
-                pre.add(new IfStatement(ifs.condition(),
+                pre.add(ifs.derived(new IfStatement(ifs.condition(),
                         hoistBranchDecls(ifs.thenBranch(), hoisted),
-                        hoistBranchDecls(ifs.elseBranch(), hoisted)));
+                        hoistBranchDecls(ifs.elseBranch(), hoisted))));
                 out.addAll(pre);
             } else if (c instanceof com.bingbaihanji.bdec.ast.stmt.SwitchStatement sw) {
                 // switch 返回变量:多 case 声明同一变量时提升到 switch 前
@@ -1785,8 +1785,8 @@ public class SourceCleanup implements RewriteRule {
             JavaType t = declType.get(name);
             pre.add(new VariableDeclaration(t != null ? t : JavaType.INT, name, null));
         }
-        pre.add(new com.bingbaihanji.bdec.ast.stmt.SwitchStatement(
-                sw.discriminant(), newCases, sw.isExpression()));
+        pre.add(sw.derived(new com.bingbaihanji.bdec.ast.stmt.SwitchStatement(
+                sw.discriminant(), newCases, sw.isExpression())));
         return pre;
     }
 
@@ -1974,8 +1974,8 @@ public class SourceCleanup implements RewriteRule {
             Statement thenB = demoteDeclarations(ifs.thenBranch(), hoistNames);
             Statement elseB = ifs.elseBranch() != null
                     ? demoteDeclarations(ifs.elseBranch(), hoistNames) : null;
-            out.add(new IfStatement(ifs.condition(),
-                    thenB != null ? thenB : new BlockStatement(List.of()), elseB));
+            out.add(ifs.derived(new IfStatement(ifs.condition(),
+                    thenB != null ? thenB : new BlockStatement(List.of()), elseB)));
         }
         return out;
     }
@@ -2086,8 +2086,8 @@ public class SourceCleanup implements RewriteRule {
     private Statement hoistBranchDecls(Statement s, Set<String> hoisted) {
         if (s instanceof VariableDeclaration vd && hoisted.contains(vd.name())) {
             if (vd.initializer() != null) {
-                return new ExpressionStatement(
-                        new AssignExpr(new VarExpr(vd.name()), vd.initializer()));
+                return vd.derived(new ExpressionStatement(
+                        new AssignExpr(new VarExpr(vd.name()), vd.initializer())));
             }
             return null; // 无初始化器,声明已提升到 if 之前,此处删除
         }

@@ -89,14 +89,14 @@ public class TernaryRewriter implements RewriteRule {
             // 尝试直接折叠为赋值三元表达式
             Expression ternary = tryCollapse(ifStmt.condition(), thenBody, elseBody);
             if (ternary != null) {
-                return new ExpressionStatement(ternary);
+                return Statement.folded(new ExpressionStatement(ternary), ifStmt, thenBody, elseBody);
             }
             // 尝试折叠为 return 三元表达式:if(cond) return a; else return b;
             ternary = tryReturnTernary(ifStmt.condition(), thenBody, elseBody);
             if (ternary != null) {
-                return new ReturnStatement(ternary);
+                return Statement.folded(new ReturnStatement(ternary), ifStmt, thenBody, elseBody);
             }
-            return new IfStatement(ifStmt.condition(), thenBody, elseBody);
+            return ifStmt.derived(new IfStatement(ifStmt.condition(), thenBody, elseBody));
         }
         return stmt;
     }
@@ -120,7 +120,8 @@ public class TernaryRewriter implements RewriteRule {
                     Expression ternary = tryCollapse(ifStmt.condition(),
                             ifStmt.thenBranch(), ifStmt.elseBranch());
                     if (ternary != null) {
-                        stmts.set(i, new ExpressionStatement(ternary));
+                        stmts.set(i, Statement.folded(new ExpressionStatement(ternary), ifStmt,
+                                ifStmt.thenBranch(), ifStmt.elseBranch()));
                         changed = true;
                         break;
                     }
@@ -128,7 +129,8 @@ public class TernaryRewriter implements RewriteRule {
                     ternary = tryReturnTernary(ifStmt.condition(),
                             ifStmt.thenBranch(), ifStmt.elseBranch());
                     if (ternary != null) {
-                        stmts.set(i, new ReturnStatement(ternary));
+                        stmts.set(i, Statement.folded(new ReturnStatement(ternary), ifStmt,
+                                ifStmt.thenBranch(), ifStmt.elseBranch()));
                         changed = true;
                         break;
                     }

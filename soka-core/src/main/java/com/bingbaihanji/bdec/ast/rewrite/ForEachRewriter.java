@@ -90,9 +90,9 @@ public class ForEachRewriter implements RewriteRule {
             return withLoopBody(ls, rewriteBlock(ls.body()));
         }
         if (s instanceof IfStatement i) {
-            return new IfStatement(i.condition(),
+            return i.derived(new IfStatement(i.condition(),
                     rewriteBlock(i.thenBranch()),
-                    i.elseBranch() != null ? rewriteBlock(i.elseBranch()) : null);
+                    i.elseBranch() != null ? rewriteBlock(i.elseBranch()) : null));
         }
         return s;
     }
@@ -119,10 +119,10 @@ public class ForEachRewriter implements RewriteRule {
                 // 数组 for-each:int[] var2 = a; int var4 = 0; while(var4 < var2.length){...}
                 ForEachCandidate arrayResult = matchArrayForEach(stmts, i);
                 if (arrayResult != null) {
-                    stmts.remove(i + 2);
+                    Statement arrayLoop = stmts.remove(i + 2);
                     stmts.remove(i + 1);
                     stmts.remove(i);
-                    stmts.add(i, buildForEach(arrayResult));
+                    stmts.add(i, arrayLoop.derived(buildForEach(arrayResult)));
                     changed = true;
                     break;
                 }
@@ -152,7 +152,7 @@ public class ForEachRewriter implements RewriteRule {
                 // 用增强 for-each 循环替换 Iterator 声明和 while 循环
                 stmts.remove(i + 1);
                 stmts.remove(i);
-                stmts.add(i, buildForEach(result));
+                stmts.add(i, loop.derived(buildForEach(result)));
                 changed = true;
                 break;
             }
@@ -391,21 +391,21 @@ public class ForEachRewriter implements RewriteRule {
             return new BlockStatement(stmts);
         }
         if (s instanceof ExpressionStatement es) {
-            return new ExpressionStatement(stripCastsInExpr(es.expression(), elemName));
+            return es.derived(new ExpressionStatement(stripCastsInExpr(es.expression(), elemName)));
         }
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.ReturnStatement rs && rs.value() != null) {
-            return new com.bingbaihanji.bdec.ast.stmt.ReturnStatement(
-                    stripCastsInExpr(rs.value(), elemName));
+            return rs.derived(new com.bingbaihanji.bdec.ast.stmt.ReturnStatement(
+                    stripCastsInExpr(rs.value(), elemName)));
         }
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.VariableDeclaration vd && vd.initializer() != null) {
             return new com.bingbaihanji.bdec.ast.stmt.VariableDeclaration(vd.type(), vd.name(),
                     stripCastsInExpr(vd.initializer(), elemName));
         }
         if (s instanceof com.bingbaihanji.bdec.ast.stmt.IfStatement i) {
-            return new com.bingbaihanji.bdec.ast.stmt.IfStatement(
+            return i.derived(new com.bingbaihanji.bdec.ast.stmt.IfStatement(
                     stripCastsInExpr(i.condition(), elemName),
                     stripCasts(i.thenBranch(), elemName),
-                    i.elseBranch() != null ? stripCasts(i.elseBranch(), elemName) : null);
+                    i.elseBranch() != null ? stripCasts(i.elseBranch(), elemName) : null));
         }
         return s;
     }
@@ -709,8 +709,8 @@ public class ForEachRewriter implements RewriteRule {
     /** 将语句中的 {@code iterVar.next()} 调用替换为 {@code replacement} */
     private Statement replaceNextCalls(Statement s, String iterVar, VarExpr replacement) {
         if (s instanceof ExpressionStatement es) {
-            return new ExpressionStatement(
-                    replaceNextInExpr(es.expression(), iterVar, replacement));
+            return es.derived(new ExpressionStatement(
+                    replaceNextInExpr(es.expression(), iterVar, replacement)));
         }
         if (s instanceof BlockStatement bs) {
             return new BlockStatement(bs.statements().stream()
@@ -718,19 +718,19 @@ public class ForEachRewriter implements RewriteRule {
                     .toList());
         }
         if (s instanceof ReturnStatement rs) {
-            return new ReturnStatement(rs.value() != null
-                    ? replaceNextInExpr(rs.value(), iterVar, replacement) : null);
+            return rs.derived(new ReturnStatement(rs.value() != null
+                    ? replaceNextInExpr(rs.value(), iterVar, replacement) : null));
         }
         if (s instanceof LoopStatement ls) {
             return withLoopBody(ls, replaceNextCalls(ls.body(), iterVar, replacement));
         }
         if (s instanceof IfStatement i) {
-            return new IfStatement(
+            return i.derived(new IfStatement(
                     i.condition() != null
                             ? replaceNextInExpr(i.condition(), iterVar, replacement) : null,
                     replaceNextCalls(i.thenBranch(), iterVar, replacement),
                     i.elseBranch() != null
-                            ? replaceNextCalls(i.elseBranch(), iterVar, replacement) : null);
+                            ? replaceNextCalls(i.elseBranch(), iterVar, replacement) : null));
         }
         return s;
     }

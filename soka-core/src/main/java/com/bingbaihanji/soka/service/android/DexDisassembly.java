@@ -62,7 +62,7 @@ public final class DexDisassembly {
     }
 
     // 大类构图时只解码匹配的候选方法, 避免为无关方法构建指令树.
-    private static DexClassNode readClass(DexDecompiler.Input input, String path, Predicate<Method> filter)
+    static DexClassNode readClass(DexDecompiler.Input input, String path, Predicate<Method> filter)
             throws IOException {
         String descriptor = "L" + ClassNameUtil.normalizeInternalName(path) + ";";
         try {
@@ -119,11 +119,8 @@ public final class DexDisassembly {
         return Optional.of(flow(type, selected));
     }
 
-    // 标签指向下一条真实指令. packed/sparse 数据表和数组数据不是可执行的节点.
-    private static MethodFlow flow(DexClassNode type, DexMethodNode method) throws IOException {
-        var code = method.codeNode;
-        String descriptor = method.method.getDesc();
-        var offsets = new HashMap<Integer, Integer>();
+    // 保留原始调试行所在的标签, 不向后续标签传播行号.
+    static Map<DexLabel, Integer> debugLines(DexCodeNode code) {
         var debugLines = new HashMap<DexLabel, Integer>();
         if (code.debugNode != null && code.debugNode.debugNodes != null) {
             for (var debug : code.debugNode.debugNodes) {
@@ -132,6 +129,15 @@ public final class DexDisassembly {
                 }
             }
         }
+        return debugLines;
+    }
+
+    // 标签指向下一条真实指令. packed/sparse 数据表和数组数据不是可执行的节点.
+    private static MethodFlow flow(DexClassNode type, DexMethodNode method) throws IOException {
+        var code = method.codeNode;
+        String descriptor = method.method.getDesc();
+        var offsets = new HashMap<Integer, Integer>();
+        var debugLines = debugLines(code);
         var lineStarts = new HashMap<Integer, Integer>();
         var labels = new HashMap<DexLabel, Integer>();
         var statements = new ArrayList<DexStmtNode>();

@@ -525,6 +525,7 @@ public final class BlockReducer implements ReducerOps {
                             s = new LoopStatement(LoopStatement.LoopKind.DO_WHILE,
                                     cond != null ? cond : new VarExpr("true"),
                                     StatementUtils.blockOf(headerBody));
+                            StatementUtils.branch(s, ir, loopInfo.header());
                         } else {
                             s = translateGroup(group, ir);
                         }
@@ -645,7 +646,7 @@ public final class BlockReducer implements ReducerOps {
                 ReturnStatement ret = findLoopReturnValue(ls.body());
                 if (ret != null && ret.value() != null) {
                     List<Statement> withRet = new ArrayList<>(statements);
-                    withRet.add(new ReturnStatement(ret.value()));
+                    withRet.add(ret.derived(new ReturnStatement(ret.value())));
                     statements = withRet;
                 }
             }
@@ -1115,14 +1116,14 @@ public final class BlockReducer implements ReducerOps {
                     continue;
                 }
                 if (StatementUtils.isStatementRoot(insn)) {
-                    Statement s = exprTranslator.translateStmt(insn);
+                    Statement s = StatementUtils.trace(exprTranslator.translateStmt(insn), ir, insn.sourceOffset());
                     if (s != null) {
                         stmts.add(s);
                     }
                 } else if (!consumed.contains(insn.id()) && insn.resultValue() != null) {
                     Expression e = exprTranslator.translateExpr(insn);
                     if (e != null && !StatementUtils.isIgnorableExpr(e)) {
-                        stmts.add(new ExpressionStatement(e));
+                        stmts.add(StatementUtils.trace(new ExpressionStatement(e), ir, insn.sourceOffset()));
                     }
                 }
             }
@@ -1338,7 +1339,7 @@ public final class BlockReducer implements ReducerOps {
 
             // 仅输出有副作用的指令作为语句
             if (StatementUtils.isStatementRoot(insn)) {
-                Statement s = exprTranslator.translateStmt(insn);
+                Statement s = StatementUtils.trace(exprTranslator.translateStmt(insn), ir, insn.sourceOffset());
                 if (s != null) {
                     // 记录该语句起始字节码偏移(后续行号映射使用).
                     s.setSourceOffset(insn.sourceOffset());
@@ -1389,7 +1390,7 @@ public final class BlockReducer implements ReducerOps {
                         // 数组下标引用自增前的值,iinc 紧邻其后)
                         Statement folded = StatementUtils.foldPostInc(s, pTarget, inc.operator());
                         if (folded != null) {
-                            stmts.add(folded);
+                            stmts.add(Statement.folded(folded, s, pendingPostInc));
                             pendingPostInc = null;
                             continue;
                         }
@@ -1400,7 +1401,7 @@ public final class BlockReducer implements ReducerOps {
                                     stmts.get(stmts.size() - 1),
                                     pTarget, inc.operator());
                             if (back != null) {
-                                stmts.set(stmts.size() - 1, back);
+                                stmts.set(stmts.size() - 1, Statement.folded(back, stmts.getLast(), pendingPostInc));
                                 pendingPostInc = null;
                                 stmts.add(s);
                                 continue;
@@ -1415,7 +1416,7 @@ public final class BlockReducer implements ReducerOps {
                 // 独立表达式(结果未被任何指令消费)——仍输出
                 Expression e = exprTranslator.translateExpr(insn);
                 if (e != null && !StatementUtils.isIgnorableExpr(e)) {
-                    stmts.add(new ExpressionStatement(e));
+                    stmts.add(StatementUtils.trace(new ExpressionStatement(e), ir, insn.sourceOffset()));
                 }
             } else if (insn.opcode() == IrOpcode.NEW
                     && currentNewToInit.containsKey(insn.id())
@@ -1425,7 +1426,7 @@ public final class BlockReducer implements ReducerOps {
                 // 不能因"结果被消费"而丢弃整条语句.
                 Expression e = exprTranslator.translateExpr(insn);
                 if (e != null && !StatementUtils.isIgnorableExpr(e)) {
-                    stmts.add(new ExpressionStatement(e));
+                    stmts.add(StatementUtils.trace(new ExpressionStatement(e), ir, insn.sourceOffset()));
                 }
             }
         }
@@ -1440,7 +1441,7 @@ public final class BlockReducer implements ReducerOps {
                 Statement back = StatementUtils.foldPostInc(
                         stmts.get(stmts.size() - 1), pTarget, inc.operator());
                 if (back != null) {
-                    stmts.set(stmts.size() - 1, back);
+                    stmts.set(stmts.size() - 1, Statement.folded(back, stmts.getLast(), pendingPostInc));
                     pendingPostInc = null;
                 }
             }
@@ -1763,14 +1764,14 @@ public final class BlockReducer implements ReducerOps {
                 continue;
             }
             if (StatementUtils.isStatementRoot(insn)) {
-                Statement s = exprTranslator.translateStmt(insn);
+                Statement s = StatementUtils.trace(exprTranslator.translateStmt(insn), ir, insn.sourceOffset());
                 if (s != null) {
                     stmts.add(s);
                 }
             } else if (!consumed.contains(insn.id()) && insn.resultValue() != null) {
                 Expression e = exprTranslator.translateExpr(insn);
                 if (e != null && !StatementUtils.isIgnorableExpr(e)) {
-                    stmts.add(new ExpressionStatement(e));
+                    stmts.add(StatementUtils.trace(new ExpressionStatement(e), ir, insn.sourceOffset()));
                 }
             }
         }

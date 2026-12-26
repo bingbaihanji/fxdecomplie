@@ -133,16 +133,16 @@ public class MethodRefRewriter implements RewriteRule {
         }
         if (s instanceof ExpressionStatement es) {
             Expression rewritten = rewriteExpr(es.expression(), annotator);
-            return new ExpressionStatement(rewritten);
+            return es.derived(new ExpressionStatement(rewritten));
         }
         if (s instanceof ReturnStatement rs) {
-            return new ReturnStatement(rs.value() != null
-                    ? rewriteExpr(rs.value(), annotator) : null);
+            return rs.derived(new ReturnStatement(rs.value() != null
+                    ? rewriteExpr(rs.value(), annotator) : null));
         }
         if (s instanceof IfStatement i) {
-            return new IfStatement(rewriteExpr(i.condition(), annotator),
+            return i.derived(new IfStatement(rewriteExpr(i.condition(), annotator),
                     rewriteStatement(i.thenBranch(), annotator),
-                    i.elseBranch() != null ? rewriteStatement(i.elseBranch(), annotator) : null);
+                    i.elseBranch() != null ? rewriteStatement(i.elseBranch(), annotator) : null));
         }
         if (s instanceof VariableDeclaration vd) {
             Expression init = vd.initializer() != null

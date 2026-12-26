@@ -158,7 +158,8 @@ public class BdecEngine implements Decompiler {
                 phase = "emit";
                 SourceEmitter sourceEmitter = new SourceEmitter();
                 SourceFile source = sourceEmitter.emit(moduleUnit, config);
-                return new BdecResult(true, source.source(), null, warnings, source.sourceLineToBytecodeOffset());
+                return new BdecResult(true, source.source(), null, warnings, source.sourceLineToBytecodeOffset(),
+                        source.positions());
             }
 
             // ===== 阶段 2-4:逐方法反编译 =====
@@ -201,7 +202,8 @@ public class BdecEngine implements Decompiler {
             SourceEmitter sourceEmitter = new SourceEmitter();
             SourceFile source = sourceEmitter.emit(unit, config);
 
-            return new BdecResult(true, source.source(), null, warnings, source.sourceLineToBytecodeOffset());
+            return new BdecResult(true, source.source(), null, warnings, source.sourceLineToBytecodeOffset(),
+                    source.positions());
 
         } catch (Exception e) {
             recordingDiagnostics.report(DecompilerDiagnostic.error(phase, internalName, null, -1,

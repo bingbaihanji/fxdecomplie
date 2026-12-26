@@ -45,6 +45,21 @@ import java.util.Set;
  */
 final class StatementUtils {
 
+    // 在结构化时绑定原始方法, 后续匿名类内联或方法改名不会改变指令归属.
+    static <T extends Statement> T trace(T statement, LinearIr ir, int offset) {
+        if (statement != null && ir != null && ir.owner() != null && offset >= 0) {
+            var method = ir.method();
+            String key = method.name() + method.descriptor();
+            statement.setOrigins(List.of(new Statement.Origin(ir.owner(), key, offset)));
+        }
+        return statement;
+    }
+
+    // 分支语句锚定实际测试指令, 而不是可能包含其他计算的基本块首地址.
+    static <T extends Statement> T branch(T statement, LinearIr ir, BasicBlock block) {
+        return block != null && block.endsWithConditionalJump() ? trace(statement, ir, block.endOffset()) : statement;
+    }
+
     private StatementUtils() {}
 
     /** 判断指令是否产生副作用,从而应成为一条语句 */

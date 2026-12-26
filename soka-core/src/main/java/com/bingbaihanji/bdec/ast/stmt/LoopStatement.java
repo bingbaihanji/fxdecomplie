@@ -127,8 +127,8 @@ public final class LoopStatement extends Statement {
 
     /** 返回带元素类型的 for-each 循环副本 */
     public LoopStatement withForEachVarType(JavaType t) {
-        return new LoopStatement(loopKind, initExpr, condition, incrExpr, body,
-                forEachVar, t);
+        return derived(new LoopStatement(loopKind, initExpr, condition, incrExpr, body,
+                forEachVar, t));
     }
 
     /** @return 循环体语句 */
