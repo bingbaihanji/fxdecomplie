@@ -360,6 +360,25 @@ public class CodeContentDeck extends VBox {
         return buttons[index];
     }
 
+    /** 跳转到本标签页的 JVM 指令. 连续点击时只保留最后一次请求. */
+    public void showInstructions(String method, int start, int end) {
+        if (smaliReader != null || classBytes == null || classBytes.length == 0) {
+            return;
+        }
+        selectTab(TAB_SMALI);
+        var panel = (SmaliContentPanel) panels[TAB_SMALI];
+        if (panel.isLoaded()) {
+            panel.selectInstructions(method, start, end);
+        } else {
+            panel.setOnContentCreated(() -> {
+                panel.setOnContentCreated(null);
+                if (getActivePanel() == panel) {
+                    panel.selectInstructions(method, start, end);
+                }
+            });
+        }
+    }
+
     /** 程序化选中指定标签 */
     public void setSelected(int index) {
         selectTab(index);

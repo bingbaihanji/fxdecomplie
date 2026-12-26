@@ -76,6 +76,12 @@ public interface CodeActionHandler {
     default void showControlFlowGraph(CodeViewContext context) {
     }
 
+    /** 使用实际触发菜单的编辑器和点击位置, 旧处理器仍可接收原回调. */
+    default void showControlFlowGraph(CodeViewContext context, jfx.incubator.scene.control.richtext.CodeArea area,
+                                      TextPos position) {
+        showControlFlowGraph(context);
+    }
+
     /** 重命名光标处的标识符 */
     default void renameAtCaret(CodeViewContext context, TextPos caret) {
     }

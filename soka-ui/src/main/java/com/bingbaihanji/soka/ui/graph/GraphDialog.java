@@ -1,26 +1,40 @@
 package com.bingbaihanji.soka.ui.graph;
 
+import com.bingbaihanji.soka.service.task.BackgroundTasks;
 import com.bingbaihanji.soka.ui.IconHelper;
 import com.bingbaihanji.soka.ui.theme.AppTheme;
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
 import com.bingbaihanji.windows.jfx.DefaultWindowTheme;
-import com.bingbaihanji.soka.service.task.BackgroundTasks;
 import javafx.application.Platform;
+import javafx.embed.swing.SwingFXUtils;
+import javafx.geometry.Orientation;
 import javafx.scene.Node;
+import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.Dialog;
 import javafx.scene.control.DialogPane;
 import javafx.scene.control.Label;
+import javafx.scene.control.ListView;
+import javafx.scene.control.ScrollPane;
+import javafx.scene.control.SelectionMode;
+import javafx.scene.control.SplitPane;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.ToggleButton;
+import javafx.scene.image.WritableImage;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
+import javafx.stage.FileChooser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.imageio.ImageIO;
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.Objects;
+import java.util.function.Consumer;
 
 /**
  * 图形可视化弹窗
@@ -79,6 +93,14 @@ public class GraphDialog extends Dialog<Void> {
 
     /** 底部状态标签(DOT 源码 / JavaFX 图形 / 错误信息) */
     private Label statusLabel;
+
+    // DOT 导出只在有有效图数据时可用.
+    private Button exportDot;
+    private String graphStatus;
+
+    // 完整 CFG 画布, 不包含滚动条和指令列表.
+    private Node cfgCanvas;
+    private Button exportPng;
 
     /**
      * 创建弹窗并立即渲染 DOT 为图形
@@ -189,7 +211,15 @@ public class GraphDialog extends Dialog<Void> {
 
         var spacer = new javafx.scene.layout.Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
-        HBox bar = new HBox(6, viewToggle, spacer, statusLabel);
+        exportDot = new Button(I18nUtil.getString("graph.exportDot"));
+        exportDot.setOnAction(e -> exportDot());
+        exportDot.setVisible(false);
+        exportDot.managedProperty().bind(exportDot.visibleProperty());
+        exportPng = new Button(I18nUtil.getString("graph.exportPng"));
+        exportPng.setOnAction(e -> exportPng());
+        exportPng.setVisible(false);
+        exportPng.managedProperty().bind(exportPng.visibleProperty());
+        HBox bar = new HBox(6, viewToggle, exportDot, exportPng, spacer, statusLabel);
         bar.setStyle("-fx-padding:4px 8px;-fx-background-color:#252526;");
         bar.setMinHeight(28);
 
@@ -234,6 +264,16 @@ public class GraphDialog extends Dialog<Void> {
      * @param dot DOT 格式字符串
      */
     public void showDot(String dot) {
+        render(dot, null, null);
+    }
+
+    /** 展示可点击的 CFG, 即使源标签被关闭也保留本方法的 JVM 指令. */
+    public void showCfg(CfgAnalyzer.Graph graph, Consumer<CfgAnalyzer.Range> navigate) {
+        render(graph.dot(), graph, navigate);
+    }
+
+    // 图形与 DOT 视图共享同一份分析结果.
+    private void render(String dot, CfgAnalyzer.Graph cfg, Consumer<CfgAnalyzer.Range> navigate) {
         runOnFx(() -> {
             String d = dot == null ? "" : dot;
             if (d.isBlank()) {
@@ -243,19 +283,108 @@ public class GraphDialog extends Dialog<Void> {
 
             // 始终保留 DOT 源码视图作为后备
             showDotSource(d);
+            exportDot.setVisible(true);
             try {
-                currentGraphView = DotGraphRenderer.create(DotGraphParser.parse(d));
+                var parsed = DotGraphParser.parse(d);
+                currentGraphView = cfg == null ? DotGraphRenderer.create(parsed) : cfgView(parsed, cfg, navigate);
+                graphStatus = I18nUtil.getString(cfg == null ? "graph.view" : "cfg.hint");
                 contentStack.getChildren().setAll(currentGraphView);
                 viewToggle.setVisible(true);
                 viewToggle.setSelected(true);
                 viewToggle.setText("DOT");
-                statusLabel.setText("JavaFX 图形");
+                statusLabel.setText(graphStatus);
             } catch (RuntimeException e) {
                 log.warn("GraphDialog: 原生图形渲染失败,保留 DOT 源码", e);
                 currentGraphView = null;
-                statusLabel.setText("DOT 源码(图形解析失败)");
+                statusLabel.setText(I18nUtil.getString("graph.renderFailed"));
             }
         });
+    }
+
+    // 上方为可平移缩放的图, 下方按相同的真实指令序号定位并选中整个块.
+    private Node cfgView(DotGraphParser.DotGraph parsed, CfgAnalyzer.Graph graph,
+                         Consumer<CfgAnalyzer.Range> navigate) {
+        var listing = new ListView<String>();
+        listing.setId("cfg-instructions");
+        listing.setStyle(DOT_STYLE + "-fx-selection-bar-non-focused:#31597a;");
+        listing.setFixedCellSize(22);
+        listing.getItems().setAll(graph.instructions());
+        listing.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
+        var canvas = DotGraphRenderer.create(parsed, id -> {
+            var range = graph.blocks().get(id);
+            if (range != null) {
+                listing.getSelectionModel().clearSelection();
+                listing.getSelectionModel().selectRange(range.start(), range.end());
+                listing.scrollTo(range.start());
+                navigate.accept(range);
+            }
+        });
+        if (canvas instanceof ScrollPane scroll) {
+            cfgCanvas = scroll.getContent();
+            exportPng.setVisible(true);
+        }
+        var header = new Label(I18nUtil.getString("tab.jvmInstructions"));
+        var details = new VBox(4, header, listing);
+        VBox.setVgrow(listing, Priority.ALWAYS);
+        var split = new SplitPane(canvas, details);
+        split.setOrientation(Orientation.VERTICAL);
+        split.setDividerPositions(0.72);
+        return split;
+    }
+
+    // 使用已展示的 DOT 快照, 选择文件后异步写盘.
+    private void exportDot() {
+        var chooser = new FileChooser();
+        chooser.setTitle(I18nUtil.getString("graph.exportDot"));
+        chooser.setInitialFileName("graph.dot");
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("Graphviz DOT", "*.dot"));
+        var file = chooser.showSaveDialog(getDialogPane().getScene().getWindow());
+        if (file == null) {
+            return;
+        }
+        saveGraph(file, dotArea.getText(), null);
+    }
+
+    // 仅在 FX 线程拍摄完整画布, 限制像素预算并将编码和写盘移到后台.
+    private void exportPng() {
+        var chooser = new FileChooser();
+        chooser.setTitle(I18nUtil.getString("graph.exportPng"));
+        chooser.setInitialFileName("cfg.png");
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("PNG", "*.png"));
+        var file = chooser.showSaveDialog(getDialogPane().getScene().getWindow());
+        if (file == null || cfgCanvas == null) {
+            return;
+        }
+        try {
+            var bounds = cfgCanvas.getBoundsInLocal();
+            double width = Math.ceil(bounds.getWidth());
+            double height = Math.ceil(bounds.getHeight());
+            if (width > 16384 || height > 16384 || width * height > 16_000_000) {
+                statusLabel.setText(I18nUtil.getString("graph.imageLimit"));
+                return;
+            }
+            saveGraph(file, null, cfgCanvas.snapshot(null, null));
+        } catch (RuntimeException ex) {
+            log.warn("控制流图快照失败", ex);
+            statusLabel.setText(I18nUtil.getString("dialog.export.failed", ex.getMessage()));
+        }
+    }
+
+    // 后台保存图形, 完成后回到 FX 线程更新状态.
+    private void saveGraph(File file, String dot, WritableImage image) {
+        BackgroundTasks.run(BackgroundTasks.PoolType.IO, "Export graph", () -> {
+            try {
+                if (image == null) {
+                    Files.writeString(file.toPath(), dot);
+                } else if (!ImageIO.write(SwingFXUtils.fromFXImage(image, null), "png", file)) {
+                    throw new IOException("PNG");
+                }
+                runOnFx(() -> statusLabel.setText(I18nUtil.getString("graph.saved", file.getName())));
+            } catch (IOException | RuntimeException ex) {
+                log.warn("导出图形失败", ex);
+                runOnFx(() -> statusLabel.setText(I18nUtil.getString("dialog.export.failed", ex.getMessage())));
+            }
+        }, rejected -> runOnFx(() -> statusLabel.setText(I18nUtil.getString("graph.busy"))));
     }
 
     /**
@@ -286,6 +415,8 @@ public class GraphDialog extends Dialog<Void> {
      * @param msg 消息内容,可为 null
      */
     private void showMsg(String msg) {
+        exportDot.setVisible(false);
+        statusLabel.setText("");
         switchToTextArea(msg == null ? "" : msg, true);
     }
 
@@ -300,6 +431,8 @@ public class GraphDialog extends Dialog<Void> {
             dotArea = new TextArea();
             dotArea.setEditable(false);
         }
+        cfgCanvas = null;
+        exportPng.setVisible(false);
         dotArea.setWrapText(wrap);
         dotArea.setStyle(DOT_STYLE);
         dotArea.setText(text);
@@ -318,13 +451,15 @@ public class GraphDialog extends Dialog<Void> {
         if (currentGraphView != null && contentStack.getChildren().contains(currentGraphView)) {
             // 图形 → DOT 源码
             contentStack.getChildren().setAll(dotArea);
-            viewToggle.setText("Graph");
-            statusLabel.setText("DOT 源码");
+            exportPng.setVisible(false);
+            viewToggle.setText(I18nUtil.getString("graph.view"));
+            statusLabel.setText("DOT");
         } else if (dotArea != null && currentGraphView != null) {
             // DOT 源码 → 图形
+            exportPng.setVisible(cfgCanvas != null);
             contentStack.getChildren().setAll(currentGraphView);
             viewToggle.setText("DOT");
-            statusLabel.setText("JavaFX 图形");
+            statusLabel.setText(graphStatus);
         }
     }
 }

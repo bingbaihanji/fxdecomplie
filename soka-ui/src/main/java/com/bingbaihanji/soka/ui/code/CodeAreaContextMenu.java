@@ -68,7 +68,7 @@ public class CodeAreaContextMenu extends ContextMenu {
         methodGraphItem = new MenuItem(I18nUtil.getString("context.methodGraph"));
         methodGraphItem.setOnAction(e -> onShowMethodGraph());
 
-        controlFlowGraphItem = new MenuItem("Show CFG");
+        controlFlowGraphItem = new MenuItem(I18nUtil.getString("context.cfg"));
         controlFlowGraphItem.setOnAction(e -> onShowControlFlowGraph());
 
         MenuItem renameItem = new MenuItem("Rename (Shift+F6)");
@@ -102,7 +102,8 @@ public class CodeAreaContextMenu extends ContextMenu {
         if (codeArea == null || event == null) {
             return;
         }
-        TextPos pos = codeArea.getTextPosition(event.getScreenX(), event.getScreenY());
+        TextPos pos = event.isKeyboardTrigger() ? codeArea.getCaretPosition()
+                : codeArea.getTextPosition(event.getScreenX(), event.getScreenY());
         if (pos != null) {
             actionPosition = pos;
             codeArea.select(pos, pos);
@@ -118,7 +119,8 @@ public class CodeAreaContextMenu extends ContextMenu {
         inheritanceGraphItem.setDisable(!hasClassContext);
         umlDiagramItem.setDisable(!hasClassContext);
         methodGraphItem.setDisable(!hasClassContext);
-        controlFlowGraphItem.setDisable(!hasClassContext);
+        controlFlowGraphItem.setDisable(!hasClassContext || codeArea == null
+                || context.workspace() != null && context.workspace().kind().isAndroid());
         addCommentItem.setDisable(codeArea == null);
     }
 
@@ -166,7 +168,8 @@ public class CodeAreaContextMenu extends ContextMenu {
             return;
         }
         log.info("代码区右键菜单触发查看CFG: {}", context.classInternalName());
-        actionHandler.showControlFlowGraph(context);
+        TextPos click = actionPosition != null ? actionPosition : codeArea.getCaretPosition();
+        actionHandler.showControlFlowGraph(context, codeArea, click);
     }
 
     /** 在当前光标位置添加或更新注释 */

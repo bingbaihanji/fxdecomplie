@@ -5,22 +5,29 @@ import com.bingbaihanji.soka.decompiler.DecompilerFactory;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
+import com.bingbaihanji.soka.service.navigation.JavaSymbolResolver;
 import com.bingbaihanji.soka.service.task.BackgroundTasks;
-import com.bingbaihanji.soka.ui.workspace.WorkspaceView;
 import com.bingbaihanji.soka.ui.code.CodeEditorTab;
 import com.bingbaihanji.soka.ui.code.CodeViewContext;
+import com.bingbaihanji.soka.ui.code.CodeViewPanel;
+import com.bingbaihanji.soka.ui.graph.CfgAnalyzer;
 import com.bingbaihanji.soka.ui.graph.GraphDialog;
 import com.bingbaihanji.soka.ui.graph.GraphService;
 import com.bingbaihanji.soka.ui.inheritance.InheritanceService;
 import com.bingbaihanji.soka.ui.uml.UmlClassDiagramDialog;
 import com.bingbaihanji.soka.ui.uml.UmlDiagram;
 import com.bingbaihanji.soka.ui.uml.UmlDiagramBuilder;
+import com.bingbaihanji.soka.ui.workspace.WorkspaceView;
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
 import javafx.application.Platform;
 import javafx.scene.control.TabPane;
+import jfx.incubator.scene.control.richtext.CodeArea;
+import jfx.incubator.scene.control.richtext.TextPos;
+import org.objectweb.asm.ClassReader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.ref.WeakReference;
 import java.util.List;
 import java.util.function.Function;
 
@@ -185,38 +192,105 @@ public final class EngineController {
         });
     }
 
+    /** 兼容未提供位置的旧入口, 仅允许关联到同一份上下文的活动标签. */
     public void showControlFlowGraph(CodeViewContext context) {
-        if (context == null || context.openFile() == null) {
+        CodeEditorTab tab = owner.tabManager().currentCodeTab();
+        if (context != null && tab != null && tab.getCodeViewPanel().getContextMenuContext() == context) {
+            CodeArea area = tab.getCodeArea();
+            showControlFlowGraph(context, area, area.getCaretPosition());
+        }
+    }
+
+    /** 在 FX 线程获取显示源码快照和来源窗口, 后台执行 javac 归因和字节码分析. */
+    public void showControlFlowGraph(CodeViewContext context, CodeArea area, TextPos position) {
+        if (context == null || area == null || position == null) {
             return;
         }
-        String source = context.openFile().sourceCode();
-        // 获取当前光标行,确定所在方法
-        WorkspaceView view = owner.workspaceViewFor(context.workspace());
-        if (view == null) {
+        var window = area.getScene() == null ? owner.stage() : area.getScene().getWindow();
+        var dialog = new GraphDialog(window, I18nUtil.getString("context.cfg"));
+        dialog.show();
+        if (context.workspace() != null && context.workspace().kind().isAndroid()) {
+            dialog.showMessage(I18nUtil.getString("cfg.jvmOnly"));
             return;
         }
-        int line = 1;
-        CodeEditorTab codeTab = view.splitEditorPane().currentCodeTab();
-        if (codeTab != null && codeTab.getCodeArea() != null) {
-            var caret = codeTab.getCodeArea().getCaretPosition();
-            if (caret != null) {
-                line = caret.index() + 1;
+        String source = area.getText();
+        var origin = new WeakReference<>(findPanel(area));
+        var work = BackgroundTasks.run("CFG", () -> {
+            try {
+                var index = owner.searchController().awaitWorkspaceIndex(context.workspace());
+                if (index == WorkspaceIndex.EMPTY && context.workspaceIndex() != null) {
+                    index = context.workspaceIndex();
+                }
+                var target = JavaSymbolResolver.enclosingMethod(source, index, position.index() + 1,
+                        position.offset(), context.workspaceHash());
+                if (target == null || target.symbol() == null) {
+                    cfgMessage(dialog, target != null && target.local() == null ? "cfg.outside" : "cfg.unresolved");
+                    return;
+                }
+                var method = target.symbol();
+                byte[] bytes = owner.classBytesForContext(context);
+                boolean sameClass = bytes != null && bytes.length > 0
+                        && method.owner().equals(new ClassReader(bytes).getClassName());
+                // 外层页可能内联了成员类或匿名类. 不对外层的同名方法构图.
+                if (!sameClass) {
+                    bytes = index.getClassBytes(method.owner());
+                    if (bytes == null || !method.owner().equals(new ClassReader(bytes).getClassName())) {
+                        cfgMessage(dialog, "cfg.unresolved");
+                        return;
+                    }
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                var graph = CfgAnalyzer.analyze(bytes, method.name(), method.descriptor());
+                String key = method.name() + graph.descriptor();
+                var request = new WeakReference<>(context);
+                Platform.runLater(() -> {
+                    if (!dialog.isShowing()) {
+                        return;
+                    }
+                    dialog.setTitle("CFG - " + method.owner().replace('/', '.') + "." + key);
+                    dialog.showCfg(graph, range -> {
+                        var panel = origin.get();
+                        // 原标签已关闭或已替换时, 仍可在图内查看 JVM 指令快照.
+                        if (sameClass && panel != null && panel.getScene() != null && request.get() != null
+                                && panel.getContextMenuContext() == request.get()) {
+                            panel.getDeck().showInstructions(key, range.start(), range.end());
+                        }
+                    });
+                });
+            } catch (CfgAnalyzer.UnavailableException e) {
+                cfgMessage(dialog, switch (e.problem()) {
+                    case NO_CODE -> "cfg.noCode";
+                    case TOO_LARGE -> "cfg.tooLarge";
+                    case LEGACY_SUBROUTINE -> "cfg.legacy";
+                    default -> "cfg.unresolved";
+                });
+            } catch (Exception ex) {
+                log.error("控制流图构建失败: {}", context.classInternalName(), ex);
+                cfgMessage(dialog, "graph.renderFailed");
+            }
+        }, rejected -> cfgMessage(dialog, "graph.busy"));
+        dialog.setOnHidden(e -> BackgroundTasks.cancel(work));
+    }
+
+    // 只从事件来源向上寻找标签, 不查询可能已经切换的当前窗口.
+    private static CodeViewPanel findPanel(CodeArea area) {
+        for (var parent = area.getParent(); parent != null; parent = parent.getParent()) {
+            if (parent instanceof CodeViewPanel panel) {
+                return panel;
             }
         }
-        String methodName = com.bingbaihanji.soka.ui.code.CodeSyncHelper
-                .findMethodAtLine(source, line);
-        if (methodName == null || methodName.isBlank()) {
-            showGraphFailed(methodName, null);
-            return;
-        }
-        owner.statusBar().setTask(I18nUtil.getString("task.loading"));
-        owner.statusBar().setFilePath("CFG - " + methodName);
-        runGraph(context, new GraphSpec(
-                "CFG - " + methodName,
-                "CFG-" + methodName,
-                null,
-                classBytes -> com.bingbaihanji.soka.ui.graph.CfgAnalyzer
-                        .buildCfgDot(classBytes, methodName, null)));
+        return null;
+    }
+
+    // 已关闭的弹窗不再更新.
+    private static void cfgMessage(GraphDialog dialog, String key) {
+        Platform.runLater(() -> {
+            if (dialog.isShowing()) {
+                dialog.showMessage(I18nUtil.getString(key));
+            }
+        });
     }
 
     public void showMethodGraph(CodeViewContext context) {

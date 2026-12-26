@@ -3,8 +3,10 @@ package com.bingbaihanji.soka.ui.code;
 import com.bingbaihanji.soka.bytecode.ClassFileParser;
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
 import jfx.incubator.scene.control.richtext.CodeArea;
+import jfx.incubator.scene.control.richtext.TextPos;
 import org.objectweb.asm.ClassReader;
 
+import java.util.Map;
 import java.util.concurrent.Callable;
 
 /**
@@ -21,6 +23,12 @@ public class SmaliContentPanel extends AbstractCodeContentPanel {
     private final Callable<String> smaliReader;
 
     private CodeArea codeArea;
+
+    // 行号索引与文本一并在后台生成, 在 FX 线程同时发布.
+    private Map<String, int[]> lines = Map.of();
+
+    /** 单次加载生成的 JVM 文本及方法内指令行表. */
+    private record Listing(String text, Map<String, int[]> lines) { }
 
     /**
      * 使用类字节码构造 Smali 视图面板
@@ -61,7 +69,7 @@ public class SmaliContentPanel extends AbstractCodeContentPanel {
             SmaliTextBuilder builder = new SmaliTextBuilder();
             ClassReader reader = new ClassReader(classBytes);
             reader.accept(builder, ClassReader.SKIP_FRAMES);
-            return builder.build();
+            return new Listing(builder.build(), builder.instructionLines());
         } catch (Exception e) {
             return "// JVM 指令视图解析失败: " + e.getMessage()
                     + System.lineSeparator() + System.lineSeparator()
@@ -76,10 +84,27 @@ public class SmaliContentPanel extends AbstractCodeContentPanel {
         area.getStyleClass().add("code-editor");
         area.setEditable(false);
         area.setSyntaxDecorator(new SmaliHighlighter());
-        area.setText(contentData == null ? "" : contentData.toString());
+        if (contentData instanceof Listing listing) {
+            lines = listing.lines();
+            area.setText(listing.text());
+        } else {
+            area.setText(contentData == null ? "" : contentData.toString());
+        }
         applyFontAndLineNumbers(area);
         this.codeArea = area;
         return area;
+    }
+
+    // 精确选中目标基本块, 反向选择使光标和滚动位置停在入口.
+    void selectInstructions(String method, int start, int end) {
+        int[] rows = lines.get(method);
+        if (codeArea == null || rows == null || start < 0 || end <= start || end > rows.length) {
+            return;
+        }
+        int last = rows[end - 1];
+        codeArea.select(TextPos.ofLeading(last, codeArea.getPlainText(last).length()),
+                TextPos.ofLeading(rows[start], 0));
+        codeArea.requestFocus();
     }
 
     /** @return JVM 指令视图编辑器 */
@@ -90,6 +115,7 @@ public class SmaliContentPanel extends AbstractCodeContentPanel {
     @Override
     public void dispose() {
         super.dispose();
+        lines = Map.of();
         codeArea = null;
     }
 }

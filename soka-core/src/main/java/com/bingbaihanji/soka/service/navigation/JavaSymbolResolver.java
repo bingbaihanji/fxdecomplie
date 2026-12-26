@@ -90,7 +90,7 @@ public final class JavaSymbolResolver {
 
     /** 使用重命名后的显示源码定位, 返回原始 JVM 标识. */
     public static Target resolve(String source, WorkspaceIndex index, int line, int column, String workspaceHash) {
-        return analyze(source, index, line, column, null, workspaceHash, null);
+        return analyze(source, index, line, column, null, workspaceHash, null, false);
     }
 
     /** 在目标页按精确签名定位声明, 同时供 MCP 切片使用. */
@@ -100,7 +100,7 @@ public final class JavaSymbolResolver {
 
     /** 支持项目级别重命名. */
     public static Declaration declaration(String source, WorkspaceIndex index, Symbol symbol, String workspaceHash) {
-        Target target = analyze(source, index, -1, -1, symbol, workspaceHash, null);
+        Target target = analyze(source, index, -1, -1, symbol, workspaceHash, null, false);
         return target == null ? null : target.local();
     }
 
@@ -156,17 +156,27 @@ public final class JavaSymbolResolver {
         }
         var caller = site.caller();
         var symbol = new Symbol(caller.owner(), caller.name(), caller.descriptor());
-        return analyze(source, index, -1, -1, symbol, workspaceHash, site);
+        return analyze(source, index, -1, -1, symbol, workspaceHash, site, false);
+    }
+
+    /**
+     * 按显示源码范围定位最内层方法, 包括声明, 方法体空白和静态初始化块.
+     * 仅此入口在缺少依赖时保留 L?简单名; 占位符, 必须与实际类文件核对唯一签名后才能跳转.
+     */
+    public static Target enclosingMethod(String source, WorkspaceIndex index, int line, int column,
+                                         String workspaceHash) {
+        return analyze(source, index, line, column, null, workspaceHash, null, true);
     }
 
     /** 每次请求独占编译上下文, 不跨工作区保留符号或字节码. */
     private static Target analyze(String source, WorkspaceIndex index, int line, int column,
-                                  Symbol wanted, String workspaceHash, UsageResult.Site site) {
+                                  Symbol wanted, String workspaceHash, UsageResult.Site site,
+                                  boolean enclosing) {
         if (source == null || source.isBlank() || Thread.currentThread().isInterrupted()) {
             return null;
         }
-        String masked = JavaSourceScanner.maskCommentsAndStrings(source);
-        int offset = wanted == null ? identifierOffset(masked, line, column) : -1;
+        String masked = enclosing ? source : JavaSourceScanner.maskCommentsAndStrings(source);
+        int offset = wanted == null ? sourceOffset(masked, line, column, enclosing) : -1;
         if (wanted == null && offset < 0) {
             return new Target(null, null, false);
         }
@@ -198,6 +208,9 @@ public final class JavaSymbolResolver {
                 }
                 task.analyze();
                 var scanner = new Scanner(task, unit, masked, offset, wanted, names);
+                if (enclosing) {
+                    return scanner.enclosingMethod();
+                }
                 scanner.scan(unit, null);
                 if (wanted == null && diagnostics.getDiagnostics().stream().anyMatch(d ->
                         d.getCode().contains("ambiguous") && d.getStartPosition() <= offset
@@ -213,7 +226,7 @@ public final class JavaSymbolResolver {
     }
 
     /** 按编辑器字符偏移而非 javac 的 tab 展开列号定位. */
-    private static int identifierOffset(String source, int line, int column) {
+    private static int sourceOffset(String source, int line, int column, boolean enclosing) {
         if (line < 1 || column < 0) {
             return -1;
         }
@@ -228,6 +241,20 @@ public final class JavaSymbolResolver {
             return -1;
         }
         int pos = start + column;
+        if (enclosing) {
+            int end = source.indexOf('\n', start);
+            if (end < 0) {
+                end = source.length();
+            }
+            if (pos > end) {
+                return -1;
+            }
+            // 缩进处归到本行首个非空字符, 行尾光标归到最后一个字符.
+            while (pos < end && Character.isWhitespace(source.charAt(pos))) {
+                pos++;
+            }
+            return pos == end && pos > start ? pos - 1 : pos;
+        }
         if (pos == source.length() || !Character.isJavaIdentifierPart(source.charAt(pos))) {
             pos--;
         }
@@ -262,6 +289,37 @@ public final class JavaSymbolResolver {
             this.offset = offset;
             this.wanted = wanted;
             this.names = names;
+        }
+
+        // 只遍历包含点击点的分支, 不把方法体内的调用误当成所属方法.
+        private Target enclosingMethod() {
+            new TreePathScanner<Void, Void>() {
+                // 进入内部类时丢弃外层方法, 避免点击内部类字段时误选外层.
+                @Override
+                public Void scan(Tree tree, Void unused) {
+                    if (tree == null || offset < start(tree) || offset >= end(tree)
+                            || Thread.currentThread().isInterrupted()) {
+                        return null;
+                    }
+                    if (tree instanceof ClassTree) {
+                        matchPath = null;
+                    } else if (tree instanceof MethodTree || tree instanceof BlockTree block && block.isStatic()) {
+                        matchPath = new TreePath(getCurrentPath(), tree);
+                    }
+                    return super.scan(tree, unused);
+                }
+            }.scan(unit, null);
+            if (matchPath == null) {
+                return new Target(null, null, false);
+            }
+            Tree tree = matchPath.getLeaf();
+            Symbol method = null;
+            if (tree instanceof BlockTree && trees.getElement(matchPath.getParentPath()) instanceof TypeElement type) {
+                method = new Symbol(internalName(type), "<clinit>", "()V");
+            } else if (trees.getElement(matchPath) instanceof ExecutableElement element) {
+                method = symbol(element);
+            }
+            return new Target(names.original(method), position(start(tree), start(tree), end(tree)), true);
         }
 
         /** javac 报告歧义时可能仍会返回首个 Element. 只展示同名候选, 不直接使用该绑定. */
@@ -692,6 +750,9 @@ public final class JavaSymbolResolver {
                 case INT -> "I";
                 case LONG -> "J";
                 case SHORT -> "S";
+                // 只有所属方法查询在未设置目标符号时保留 matchPath.
+                case ERROR -> wanted == null && matchPath != null
+                        ? "L?" + ((DeclaredType) type).asElement().getSimpleName() + ";" : "?";
                 case ARRAY -> "[" + descriptor(((ArrayType) type).getComponentType());
                 case DECLARED -> "L" + internalName((TypeElement) ((DeclaredType) type).asElement()) + ";";
                 default -> "?";

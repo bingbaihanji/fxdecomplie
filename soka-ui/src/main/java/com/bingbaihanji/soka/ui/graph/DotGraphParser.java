@@ -30,7 +30,7 @@ final class DotGraphParser {
      * DOT 标识符:双引号字符串(支持反斜杠转义)或裸字母数字标识符
      * group(1)=引号内容, group(2)=裸标识符
      */
-    private static final String ID = "(?:\"((?:\\\\.|[^\"\\\\])*)\"|([A-Za-z_][A-Za-z0-9_]*))";
+    private static final String ID = "(?:\"((?:\\\\.|[^\"\\\\])*+)\"|([A-Za-z_][A-Za-z0-9_]*))";
 
     /** 提取 rankdir 方向(LR / BT),缺省为 LR */
     private static final Pattern RANK_DIR =
@@ -46,11 +46,11 @@ final class DotGraphParser {
 
     /** 提取方括号内的 key=value 属性对 */
     private static final Pattern ATTR =
-            Pattern.compile("(\\w+)\\s*=\\s*(\"((?:\\\\.|[^\"\\\\])*)\"|([^,\\]\\s]+))");
+            Pattern.compile("(\\w+)\\s*=\\s*(\"((?:\\\\.|[^\"\\\\])*+)\"|([^,\\]\\s]+))");
 
     /** 提取全局 label,用于方法图截断提示等信息 */
     private static final Pattern GRAPH_LABEL =
-            Pattern.compile("\\blabel\\s*=\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+            Pattern.compile("\\blabel\\s*=\\s*\"((?:\\\\.|[^\"\\\\])*+)\"");
 
     private DotGraphParser() {
         throw new AssertionError("utility class");
@@ -93,7 +93,7 @@ final class DotGraphParser {
                 String edgeStyle = "";
                 int bracketStart = line.indexOf('[');
                 if (bracketStart >= 0) {
-                    int bracketEnd = line.indexOf(']', bracketStart);
+                    int bracketEnd = line.lastIndexOf(']');
                     if (bracketEnd < 0) {
                         bracketEnd = line.length();
                     }

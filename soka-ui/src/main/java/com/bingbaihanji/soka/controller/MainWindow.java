@@ -661,6 +661,13 @@ public class MainWindow implements MainMenuBar.Actions, CodeActionHandler {
         engineController.showControlFlowGraph(context);
     }
 
+    /** 转发实际来源, 避免独立窗口和主窗口共享光标. */
+    @Override
+    public void showControlFlowGraph(CodeViewContext context, jfx.incubator.scene.control.richtext.CodeArea area,
+                                     jfx.incubator.scene.control.richtext.TextPos position) {
+        engineController.showControlFlowGraph(context, area, position);
+    }
+
     @Override
     public void showMethodGraph(CodeViewContext context) {
         engineController.showMethodGraph(context);

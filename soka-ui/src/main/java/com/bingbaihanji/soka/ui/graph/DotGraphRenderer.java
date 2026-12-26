@@ -3,18 +3,21 @@ package com.bingbaihanji.soka.ui.graph;
 import javafx.geometry.Insets;
 import javafx.geometry.Point2D;
 import javafx.geometry.Pos;
+import javafx.scene.Cursor;
 import javafx.scene.Group;
 import javafx.scene.Node;
 import javafx.scene.control.Label;
 import javafx.scene.control.ScrollPane;
+import javafx.scene.input.MouseButton;
 import javafx.scene.input.ScrollEvent;
 import javafx.scene.layout.Pane;
 import javafx.scene.layout.StackPane;
 import javafx.scene.paint.Color;
-import javafx.scene.shape.Line;
 import javafx.scene.shape.Polygon;
+import javafx.scene.shape.Polyline;
 import javafx.scene.text.Font;
 import javafx.scene.text.TextAlignment;
+import javafx.scene.transform.Scale;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -24,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * 用 JavaFX 原生控件渲染 {@link DotGraphParser} 解析后的图形
@@ -50,6 +54,9 @@ final class DotGraphRenderer {
 
     /** 相邻层级之间的水平间距(rankdir=LR 时) */
     private static final double LEVEL_GAP = 110;
+
+    // 控制流图纵向分层, 保留折返线和标签空间.
+    private static final double BLOCK_GAP = 68;
 
     /** 同层级相邻节点之间的垂直间距 */
     private static final double ROW_GAP = 34;
@@ -139,11 +146,16 @@ final class DotGraphRenderer {
      * @return 包含图形画布的 ScrollPane,空图形返回提示文本
      */
     static Node create(DotGraphParser.DotGraph graph) {
+        return create(graph, null);
+    }
+
+    // 只有 CFG 启用基本块点击和控制流专用布局.
+    static Node create(DotGraphParser.DotGraph graph, Consumer<String> onBlock) {
         if (graph == null || graph.nodes().isEmpty()) {
             return messagePanel(graph == null ? "" : graph.graphLabel());
         }
 
-        Map<String, LayoutNode> layout = layout(graph);
+        Map<String, LayoutNode> layout = layout(graph, onBlock != null);
         Bounds bounds = computeBounds(layout);
 
         // 连线层(置于节点层下方,鼠标穿透避免遮挡节点交互)
@@ -155,17 +167,42 @@ final class DotGraphRenderer {
         Pane nodeLayer = new Pane();
         nodeLayer.setPickOnBounds(false);
 
+        boolean cfg = onBlock != null;
+        int lane = 0;
         for (DotGraphParser.DotEdge edge : graph.edges()) {
             LayoutNode from = layout.get(edge.from());
             LayoutNode to = layout.get(edge.to());
-            if (from == null || to == null || from == to) {
+            if (from == null || to == null || !cfg && from == to) {
                 continue;
             }
-            drawEdge(edgeLayer, from, to, edge.label(), edge.style());
+            // 回边和跨层边沿画布外侧折返, 避免穿过中间的基本块.
+            double route = 0;
+            if (cfg && (to.y() <= from.y() || to.y() - from.y() > MAX_NODE_H + BLOCK_GAP)) {
+                route = bounds.width() - MARGIN + 20 + 14 * (lane++ % 8);
+            }
+            drawEdge(edgeLayer, from, to, edge.label(), edge.style(), cfg, route);
         }
 
+        if (lane > 0) {
+            bounds = new Bounds(bounds.width() + 14 * Math.min(8, lane) + 32, bounds.height());
+        }
         for (LayoutNode ln : layout.values()) {
-            nodeLayer.getChildren().add(createNodeView(ln));
+            var box = createNodeView(ln);
+            if (cfg) {
+                box.setId("cfg-" + ln.node().id());
+                box.setCursor(Cursor.HAND);
+                box.setOnMouseClicked(event -> {
+                    if (event.getButton() == MouseButton.PRIMARY && event.isStillSincePress()) {
+                        for (Node other : nodeLayer.getChildren()) {
+                            other.setEffect(null);
+                        }
+                        box.setEffect(new javafx.scene.effect.DropShadow(12, Color.web("#70c5ff")));
+                        onBlock.accept(ln.node().id());
+                        event.consume();
+                    }
+                });
+            }
+            nodeLayer.getChildren().add(box);
         }
 
         Group group = new Group(edgeLayer, nodeLayer);
@@ -176,7 +213,12 @@ final class DotGraphRenderer {
 
         ScrollPane scroll = new ScrollPane(canvas);
         scroll.setPannable(true);
-        scroll.setFitToWidth(false);
+        scroll.setFitToWidth(cfg);
+        if (cfg) {
+            // 窄图居中, 宽图首次展示时对准入口所在的中间列.
+            group.layoutXProperty().bind(canvas.widthProperty().subtract(canvas.prefWidthProperty()).divide(2));
+            scroll.setHvalue(0.5);
+        }
         scroll.setFitToHeight(false);
         scroll.setStyle("-fx-background:" + BG_COLOR + ";-fx-background-color:" + BG_COLOR + ";");
         installZoom(scroll, group, canvas, bounds);
@@ -211,8 +253,8 @@ final class DotGraphRenderer {
      *   <li>根据 rankdir 决定主轴方向(LR=水平, BT=垂直倒序)</li>
      * </ol>
      */
-    private static Map<String, LayoutNode> layout(DotGraphParser.DotGraph graph) {
-        Map<String, Integer> levels = computeLevels(graph);
+    private static Map<String, LayoutNode> layout(DotGraphParser.DotGraph graph, boolean cfg) {
+        Map<String, Integer> levels = cfg ? blockLevels(graph) : computeLevels(graph);
 
         // 按层级分组
         Map<Integer, List<DotGraphParser.DotNode>> byLevel = new LinkedHashMap<>();
@@ -221,8 +263,8 @@ final class DotGraphRenderer {
                     key -> new ArrayList<>()).add(node);
         }
 
-        // BT 表示自底向上,主轴为垂直 其余按 LR 水平处理
-        boolean leftToRight = !"BT".equalsIgnoreCase(graph.rankDir());
+        boolean leftToRight = !cfg && !"BT".equalsIgnoreCase(graph.rankDir());
+        int columns = byLevel.values().stream().mapToInt(List::size).max().orElse(1);
 
         double maxWidth = graph.nodes().stream()
                 .mapToDouble(DotGraphRenderer::nodeWidth).max().orElse(MIN_NODE_W);
@@ -245,14 +287,34 @@ final class DotGraphRenderer {
                     x = MARGIN + level * levelStep;
                     y = MARGIN + i * rowStep;
                 } else {
-                    // BT 模式:层级倒序(高层在上),节点水平排列
-                    x = MARGIN + i * (maxWidth + ROW_GAP);
-                    y = MARGIN + (maxLevel - level) * (maxHeight + LEVEL_GAP);
+                    double column = cfg ? i + (columns - levelNodes.size()) / 2.0 : i;
+                    x = MARGIN + column * (maxWidth + ROW_GAP) + (maxWidth - w) / 2;
+                    y = MARGIN + (cfg ? level : maxLevel - level) * (maxHeight + (cfg ? BLOCK_GAP : LEVEL_GAP));
                 }
                 result.put(node.id(), new LayoutNode(node, x, y, w, h));
             }
         }
         return result;
+    }
+
+    // 按指令顺序计算前向边的最长路径, 回边不参与分层, 避免循环挤在同一层.
+    private static Map<String, Integer> blockLevels(DotGraphParser.DotGraph graph) {
+        Map<String, Integer> levels = new LinkedHashMap<>();
+        Map<String, List<String>> successors = new HashMap<>();
+        for (var edge : graph.edges()) {
+            successors.computeIfAbsent(edge.from(), key -> new ArrayList<>()).add(edge.to());
+        }
+        Set<String> visited = new HashSet<>();
+        for (var node : graph.nodes()) {
+            visited.add(node.id());
+            int level = levels.computeIfAbsent(node.id(), key -> 0);
+            for (var next : successors.getOrDefault(node.id(), List.of())) {
+                if (!visited.contains(next)) {
+                    levels.merge(next, level + 1, Math::max);
+                }
+            }
+        }
+        return levels;
     }
 
     /**
@@ -359,23 +421,27 @@ final class DotGraphRenderer {
 
     // ======================== 连线渲染 ========================
 
-    /**
-     * 绘制从 from 到 to 的有向边:直线 + 终点箭头三角形
-     * 两端点自动截断到节点矩形边框上,避免线条穿过节点内部
-     *
-     * @param label 边标签文本,可为空字符串
-     * @param style 边样式("dashed"/"dotted"/"solid"),可为空字符串
-     */
+    // 普通边直接连接矩形边界, 回边沿独立通道折返, 自环保留可见箭头.
     private static void drawEdge(Pane pane, LayoutNode from, LayoutNode to,
-                                 String label, String style) {
-        Point2D fromCenter = from.center();
-        Point2D toCenter = to.center();
-        Point2D start = borderPoint(from, toCenter);
-        Point2D end = borderPoint(to, fromCenter);
-
-        Line line = new Line(start.getX(), start.getY(), end.getX(), end.getY());
-        line.setStroke(Color.web(EDGE_COLOR));
-        line.setStrokeWidth(1.2);
+                                 String label, String style, boolean cfg, double route) {
+        String color = cfg ? CfgAnalyzer.edgeColor(label, "dashed".equals(style)) : EDGE_COLOR;
+        Point2D start = borderPoint(from, to.center());
+        Point2D end = borderPoint(to, from.center());
+        Point2D caption = start.midpoint(end);
+        Polyline line = new Polyline();
+        if (route > 0) {
+            double out = from.y() + from.height();
+            double in = to.y();
+            double x = from.center().getX() + from.width() / 4;
+            double targetX = to.center().getX() + to.width() / 4;
+            line.getPoints().addAll(x, out, x, out + 20, route, out + 20, route, in - 20);
+            start = new Point2D(targetX, in - 20);
+            end = new Point2D(targetX, in);
+            caption = new Point2D(route, (out + in) / 2);
+        }
+        line.getPoints().addAll(start.getX(), start.getY(), end.getX(), end.getY());
+        line.setStroke(Color.web(color));
+        line.setStrokeWidth(cfg ? 1.7 : 1.2);
         // 应用边样式
         if ("dashed".equals(style)) {
             line.getStrokeDashArray().addAll(8.0, 4.0);
@@ -395,18 +461,20 @@ final class DotGraphRenderer {
                 end.getX() - EDGE_ARROW * cos - EDGE_ARROW * 0.45 * sin,
                 end.getY() - EDGE_ARROW * sin + EDGE_ARROW * 0.45 * cos
         );
-        arrow.setFill(Color.web(EDGE_COLOR));
+        arrow.setFill(Color.web(color));
         pane.getChildren().add(arrow);
 
         // 边标签
         if (label != null && !label.isBlank()) {
-            double midX = (start.getX() + end.getX()) / 2.0;
-            double midY = (start.getY() + end.getY()) / 2.0;
             Label edgeLabel = new Label(label);
-            edgeLabel.setFont(Font.font("Consolas", 10));
-            edgeLabel.setStyle("-fx-text-fill:" + EDGE_COLOR + ";");
-            edgeLabel.setLayoutX(midX + 3);
-            edgeLabel.setLayoutY(midY - 7);
+            edgeLabel.setFont(Font.font("Consolas", cfg ? 12 : 10));
+            edgeLabel.setStyle("-fx-text-fill:" + color + ";-fx-background-color:" + BG_COLOR + ";");
+            if (cfg) {
+                edgeLabel.setMaxWidth(150);
+            }
+            edgeLabel.setLayoutX(route > 0 ? route - Math.min(150, edgeLabel.prefWidth(-1)) - 3
+                    : caption.getX() + 3);
+            edgeLabel.setLayoutY(caption.getY() - 7);
             pane.getChildren().add(edgeLabel);
         }
     }
@@ -438,26 +506,27 @@ final class DotGraphRenderer {
     /**
      * 安装 Ctrl+滚轮缩放
      *
-     * <p>缩放以 Group 的 scaleX/scaleY 实现,同时调整 canvas 的 prefSize
+     * <p>缩放以原点 Scale 变换实现,同时调整 canvas 的 prefSize
      * 以保持 ScrollPane 滚动条范围与缩放后实际尺寸一致</p>
      */
     private static void installZoom(ScrollPane scroll, Group group,
                                     Pane canvas, Bounds bounds) {
-        final double[] zoom = {1.0};
+        // 固定左上角原点, 缩放后入口和最左侧基本块仍可滚动到达.
+        Scale zoom = new Scale(1, 1, 0, 0);
+        group.getTransforms().add(zoom);
         scroll.addEventFilter(ScrollEvent.SCROLL, event -> {
             if (!event.isControlDown() && !event.isMetaDown()) {
                 return; // 不拦截普通滚轮,让 ScrollPane 正常滚动
             }
             double next = Math.clamp(
-                    zoom[0] + (event.getDeltaY() > 0 ? ZOOM_STEP : -ZOOM_STEP),
+                    zoom.getX() + (event.getDeltaY() > 0 ? ZOOM_STEP : -ZOOM_STEP),
                     MIN_ZOOM, MAX_ZOOM);
-            if (Math.abs(next - zoom[0]) < 0.0001) {
+            if (Math.abs(next - zoom.getX()) < 0.0001) {
                 event.consume();
                 return;
             }
-            zoom[0] = next;
-            group.setScaleX(next);
-            group.setScaleY(next);
+            zoom.setX(next);
+            zoom.setY(next);
             // 同步 canvas 尺寸,避免缩放后内容被裁剪
             canvas.setPrefSize(bounds.width() * next, bounds.height() * next);
             canvas.setMinSize(bounds.width() * next, bounds.height() * next);

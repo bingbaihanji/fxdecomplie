@@ -9,7 +9,9 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 自定义 ASM ClassVisitor,生成 jadx 风格的 smali 文本
@@ -42,7 +44,32 @@ final class SmaliTextBuilder extends ClassVisitor {
 
     private String[] interfaces;
 
-    private String currentMethodText;
+    // 方法按 class 文件顺序输出, 记录每条指令在方法区内的字符偏移.
+    private final Map<String, int[]> offsets = new LinkedHashMap<>();
+
+    // 类头和字段在 build 时才能确定行数.
+    private int headerLines;
+
+    // 按输出顺序单次扫描方法区, 跳过 .line/.local 等额外行.
+    Map<String, int[]> instructionLines() {
+        int line = headerLines;
+        int pos = 0;
+        var result = new LinkedHashMap<String, int[]>();
+        for (var entry : offsets.entrySet()) {
+            int[] starts = entry.getValue();
+            int[] lines = new int[starts.length];
+            for (int i = 0; i < starts.length; i++) {
+                while (pos < starts[i]) {
+                    if (sb.charAt(pos++) == '\n') {
+                        line++;
+                    }
+                }
+                lines[i] = line;
+            }
+            result.put(entry.getKey(), lines);
+        }
+        return result;
+    }
 
     /** 构造 ASM9 级别的 ClassVisitor */
     SmaliTextBuilder() {
@@ -413,23 +440,11 @@ final class SmaliTextBuilder extends ClassVisitor {
         return null;
     }
 
-    /** 为每个方法创建 SmaliMethodWriter,处理前先输出上一个方法的文本 */
+    /** 为每个方法创建 SmaliMethodWriter */
     @Override
     public MethodVisitor visitMethod(int access, String name, String descriptor,
                                      String signature, String[] exceptions) {
-        // 先将上一个方法的文本写入
-        if (currentMethodText != null) {
-            sb.append(currentMethodText);
-        }
         return new SmaliMethodWriter(access, name, descriptor, signature, exceptions);
-    }
-
-    /** 类访问结束时,输出最后一个方法的文本 */
-    @Override
-    public void visitEnd() {
-        if (currentMethodText != null) {
-            sb.append(currentMethodText);
-        }
     }
 
     /** 构建最终 smali 文本 */
@@ -508,6 +523,7 @@ final class SmaliTextBuilder extends ClassVisitor {
         }
 
         // 方法 — 分组:direct methods / virtual methods
+        headerLines = (int) out.chars().filter(ch -> ch == '\n').count();
         out.append(sb);
         return out.toString();
     }
@@ -552,6 +568,9 @@ final class SmaliTextBuilder extends ClassVisitor {
     private class SmaliMethodWriter extends MethodVisitor {
 
         private final StringBuilder mb = new StringBuilder(256);
+
+        // 只记录真实指令, 与 CFG 从零开始的序号一致.
+        private final List<Integer> starts = new ArrayList<>();
 
         private final int methodAccess;
 
@@ -612,6 +631,7 @@ final class SmaliTextBuilder extends ClassVisitor {
         /** 无操作数指令(如 return-void nop 等) */
         @Override
         public void visitInsn(int opcode) {
+            starts.add(mb.length());
             mb.append(METHOD_INDENT).append(METHOD_INDENT)
                     .append(toSmaliOpcode(opcode)).append('\n');
         }
@@ -619,6 +639,7 @@ final class SmaliTextBuilder extends ClassVisitor {
         /** 单整数操作数指令(如 bipush sipush newarray) */
         @Override
         public void visitIntInsn(int opcode, int operand) {
+            starts.add(mb.length());
             String prefix = opcodePrefixSmali(opcode);
             mb.append(METHOD_INDENT).append(METHOD_INDENT).append(prefix);
             if (opcode == Opcodes.BIPUSH || opcode == Opcodes.SIPUSH) {
@@ -632,6 +653,7 @@ final class SmaliTextBuilder extends ClassVisitor {
         /** 局部变量存取指令(如 iload istore aload 等) */
         @Override
         public void visitVarInsn(int opcode, int var) {
+            starts.add(mb.length());
             String prefix = opcodePrefixSmali(opcode);
             mb.append(METHOD_INDENT).append(METHOD_INDENT).append(prefix);
             // store: vVar ← result; load: result ← vVar
@@ -648,6 +670,7 @@ final class SmaliTextBuilder extends ClassVisitor {
         /** 类型操作指令(如 new checkcast instanceof) */
         @Override
         public void visitTypeInsn(int opcode, String type) {
+            starts.add(mb.length());
             String prefix = opcodePrefixSmali(opcode);
             mb.append(METHOD_INDENT).append(METHOD_INDENT).append(prefix);
             String typeDesc = type.replace('.', '/');
@@ -658,6 +681,7 @@ final class SmaliTextBuilder extends ClassVisitor {
         /** 字段存取指令(如 getfield putstatic 等) */
         @Override
         public void visitFieldInsn(int opcode, String owner, String name, String descriptor) {
+            starts.add(mb.length());
             String prefix = opcodePrefixSmali(opcode);
             String typeStr = formatTypeReadable(Type.getType(descriptor));
             mb.append(METHOD_INDENT).append(METHOD_INDENT).append(prefix)
@@ -670,6 +694,7 @@ final class SmaliTextBuilder extends ClassVisitor {
         @Override
         public void visitMethodInsn(int opcode, String owner, String name,
                                     String descriptor, boolean isInterface) {
+            starts.add(mb.length());
             String prefix = opcodePrefixSmali(opcode);
             mb.append(METHOD_INDENT).append(METHOD_INDENT).append(prefix)
                     .append(" {}, L").append(owner).append(";->")
@@ -691,6 +716,7 @@ final class SmaliTextBuilder extends ClassVisitor {
         public void visitInvokeDynamicInsn(String name, String descriptor,
                                            Handle bootstrapMethodHandle,
                                            Object... bootstrapMethodArguments) {
+            starts.add(mb.length());
             mb.append(METHOD_INDENT).append(METHOD_INDENT)
                     .append("invoke-dynamic {}, ")
                     .append(name).append(descriptor);
@@ -700,6 +726,7 @@ final class SmaliTextBuilder extends ClassVisitor {
         /** 跳转指令(如 if-eq goto 等),label 暂用占位符表示 */
         @Override
         public void visitJumpInsn(int opcode, Label label) {
+            starts.add(mb.length());
             String prefix = opcodePrefixSmali(opcode);
             mb.append(METHOD_INDENT).append(METHOD_INDENT).append(prefix)
                     .append(" v0, :label_??");
@@ -709,6 +736,7 @@ final class SmaliTextBuilder extends ClassVisitor {
         /** LDC 常量加载指令,根据常量类型输出 const-string / const / const-wide */
         @Override
         public void visitLdcInsn(Object cst) {
+            starts.add(mb.length());
             mb.append(METHOD_INDENT).append(METHOD_INDENT);
             if (cst instanceof String s) {
                 mb.append("const-string v0, \"").append(BytecodeTextBuilder.escape(s)).append('"');
@@ -727,6 +755,7 @@ final class SmaliTextBuilder extends ClassVisitor {
         /** iinc 局部变量自增/自减指令 */
         @Override
         public void visitIincInsn(int var, int increment) {
+            starts.add(mb.length());
             String sign = increment >= 0 ? "+" : "";
             mb.append(METHOD_INDENT).append(METHOD_INDENT)
                     .append("add-int/lit8 v").append(var).append(", v").append(var)
@@ -737,6 +766,7 @@ final class SmaliTextBuilder extends ClassVisitor {
         /** tableswitch 指令(连续 case 值的 switch) */
         @Override
         public void visitTableSwitchInsn(int min, int max, Label dflt, Label... labels) {
+            starts.add(mb.length());
             mb.append(METHOD_INDENT).append(METHOD_INDENT)
                     .append("sparse-switch v0, :label_??");
             mb.append("    # tableswitch ").append(min).append("..").append(max).append('\n');
@@ -745,6 +775,7 @@ final class SmaliTextBuilder extends ClassVisitor {
         /** lookupswitch 指令(稀疏 case 值的 switch) */
         @Override
         public void visitLookupSwitchInsn(Label dflt, int[] keys, Label[] labels) {
+            starts.add(mb.length());
             mb.append(METHOD_INDENT).append(METHOD_INDENT)
                     .append("sparse-switch v0, :label_??");
             mb.append("    # lookupswitch [").append(keys.length).append(" cases]\n");
@@ -753,6 +784,7 @@ final class SmaliTextBuilder extends ClassVisitor {
         /** 多维数组创建指令 */
         @Override
         public void visitMultiANewArrayInsn(String descriptor, int numDimensions) {
+            starts.add(mb.length());
             mb.append(METHOD_INDENT).append(METHOD_INDENT)
                     .append("filled-new-array v0, [");
             for (int i = 0; i < numDimensions; i++) {
@@ -798,11 +830,10 @@ final class SmaliTextBuilder extends ClassVisitor {
             }
             header.append(METHOD_INDENT).append(".registers ").append(registers).append('\n');
 
-            header.append(mb);
-            header.append(INDENT).append(".end method\n\n");
-
-            // 整合分组标题和方法文本
-            currentMethodText = group + header.toString();
+            sb.append(group).append(header);
+            int base = sb.length();
+            offsets.put(methodName + methodDesc, starts.stream().mapToInt(offset -> base + offset).toArray());
+            sb.append(mb).append(INDENT).append(".end method\n\n");
         }
     }
 }
