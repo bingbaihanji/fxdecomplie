@@ -15,6 +15,25 @@ public class Tiny {
     public static int safe(int a, int b) { if (b != 0) a /= b; return ~a; }
     public static int guard(int a, int b) { if (a == b) return 1; return a / b; }
     public static int loop(int a) { while (a > 1) a--; return a; }
+    public static int triangle(int n) {
+        int value = 0;
+        while (n > 0) {
+            value += n;
+            n--;
+        }
+        return value;
+    }
+    public static int diamond(int a, int b) {
+        int value;
+        if (a > b) value = a + 4;
+        else value = b - 7;
+        return value * 3;
+    }
+    public static int multi(int a, int b) {
+        if (a < 0) return a * b;
+        if (b == 0) return a;
+        return a / b;
+    }
     public static int dense(int a) {
         switch (a) {
             case 1: case 2: return 4;

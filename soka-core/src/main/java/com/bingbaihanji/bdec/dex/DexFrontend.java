@@ -28,7 +28,7 @@ public final class DexFrontend {
         }
     }
 
-    /** 按内部名和完整方法签名解码. 只支持整数参数和整数返回的直线、单前向条件或受限 switch 方法, 不支持时拒绝整个方法. */
+    /** 按内部名和完整方法签名解码. 只支持整数参数和整数返回的可验证控制流方法, 不支持时拒绝整个方法. */
     public static Optional<Preview> decompile(byte[] dex, String owner, String key) {
         if (key == null || key.length() > 65535 || !key.endsWith(")I") || Thread.currentThread().isInterrupted()) {
             return Optional.empty();
@@ -62,7 +62,11 @@ public final class DexFrontend {
         var offsets = program.offsets();
         var types = new JavaType[names.length];
         Arrays.fill(types, JavaType.INT);
-        var method = new MethodDeclaration(flags, name, JavaType.INT, names, types, DexMethodAst.body(program));
+        var body = DexMethodAst.body(program);
+        if (body.isEmpty()) {
+            return Optional.empty();
+        }
+        var method = new MethodDeclaration(flags, name, JavaType.INT, names, types, body.get());
         var writer = new IndentWriter();
         var emitter = new StatementEmitter(writer, new ExpressionEmitter(writer), "");
         emitter.emit(method);

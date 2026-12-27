@@ -22,6 +22,7 @@ import com.bingbaihanji.bdec.type.JavaType;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /** 从已验证的寄存器程序建立 AST. 分支内的运算不跨条件提升, 合成 PHI 复制没有指令位置. */
 final class DexMethodAst {
@@ -29,10 +30,11 @@ final class DexMethodAst {
         throw new AssertionError();
     }
 
-    static BlockStatement body(DexRegisterIr.Program program) {
+    static Optional<BlockStatement> body(DexRegisterIr.Program program) {
         return switch (program) {
-            case DexRegisterIr.Sequence sequence -> sequenceBody(sequence);
-            case DexSwitchIr selection -> switchBody(selection);
+            case DexRegisterIr.Sequence sequence -> Optional.of(sequenceBody(sequence));
+            case DexSwitchIr selection -> Optional.of(switchBody(selection));
+            case DexFlowIr flow -> DexFlowAst.build(flow);
         };
     }
 
@@ -119,7 +121,7 @@ final class DexMethodAst {
     }
 
     // 每个操作数引用前端绑定的唯一版本, 不依赖 JVM opcode.
-    private static Expression value(DexRegisterIr.Step step) {
+    static Expression value(DexRegisterIr.Step step) {
         var args = step.instruction().operands();
         Expression value = expression(args.getFirst());
         if (step.operator() != null) {

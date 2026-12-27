@@ -5,7 +5,7 @@ import com.bingbaihanji.bdec.model.BinaryOperator;
 import java.util.Optional;
 
 /**
- * 表示 DEX 前向条件分支. right 为 -1 时表示常量 0, target 为代码单元的绝对下标.
+ * 表示 DEX 条件分支. right 为 -1 时表示常量 0, target 为代码单元的绝对下标.
  */
 record DexCondition(int left, int right, BinaryOperator operator, int target) {
     // 判断原始操作码是否属于 if-test 或 if-testz.
@@ -13,9 +13,14 @@ record DexCondition(int left, int right, BinaryOperator operator, int target) {
         return opcode >= 0x32 && opcode <= 0x3d;
     }
 
-    /** 解码条件分支, 目标是否位于指令边界由调用方验证. */
+    /** 保留原有的前向分支限制, 不接受回边. */
     static Optional<DexCondition> read(short[] words, int pc, int registers) {
-        if (words == null || pc < 0 || pc > words.length - 2) {
+        return readSigned(words, pc, registers).filter(branch -> branch.target() > pc);
+    }
+
+    /** 解码有符号分支, 目标是否为其他指令的起点由建图时统一验证. */
+    static Optional<DexCondition> readSigned(short[] words, int pc, int registers) {
+        if (words == null || pc < 0 || pc >= words.length - 2) {
             return Optional.empty();
         }
         int word = Short.toUnsignedInt(words[pc]);
@@ -24,9 +29,9 @@ record DexCondition(int left, int right, BinaryOperator operator, int target) {
             return Optional.empty();
         }
 
-        // 有符号偏移以当前指令为基准, 目标必须越过顺序执行的下一条指令起点.
+        // 允许回边, 但不能跳向自身, 操作数或顺序后继.
         int offset = words[pc + 1];
-        if (offset <= 2 || offset >= words.length - pc) {
+        if (offset < -pc || offset >= words.length - pc || (offset >= 0 && offset <= 2)) {
             return Optional.empty();
         }
 

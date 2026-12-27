@@ -12,7 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
-/** 逐指令建立寄存器版本. 仅接受直线、单个前向条件或受限 switch, 不猜测未建模的控制流. */
+/** 逐指令建立寄存器版本. 简单方法直接构造, 复杂控制流由独立的建图与 SSA 分析处理. */
 final class DexRegisterIr {
     private DexRegisterIr() {
         throw new AssertionError();
@@ -25,7 +25,7 @@ final class DexRegisterIr {
     record Phi(Variable result, Variable taken, Variable fallthrough) { }
 
     /** 所有程序只列出实际可执行指令, 不包含数据表、对齐填充和合成复制. */
-    sealed interface Program permits Sequence, DexSwitchIr {
+    sealed interface Program permits Sequence, DexSwitchIr, DexFlowIr {
         List<Integer> offsets();
     }
 
@@ -39,11 +39,16 @@ final class DexRegisterIr {
 
     // 参数位于寄存器文件末端. 实例方法的 this 不是整数, 保持未定义.
     static Optional<Program> decode(DexCode code, String[] parameters) {
-        short[] words = code.units();
         if (parameters.length > code.registers()) {
             return Optional.empty();
         }
-        Variable[] values = new Variable[code.registers()];
+        short[] words = code.units();
+        return simple(words, code.registers(), parameters)
+                .or(() -> DexFlowIr.decode(words, code.registers(), parameters));
+    }
+
+    private static Optional<Program> simple(short[] words, int registers, String[] parameters) {
+        Variable[] values = new Variable[registers];
         for (int i = 0; i < parameters.length; i++) {
             int reg = values.length - parameters.length + i;
             values[reg] = new Variable(reg, 0, JavaType.INT, true, reg);

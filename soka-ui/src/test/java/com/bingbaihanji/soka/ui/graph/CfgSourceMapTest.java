@@ -44,10 +44,41 @@ class CfgSourceMapTest {
             var guarded = BdecDecompiler.preview(bytes, "Tiny", "safe", merge).orElseThrow();
             assertTrue(guarded.lines().get(guarded.rows().get(1)).contains(" / "));
             assertTrue(guarded.rows().stream().noneMatch(i -> guarded.lines().get(i).strip().startsWith("joined")));
-            var loop = CfgAnalyzer.dexMethod(bytes, "Tiny", "loop", "(I)I");
-            assertTrue(BdecDecompiler.preview(bytes, "Tiny", "loop", loop).isEmpty());
             var handler = CfgAnalyzer.dexMethod(bytes, "Tiny", "fail", "(I)I");
             assertTrue(BdecDecompiler.preview(bytes, "Tiny", "fail", handler).isEmpty());
+        }
+    }
+
+    @Test
+    void nativeLoopAndDiamondKeepRealTransferRows() throws Exception {
+        try (var in = getClass().getResourceAsStream("/dex/Tiny.dex")) {
+            byte[] bytes = in.readAllBytes();
+            var addresses = Map.of("loop", List.of(0, 1, 3, 5, 6), "triangle", List.of(0, 1, 3, 4, 6, 7),
+                    "diamond", List.of(0, 2, 4, 5, 7, 9), "multi", List.of(0, 2, 4, 5, 7, 8, 9));
+            for (var name : addresses.keySet()) {
+                boolean loop = name.equals("loop") || name.equals("triangle");
+                var flow = CfgAnalyzer.dexMethod(bytes, "Tiny", name, loop ? "(I)I" : "(II)I");
+                assertEquals(addresses.get(name), flow.instructions().stream().map(MethodFlow.Instruction::dexOffset).toList());
+                var graph = CfgAnalyzer.analyzeDex("Tiny", name, flow);
+                var preview = BdecDecompiler.preview(bytes, "Tiny", name, flow).orElseThrow();
+                assertEquals(flow.instructions().size(), preview.rows().stream().distinct().count());
+                for (int i = 0; i < flow.instructions().size(); i++) {
+                    int index = i;
+                    assertEquals(1, graph.blocks().values().stream().filter(b -> b.start() <= index && index < b.end()).count());
+                    String line = preview.lines().get(preview.rows().get(i)).strip();
+                    String opcode = flow.instructions().get(i).opcode();
+                    if (opcode.startsWith("goto")) {
+                        assertEquals(loop ? "continue;" : "break;", line);
+                        assertEquals(loop, flow.transfers().get(i).getFirst().index() < i);
+                    } else if (opcode.startsWith("if-")) {
+                        assertTrue(line.startsWith("if ("));
+                    } else if (opcode.equals("return")) {
+                        assertTrue(line.startsWith("return "));
+                    } else {
+                        assertTrue(line.contains(" = "));
+                    }
+                }
+            }
         }
     }
 
