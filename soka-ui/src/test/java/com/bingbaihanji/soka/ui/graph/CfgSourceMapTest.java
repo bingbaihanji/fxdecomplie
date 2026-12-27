@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** 验证真实地址, 结构语句和无独立源码的跳板不会混淆. */
@@ -46,6 +47,31 @@ class CfgSourceMapTest {
             assertTrue(guarded.rows().stream().noneMatch(i -> guarded.lines().get(i).strip().startsWith("joined")));
             var handler = CfgAnalyzer.dexMethod(bytes, "Tiny", "fail", "(I)I");
             assertTrue(BdecDecompiler.preview(bytes, "Tiny", "fail", handler).isEmpty());
+        }
+    }
+
+    @Test
+    void nativeFieldReadsMatchSmaliOrderAndRejectUnsupportedAccess() throws Exception {
+        try (var in = getClass().getResourceAsStream("/dex/Members.dex")) {
+            byte[] bytes = in.readAllBytes();
+            var flow = CfgAnalyzer.dexMethod(bytes, "Members", "ordered", "(I)I");
+            var preview = BdecDecompiler.preview(bytes, "Members", "ordered", flow).orElseThrow();
+            assertEquals(List.of(0, 2, 4, 6, 7, 9, 10, 11),
+                    flow.instructions().stream().map(MethodFlow.Instruction::dexOffset).toList());
+            assertEquals(1, CfgAnalyzer.analyzeDex("Members", "ordered", flow).blocks().size());
+            var tokens = List.of("this.stamp", "this.items", "[p0]", " + ", "this.stamp", " / ", " + ", "return ");
+            int previous = -1;
+            for (int i = 0; i < tokens.size(); i++) {
+                int row = preview.rows().get(i);
+                assertTrue(row > previous);
+                assertTrue(preview.lines().get(row).contains(tokens.get(i)));
+                previous = row;
+            }
+            for (String name : List.of("write", "readStatic", "floatLength")) {
+                var other = CfgAnalyzer.dexMethod(bytes, "Members", name, name.equals("write") ? "(I)I" : "()I");
+                assertTrue(BdecDecompiler.preview(bytes, "Members", name, other).isEmpty());
+                assertFalse(CfgAnalyzer.analyzeDex("Members", name, other).blocks().isEmpty());
+            }
         }
     }
 

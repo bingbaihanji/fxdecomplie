@@ -53,7 +53,7 @@ public final class DexFrontend {
             }
             String[] names = new String[params.length()];
             Arrays.setAll(names, i -> "p" + i);
-            return DexRegisterIr.decode(code, names).flatMap(program -> emit(flags, name, names, program));
+            return DexRegisterIr.decode(code, names, owner).flatMap(program -> emit(flags, name, names, program));
         });
     }
 

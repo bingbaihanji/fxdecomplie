@@ -1,8 +1,10 @@
 package com.bingbaihanji.bdec.dex;
 
+import com.bingbaihanji.bdec.ast.expr.ArrayAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.AssignExpr;
 import com.bingbaihanji.bdec.ast.expr.BinExpr;
 import com.bingbaihanji.bdec.ast.expr.Expression;
+import com.bingbaihanji.bdec.ast.expr.FieldAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.LitExpr;
 import com.bingbaihanji.bdec.ast.expr.UnExpr;
 import com.bingbaihanji.bdec.ast.expr.VarExpr;
@@ -113,7 +115,7 @@ final class DexMethodAst {
             var ir = step.instruction();
             Expression value = value(step);
             Statement statement = ir.opcode() == IrOpcode.RETURN ? new ReturnStatement(value)
-                    : new VariableDeclaration(JavaType.INT, ((Variable) ir.resultValue()).name(), value);
+                    : new VariableDeclaration(ir.resultType(), ((Variable) ir.resultValue()).name(), value);
             statement.setSourceOffset(ir.sourceOffset());
             statements.add(statement);
         }
@@ -124,13 +126,19 @@ final class DexMethodAst {
     static Expression value(DexRegisterIr.Step step) {
         var args = step.instruction().operands();
         Expression value = expression(args.getFirst());
+        switch (step.instruction().opcode()) {
+            case FIELD_LOAD -> { return new FieldAccessExpr(value, step.instruction().nameHint()); }
+            case ARRAY_LENGTH -> { return new FieldAccessExpr(value, "length"); }
+            case ARRAY_LOAD -> { return new ArrayAccessExpr(value, expression(args.getLast())); }
+            default -> { }
+        }
         if (step.operator() != null) {
             return new BinExpr(step.operator(), value, expression(args.getLast()));
         }
         return step.unary() == null ? value : new UnExpr(step.unary(), value);
     }
 
-    // 本前端只建立已定义的整数变量和 32 位常量, 不允许生成占位操作数.
+    // 仅使用前端已验证的变量和 32 位常量, 不允许生成占位操作数.
     private static Expression expression(Value value) {
         return switch (value) {
             case Variable variable -> new VarExpr(variable.name());

@@ -39,16 +39,20 @@ final class DexRegisterIr {
 
     // 参数位于寄存器文件末端. 实例方法的 this 不是整数, 保持未定义.
     static Optional<Program> decode(DexCode code, String[] parameters) {
+        return decode(code, parameters, null);
+    }
+
+    static Optional<Program> decode(DexCode code, String[] parameters, String owner) {
         if (parameters.length > code.registers()) {
             return Optional.empty();
         }
         short[] words = code.units();
-        return simple(words, code.registers(), parameters)
+        return simple(words, code, parameters, owner)
                 .or(() -> DexFlowIr.decode(words, code.registers(), parameters));
     }
 
-    private static Optional<Program> simple(short[] words, int registers, String[] parameters) {
-        Variable[] values = new Variable[registers];
+    private static Optional<Program> simple(short[] words, DexCode code, String[] parameters, String owner) {
+        Variable[] values = new Variable[code.registers()];
         for (int i = 0; i < parameters.length; i++) {
             int reg = values.length - parameters.length + i;
             values[reg] = new Variable(reg, 0, JavaType.INT, true, reg);
@@ -61,6 +65,7 @@ final class DexRegisterIr {
         int target = -1;
         int end = words.length;
         boolean earlyReturn = false;
+        boolean hasMembers = false;
         int block = 0;
         for (int pc = 0; pc < words.length;) {
             if (pc == end) {
@@ -74,6 +79,10 @@ final class DexRegisterIr {
             }
             int op = words[pc] & 255;
             int id = steps.size();
+            // 尚不允许引用和整数跨控制流汇合, 避免把数组或 null 误当 int.
+            if (hasMembers && (DexCondition.supports(op) || op == 0x2b || op == 0x2c)) {
+                return Optional.empty();
+            }
             if ((op == 0x2b || op == 0x2c) && condition < 0) {
                 return DexSwitchIr.decode(words, pc, values, steps);
             }
@@ -96,7 +105,7 @@ final class DexRegisterIr {
                 pc += 2;
             } else if (op == 0x0f) {
                 int reg = Short.toUnsignedInt(words[pc]) >>> 8;
-                if (reg >= values.length || values[reg] == null || pc + 1 != end) {
+                if (DexIntDecoder.read(values, reg) == null || pc + 1 != end) {
                     return Optional.empty();
                 }
                 steps.add(new Step(IrInstruction.returnInsn(id, values[reg], pc, block), null, null));
@@ -107,12 +116,15 @@ final class DexRegisterIr {
                 earlyReturn = true;
                 pc++;
             } else {
-                int width = DexIntDecoder.width(op);
+                int memberWidth = condition < 0 ? DexMemberDecoder.width(op) : 0;
+                int width = memberWidth > 0 ? memberWidth : DexIntDecoder.width(op);
                 // 拒绝跳入多单元指令中间, 以及未实现的分支、回边和 payload.
                 if (width == 0 || pc + width > end) {
                     return Optional.empty();
                 }
-                var step = DexIntDecoder.decode(words, pc, id, block, values);
+                hasMembers |= memberWidth > 0;
+                var step = memberWidth > 0 ? DexMemberDecoder.decode(code, owner, words, pc, id, values)
+                        : DexIntDecoder.decode(words, pc, id, block, values);
                 if (step == null) {
                     return Optional.empty();
                 }

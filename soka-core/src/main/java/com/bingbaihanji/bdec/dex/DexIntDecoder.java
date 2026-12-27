@@ -97,12 +97,16 @@ final class DexIntDecoder {
         if (dest >= values.length) {
             return null;
         }
-        // 先读取旧定义再绑定写入. 不删除死赋值, 除余等运算即使结果未用也可能抛错.
-        var result = new Variable(dest, id + 1, JavaType.INT, false, dest);
+        bind(values, dest, id, instruction);
+        return new Step(instruction, operator, unary);
+    }
+
+    // 先读取旧定义再绑定写入. 不删除死赋值, 除余和数组访问即使结果未用也可能抛错.
+    static void bind(Variable[] values, int dest, int id, IrInstruction instruction) {
+        var result = new Variable(dest, id + 1, instruction.resultType(), false, dest);
         result.setName("v" + dest + "_" + (id + 1));
         instruction.setResultValue(result);
         values[dest] = result;
-        return new Step(instruction, operator, unary);
     }
 
     // 各格式宽度以 16 位代码单元计. 未支持的指令直接拒绝, 不猜测下一条地址.
@@ -122,8 +126,9 @@ final class DexIntDecoder {
     }
 
     // 越界和未初始化都不能补默认值.
-    private static Variable read(Variable[] values, int index) {
-        return index < values.length ? values[index] : null;
+    static Variable read(Variable[] values, int index) {
+        var value = index < values.length ? values[index] : null;
+        return value != null && JavaType.INT.equals(value.type()) ? value : null;
     }
 
     // 指令中的寄存器号已经按无符号数解码.
