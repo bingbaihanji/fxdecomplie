@@ -127,7 +127,8 @@ public final class MethodPipeline {
             // 对 SSA 指令执行死代码消除和复制传播优化
             List<IrInstruction> optimized =
                     dce.eliminate(copyPropagation.propagate(ssa.instructions()));
-            ir = new LinearIr(method, cfg, optimized, ir.variables());
+            // CFG 和局部槽未改变, 替换指令索引时保留类型归属和局部 PHI.
+            ir.replaceInstructions(optimized);
             ir.setSsaOptimized(true);
             diagnostics.report(DecompilerDiagnostic.info("ssa", internalName,
                     "SSA: " + ssa.instructions().size() + " insns ("

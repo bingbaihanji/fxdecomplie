@@ -500,11 +500,14 @@ public final class BlockReducer implements ReducerOps {
             }
             // 循环:将组包装为 LoopStatement(仅在存在有效循环体时)
             else if (loopInfo != null) {
+                boolean typeSwitch = loopBodyContainsSwitch(loopInfo, switchAnns, ir);
+                List<Statement> prefix = !typeSwitch && group.blocks().size() == 1 && group.first() == loopInfo.header()
+                        ? LocalExit.beforeLoop(this, loopInfo, groups, consumed) : List.of();
                 pushDeclaredScope();
                 try {
                 // typeSwitch 重启循环:循环体内包含 switch 块时,
                 // 不包装为 Java 循环——这是模式匹配 switch 的重试机制.
-                if (loopBodyContainsSwitch(loopInfo, switchAnns, ir)) {
+                if (typeSwitch) {
                     s = translateGroup(group, ir);
                 } else if (group.blocks().size() == 1 && loopInfo.body().size() == 1
                         && loopInfo.latches().contains(loopInfo.header())
@@ -579,6 +582,7 @@ public final class BlockReducer implements ReducerOps {
                 } finally {
                     popDeclaredScope();
                 }
+                s = LocalExit.prepend(prefix, s);
             }
             // switch
             else if (switchInfo != null) {

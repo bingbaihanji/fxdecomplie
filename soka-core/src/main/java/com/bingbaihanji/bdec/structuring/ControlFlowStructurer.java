@@ -126,7 +126,7 @@ public class ControlFlowStructurer {
                     // 跳过体内含内部分支(continue/break 模式)的循环:
                     // 折叠会把体内条件分支扁平化丢失,
                     // 由 BlockReducer 直接结构化翻译循环体.
-                    if (hasInternalBranches(loop, graph, loopAnns)) {
+                    if (hasInternalBranches(loop, graph, loopAnns) || !LocalExit.liveHeaderStores(loop, ir).isEmpty()) {
                         continue;
                     }
                     // 跳过嵌套在其他循环内的循环:折叠内层会使其 LoopInfo

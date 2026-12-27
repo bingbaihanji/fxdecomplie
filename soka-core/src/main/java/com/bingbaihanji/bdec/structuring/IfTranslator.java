@@ -92,6 +92,9 @@ public final class IfTranslator {
             return shortCircuit;
         }
 
+        preIfStmts = new ArrayList<>(preIfStmts);
+        ifInfo = LocalExit.guard(ops, ifInfo, groups, consumed, preIfStmts);
+
         // 分支内赋值、合并后读取的变量(如 String key; if(...) key=...; else key=...; return key;)
         // 必须在 if 之前声明一次,否则各分支的声明互相遮蔽,合并后的读取引用未声明变量.
         List<Statement> hoisted = hoistBranchVariables(ops, ifInfo, ir);
@@ -112,15 +115,25 @@ public final class IfTranslator {
                 }
             }
         }
+        // 互斥分支可能经不同边执行同一组局部 PHI 复制. 不解除外层已经消费的组.
+        var copies = sharedCopies(ifInfo, groups, consumed, ir, graph);
         // 翻译 then 体:找出包含 then 块的组
         Statement thenBody = translateBranchBody(ops, ifInfo.thenBlocks(), groups, ir, consumed, graph, postDom);
 
         // 翻译 else 体:找出包含 else 块的组
         Statement elseBody = null;
         if (!ifInfo.elseBlocks().isEmpty()) {
+            consumed.removeAll(copies);
             elseBody = translateBranchBody(ops, ifInfo.elseBlocks(), groups, ir, consumed, graph, postDom);
         }
 
+        if (StatementUtils.isEmptyBlock(thenBody) && !StatementUtils.isEmptyBlock(elseBody)
+                && !ifInfo.negateCondition() && cond != null && ifInfo.thenBlocks().size() == 1
+                && localCopies(ifInfo.thenBlocks().iterator().next(), ifInfo.follow(), graph, ir)) {
+            cond = AstCleanup.negateCond(cond);
+            thenBody = elseBody;
+            elseBody = null;
+        }
         // 消除空 else 块——不输出 "else { }"
         if (StatementUtils.isEmptyBlock(elseBody)) {
             elseBody = null;
@@ -399,6 +412,13 @@ public final class IfTranslator {
                 follow = graph.exitBlock();
             }
 
+            // 两个赋值块随后立即汇合. 一臂还有外部前驱并不表示另一臂提前结束.
+            if (follow != graph.exitBlock() && trueTarget != falseTarget
+                    && (copyDiamond(trueTarget, falseTarget, follow, graph, ir)
+                    || copyDiamond(falseTarget, trueTarget, follow, graph, ir))) {
+                return new IfInfo(b, follow, Set.of(trueTarget), Set.of(falseTarget));
+            }
+
             // 终止分支检测:一个分支的所有路径直达 exit 且目标块无外部前驱
             //(即该分支是 throw/return 的终止分支),此时 follow 应为
             // 另一分支的目标(延续点).
@@ -547,7 +567,15 @@ public final class IfTranslator {
                 other = edge.target();
             }
         }
-        if (other == null || other == shared || tests.size() != 2 || graph.incomingOf(shared).size() != 2) {
+        // javac 可直接落入共享块, 而 DEX 转换后常多一个 goto 跳板.
+        if (other == null || other == shared || graph.incomingOf(shared).size() != 2) {
+            return null;
+        }
+        if (tests.size() == 1 && (info.follow() != shared || !info.negateCondition()
+                || ir.instructionsOf(second).stream().anyMatch(StatementUtils::isStatementRoot)
+                || graph.incomingOf(other).size() != 1 || graph.outgoingOf(second).size() != 2
+                || !isConditionBlock(second, ir) || second.startOffset() <= info.header().startOffset()
+                || shared.startOffset() <= second.startOffset() || other.startOffset() <= second.startOffset())) {
             return null;
         }
         IfInfo branch;
@@ -567,17 +595,24 @@ public final class IfTranslator {
                     || merge.startOffset() <= other.startOffset()) {
                 return null;
             }
+            // javac 三元表达式在两个值块之后还有单独的 STORE <- PHI 块.
+            BasicBlock target = null;
             var yes = new LinkedHashSet<BasicBlock>();
             yes.add(shared);
             for (var edge : graph.outgoingOf(shared)) {
                 var leaf = edge.target();
                 if (edge.kind() == EdgeKind.EXCEPTION || !yes.add(leaf) || graph.incomingOf(leaf).size() != 1
-                        || graph.outgoingOf(leaf).size() != 1 || leaf.startOffset() <= shared.startOffset()
-                        || leaf.startOffset() >= merge.startOffset()) {
+                        || graph.outgoingOf(leaf).size() != 1 || leaf.startOffset() <= shared.startOffset()) {
                     return null;
                 }
-                var jump = graph.outgoingOf(leaf).iterator().next();
-                if (jump.kind() == EdgeKind.EXCEPTION || jump.target() != merge) {
+                var jump = graph.outgoingOf(leaf).getFirst();
+                if (target == null) {
+                    target = jump.target();
+                    if (target != merge && (!isPhiStoreBridge(target, merge, graph, ir) || !yes.add(target))) {
+                        return null;
+                    }
+                }
+                if (jump.kind() == EdgeKind.EXCEPTION || jump.target() != target || leaf.startOffset() >= target.startOffset()) {
                     return null;
                 }
             }
@@ -609,6 +644,67 @@ public final class IfTranslator {
         var condition = new BinExpr(BinaryOperator.OR, first, AstCleanup.negateCond(nested));
         condition.setOrigins(StatementUtils.origins(ir, second.endOffset()));
         return new SharedAssignment(condition, branch, tests);
+    }
+
+    private static boolean isPhiStoreBridge(BasicBlock block, BasicBlock merge, ControlFlowGraph graph, LinearIr ir) {
+        var edges = graph.outgoingOf(block);
+        if (edges.size() != 1 || edges.getFirst().kind() == EdgeKind.EXCEPTION || edges.getFirst().target() != merge
+                || graph.incomingOf(block).size() != 2 || block.startOffset() >= merge.startOffset()) {
+            return false;
+        }
+        var code = ir.instructionsOf(block);
+        return code.size() == 2 && code.getFirst().opcode() == IrOpcode.PHI && code.getLast().opcode() == IrOpcode.STORE
+                && code.getLast().operands().getLast() instanceof InstructionRef ref && ref.instruction() == code.getFirst();
+    }
+
+    // 只有共享臂会重放. 独占臂可以含表达式或仅为 goto, 但不能越过合流点.
+    private static boolean copyDiamond(BasicBlock shared, BasicBlock other, BasicBlock join,
+                                       ControlFlowGraph graph, LinearIr ir) {
+        var edges = graph.outgoingOf(other);
+        return graph.incomingOf(shared).size() > 1 && graph.incomingOf(other).size() == 1
+                && edges.size() == 1 && edges.getFirst().kind() != EdgeKind.EXCEPTION
+                && edges.getFirst().target() == join && other.startOffset() < join.startOffset()
+                && localCopies(shared, join, graph, ir);
+    }
+
+    private static List<BlockGroup> sharedCopies(IfInfo info, List<BlockGroup> groups, Set<BlockGroup> consumed,
+                                                  LinearIr ir, ControlFlowGraph graph) {
+        if (info.elseBlocks().isEmpty() || info.follow() == null || info.follow() == graph.exitBlock()) {
+            return List.of();
+        }
+        var shared = new HashSet<>(info.thenBlocks());
+        shared.retainAll(info.elseBlocks());
+        if (shared.size() != 1) {
+            return List.of();
+        }
+        var block = shared.iterator().next();
+        if (!localCopies(block, info.follow(), graph, ir)) {
+            return List.of();
+        }
+        return groups.stream().filter(g -> g.first() == block && g.blocks().size() == 1 && !consumed.contains(g))
+                .toList();
+    }
+
+    // 不能把调用、数组访问或有异常边的块当成普通 PHI 复制.
+    private static boolean localCopies(BasicBlock block, BasicBlock join, ControlFlowGraph graph, LinearIr ir) {
+        var edges = graph.outgoingOf(block);
+        if (edges.size() != 1 || edges.getFirst().target() != join || edges.getFirst().kind() == EdgeKind.EXCEPTION
+                || block.startOffset() >= join.startOffset()) {
+            return false;
+        }
+        boolean store = false;
+        for (var i : ir.instructionsOf(block)) {
+            if (i.opcode() == IrOpcode.STORE && i.operands().size() == 2
+                    && i.operands().getFirst() instanceof Variable v
+                    && (i.operands().get(1) instanceof Variable || i.operands().get(1) instanceof InstructionRef ref
+                    && ref.instruction().opcode() == IrOpcode.CONST)) {
+                store |= ir.localPhis().stream().anyMatch(phi -> phi.blockId() == join.id()
+                        && phi.definitions().contains(v));
+            } else if (i.opcode() != IrOpcode.LOAD && i.opcode() != IrOpcode.CONST) {
+                return false;
+            }
+        }
+        return store;
     }
 
     /** 检查目标块是否有 header 之外的前驱(即它是共享延续点) */
@@ -747,22 +843,24 @@ public final class IfTranslator {
         for (BasicBlock gb : group.blocks()) {
             LoopInfo lpInfo = ops.loopAnnotation(gb);
             if (lpInfo != null) {
+                boolean structured = group.blocks().size() == 1 && group.first() == lpInfo.header();
+                List<Statement> prefix = structured ? LocalExit.beforeLoop(ops, lpInfo, allGroups, consumed) : List.of();
                 ops.pushDeclaredScope();
                 try {
                     // 未折叠的循环(体内含 continue/break 内部分支):
                     // 递归结构化循环体(与 reduce() 主循环一致)
-                    if (group.blocks().size() == 1 && group.first() == lpInfo.header()) {
+                    if (structured) {
                         Statement body = LoopTranslator.translateLoopBodyStructured(ops, lpInfo, allGroups, ir,
                                 consumed, graph, postDom);
                         if (body != null && !StatementUtils.isEmptyBlock(body)) {
                             boolean hasPrefix = LoopTranslator.headerContainsBodyStatements(ops, group, ir);
-                            return LoopTranslator.wrapLoopStatement(ops, lpInfo, body,
+                            return LocalExit.prepend(prefix, LoopTranslator.wrapLoopStatement(ops, lpInfo, body,
                                     hasPrefix ? new LitExpr(true, com.bingbaihanji.bdec.type.JavaType.BOOLEAN)
-                                            : ops.extractCondition(group, ir), !hasPrefix);
+                                            : ops.extractCondition(group, ir), !hasPrefix));
                         }
                     }
                     Statement body = ops.translateGroup(group, ir);
-                    return LoopTranslator.wrapLoopStatement(ops, lpInfo, body, ops.extractCondition(group, ir));
+                    return LocalExit.prepend(prefix, LoopTranslator.wrapLoopStatement(ops, lpInfo, body, ops.extractCondition(group, ir)));
                 } finally {
                     ops.popDeclaredScope();
                 }
@@ -786,7 +884,13 @@ public final class IfTranslator {
                     var exits = blocks.stream().filter(b -> !parent.contains(b.id()))
                             .filter(b -> graph.incomingOf(b).stream().anyMatch(e -> e.kind() != EdgeKind.EXCEPTION
                                     && parent.contains(e.source().id()))).toList();
-                    if (exits.size() == 1) {
+                    // 提前初始化的默认值块与真正的 PHI 后续是同一出口.
+                    if (exits.size() == 2) {
+                        var remaining = exits.stream().filter(b -> !LocalExit.initializedExit(ops, b, exits)).toList();
+                        if (remaining.size() == 1) {
+                            nestedIf = new IfInfo(nestedIf.header(), remaining.getFirst(), yes, no, nestedIf.negateCondition());
+                        }
+                    } else if (exits.size() == 1) {
                         nestedIf = new IfInfo(nestedIf.header(), exits.getFirst(), yes, no, nestedIf.negateCondition());
                     }
                 }
@@ -859,7 +963,7 @@ public final class IfTranslator {
                     branchBlocks, ops.tryCatchAnnotations(), ir);
             if (!branchTcis.isEmpty()) {
                 bodyStmts = TryTranslator.wrapTryStatements(ops, bodyStmts, bodyGroupIdx, allGroups,
-                        branchTcis, ir);
+                        LocalExit.guardRanges(ops, branchTcis, branchBlocks), ir);
             }
             if (bodyStmts.size() == 1 && !(bodyStmts.getFirst() instanceof BlockStatement)) {
                 return bodyStmts.getFirst();
@@ -910,8 +1014,7 @@ public final class IfTranslator {
     }
 
     /** 收集分支内赋值、在分支外被读取的局部变量,提升为 if 前的无初值声明. */
-    private static List<Statement> hoistBranchVariables(ReducerOps ops, IfInfo ifInfo,
-                                                        LinearIr ir) {
+    static List<Statement> hoistBranchVariables(ReducerOps ops, IfInfo ifInfo, LinearIr ir) {
         Set<BasicBlock> branchBlocks = new HashSet<>();
         branchBlocks.addAll(ifInfo.thenBlocks());
         branchBlocks.addAll(ifInfo.elseBlocks());
@@ -933,6 +1036,17 @@ public final class IfTranslator {
         }
         Map<String, Set<Integer>> readSlotsByName = new HashMap<>();
         BasicBlock follow = ifInfo.follow();
+        // 汇合块可能先检查另一个条件, 到下一块才读取局部槽. 按到达定义而非仅按槽号提升.
+        for (var phi : ir.localPhis()) {
+            if (follow == null || phi.blockId() != follow.id()) {
+                continue;
+            }
+            var definitions = phi.definitions();
+            var name = definitions.getFirst().name();
+            if (storedByName.containsKey(name) && storedByName.get(name).containsAll(definitions)) {
+                addReadVarSlot(definitions.getFirst(), readSlotsByName);
+            }
+        }
         // DEX 在局部赋值与返回之间常单独放置释放监视器的块.
         if (follow != null && ir.instructionsOf(follow).stream().anyMatch(i -> i.opcode() == IrOpcode.MONITOR_EXIT)) {
             var next = ir.controlFlowGraph().outgoingOf(follow).stream().filter(e -> e.kind() != EdgeKind.EXCEPTION)
@@ -1438,6 +1552,11 @@ public final class IfTranslator {
             }
         }
 
+        // 外层短路也进入同一赋值块时, 内层不能独占公共 return.
+        if (valueBlocks.stream().anyMatch(b -> graph.incomingOf(b).stream()
+                .anyMatch(e -> e.source() != header && !consume.contains(e.source())))) {
+            return null;
+        }
         // 值块在合并块(follow)汇合为 RETURN←PHI(方法直接返回布尔)
         // 或 STORE←PHI(布尔结果存入变量,后续使用,如 boolean r = a && b).
         // 仅从值块求公共后继(consume 含双后继的 C2 会干扰).
@@ -1477,6 +1596,21 @@ public final class IfTranslator {
         // 与 int 返回类型不匹配.
         boolean isBoolRet = ir.method().returnType() != null
                 && ir.method().returnType().kind() == TypeKind.BOOLEAN;
+        // synchronized 内压栈的布尔值在释放监视器后才 ireturn. 不移除实际释放指令.
+        if (isBoolRet && merge != null && ir.instructionsOf(merge).stream()
+                .anyMatch(i -> i.opcode() == IrOpcode.MONITOR_EXIT)) {
+            if (valueBlocks.size() != 2 || valueBlocks.stream().anyMatch(b -> ir.instructionsOf(b).size() != 1
+                    || ir.instructionsOf(b).getFirst().opcode() != IrOpcode.CONST)
+                    || ir.instructionsOf(c2).stream().anyMatch(StatementUtils::isStatementRoot)
+                    || c2.instructions().stream().anyMatch(i -> i.mnemonic().startsWith("pop"))) {
+                return null;
+            }
+            var tail = monitorReturn(merge, graph, ir);
+            if (tail == null) {
+                return null;
+            }
+            merge = tail;
+        }
         if (!isBoolRet || merge == null || ir.instructionsOf(merge).stream().noneMatch(i -> i.opcode() == IrOpcode.RETURN)
                 || ir.instructionsOf(merge).stream().anyMatch(i -> switch (i.opcode()) {
                     case LOAD, PHI, RETURN -> false;
@@ -1503,6 +1637,24 @@ public final class IfTranslator {
             return new BlockStatement(all);
         }
         return ret;
+    }
+
+    private static BasicBlock monitorReturn(BasicBlock release, ControlFlowGraph graph, LinearIr ir) {
+        var code = ir.instructionsOf(release);
+        if (code.size() != 2 || code.getFirst().opcode() != IrOpcode.PHI || code.getLast().opcode() != IrOpcode.MONITOR_EXIT
+                || graph.incomingOf(release).size() != 2) {
+            return null;
+        }
+        var next = graph.outgoingOf(release).stream().filter(e -> e.kind() != EdgeKind.EXCEPTION).toList();
+        if (next.size() != 1 || graph.incomingOf(next.getFirst().target()).size() != 1) {
+            return null;
+        }
+        var tail = next.getFirst().target();
+        var instructions = ir.instructionsOf(tail);
+        return instructions.size() == 1 && instructions.getFirst().opcode() == IrOpcode.RETURN
+                && instructions.getFirst().operands().size() == 1
+                && instructions.getFirst().operands().getFirst() instanceof InstructionRef ref
+                && ref.instruction() == code.getFirst() ? tail : null;
     }
 
     // 只穿透独占跳板, 有外部入口时不能随当前条件一起消费.

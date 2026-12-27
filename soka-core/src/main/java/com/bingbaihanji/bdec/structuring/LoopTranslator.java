@@ -341,6 +341,7 @@ public final class LoopTranslator {
             LoopInfo nestedLoop = ops.loopAnnotation(gb);
             if (nestedLoop != null && nestedLoop.header() != null
                     && (header == null || nestedLoop.header() != header)) {
+                var declarations = LocalExit.beforeLoop(ops, nestedLoop, allGroups, consumed);
                 Statement nestedBody = translateLoopBodyStructured(ops, nestedLoop, allGroups,
                         ir, consumed, graph, null);
                 if (nestedBody != null && !StatementUtils.isEmptyBlock(nestedBody)) {
@@ -349,6 +350,7 @@ public final class LoopTranslator {
                             prefix ? new com.bingbaihanji.bdec.ast.expr.LitExpr(true,
                                     com.bingbaihanji.bdec.type.JavaType.BOOLEAN)
                                     : ops.extractConditionFromHeader(nestedLoop.header(), ir), !prefix);
+                    nested = LocalExit.prepend(declarations, nested);
                     // 嵌套循环正常退出 return 补发(同 reduce 路径)
                     Statement followRet = loopFollowReturn(ops, nestedLoop, ir,
                             allGroups, consumed, graph);
@@ -362,6 +364,11 @@ public final class LoopTranslator {
         boolean hasCond = ir.instructionsOf(last).stream()
                 .anyMatch(i -> i.opcode() == IrOpcode.CONDITION);
         if (!hasCond) {
+            if (LocalExit.breaksAfterStore(ops, header, last)) {
+                var assignment = ops.translateGroup(g, ir);
+                var stop = StatementUtils.branch(new com.bingbaihanji.bdec.ast.stmt.BreakStatement(), ir, last);
+                return assignment == null ? stop : new BlockStatement(List.of(assignment, stop));
+            }
             if (g.blocks().size() == 1 && LoopAnalyzer.isPureGotoBlock(last) && graph.outgoingOf(last).size() == 1) {
                 var reset = ops.loopAnnotation(graph.outgoingOf(last).getFirst().target());
                 if (reset != null && reset.latches().contains(last) && header != null
@@ -444,6 +451,20 @@ public final class LoopTranslator {
             }
             return StatementUtils.blockOf(result);
         }
+        // 体内守卫和循环条件跳向同一出口时, 守卫只负责 break. 出口上的调用和返回
+        // 仍属于循环之后, 不能由 translateLoopRegion 提前消费.
+        if (header != null && tExit != fExit && cond != null) {
+            var exit = tExit ? trueTarget : falseTarget;
+            // 带前置赋值的循环头自身也会在这里翻译, 两个守卫都必须保留公共后续.
+            if (!body.contains(exit) && graph.outgoingOf(header).stream().anyMatch(e -> e.target() == exit
+                    && (e.kind() == EdgeKind.TRUE_BRANCH || e.kind() == EdgeKind.FALSE_BRANCH))
+                    && graph.incomingOf(exit).stream().anyMatch(e -> e.source() != header && body.contains(e.source())
+                    && (e.kind() == EdgeKind.TRUE_BRANCH || e.kind() == EdgeKind.FALSE_BRANCH))) {
+                result.add(StatementUtils.branch(new IfStatement(tExit ? cond : AstCleanup.negateCond(cond),
+                        new com.bingbaihanji.bdec.ast.stmt.BreakStatement(), null), ir, last));
+                return StatementUtils.blockOf(result);
+            }
+        }
         if (fExit && !tExit) {
             if (leadsOnlyToReturn(falseTarget, body, exitTargets, graph, ir, new HashSet<>())) {
                 // FALSE 分支是方法返回:if (!cond) return <值>;(翻译区域产生 return)
@@ -497,6 +518,27 @@ public final class LoopTranslator {
                 result.add(StatementUtils.branch(new IfStatement(check, StatementUtils.blockOf(allocate), null), ir, last));
                 // 后续交由当前区域的遍历发射, 避免越过外层 if 的 stop.
                 return StatementUtils.blockOf(result);
+            }
+        }
+        // 两次判断共享业务分支, 另一臂直接汇入带复制的回边. 不能套用 skip 模式.
+        if (cond != null && latches.size() == 1 && !tExit && !fExit && !tLatch && !fLatch) {
+            var split = sharedLatchArms(last, trueTarget, falseTarget, primaryLatch, back, body, graph, ir);
+            if (split != null) {
+                var second = ops.extractConditionFromHeader(falseTarget, ir);
+                if (second != null) {
+                    result.addAll(IfTranslator.hoistBranchVariables(ops, split.arms(), ir));
+                    var test = new BinExpr(BinaryOperator.OR, cond, second);
+                    test.setOrigins(StatementUtils.origins(ir, falseTarget.endOffset()));
+                    var check = falseTarget;
+                    allGroups.stream().filter(group -> group.first() == check).forEach(consumed::add);
+                    var thenArm = translateLoopRegion(ops, trueTarget, latches, header, body, exitTargets,
+                            allGroups, ir, consumed, graph, primaryLatch);
+                    var elseArm = translateLoopRegion(ops, split.alternate(), latches, header, body, exitTargets,
+                            allGroups, ir, consumed, graph, primaryLatch);
+                    result.add(StatementUtils.branch(new IfStatement(test, StatementUtils.blockOf(thenArm),
+                            StatementUtils.blockOf(elseArm)), ir, last));
+                    return StatementUtils.blockOf(result);
+                }
             }
         }
         // skip 分支模式:FALSE 分支汇入 TRUE 目标(分隔符等"跳过"分支,如
@@ -571,6 +613,44 @@ public final class LoopTranslator {
         return StatementUtils.blockOf(result);
     }
 
+
+    private record LatchArms(BasicBlock alternate, IfInfo arms) {}
+
+    private static LatchArms sharedLatchArms(BasicBlock first, BasicBlock shared, BasicBlock check, BasicBlock latch,
+                                             Set<BasicBlock> back, Set<BasicBlock> body, ControlFlowGraph graph, LinearIr ir) {
+        if (shared == latch || check == latch || !body.contains(shared) || !body.contains(check)
+                || graph.incomingOf(check).size() != 1 || graph.outgoingOf(check).size() != 2
+                || graph.incomingOf(shared).size() != 2 || ir.instructionsOf(latch).isEmpty()
+                || ir.localPhis().stream().noneMatch(phi -> phi.blockId() == latch.id())) {
+            return null;
+        }
+        // 不折叠带独立调用、写入或额外异常边的第二次测试.
+        if (ir.instructionsOf(check).stream().anyMatch(i -> switch (i.opcode()) {
+            case CONDITION, LOAD, CONST, FIELD_LOAD -> false;
+            default -> true;
+        })) {
+            return null;
+        }
+        var alternate = graph.outgoingOf(check).stream().filter(e -> e.kind() == EdgeKind.FALSE_BRANCH)
+                .map(e -> e.target()).findFirst().orElse(null);
+        if (alternate == null || alternate == latch || !body.contains(alternate)
+                || graph.incomingOf(alternate).size() != 1 || !linearArm(alternate, latch, graph)
+                || graph.outgoingOf(check).stream().noneMatch(e -> e.kind() == EdgeKind.TRUE_BRANCH && e.target() == shared)) {
+            return null;
+        }
+        var yes = reachable(shared, back, body, graph);
+        var no = reachable(alternate, back, body, graph);
+        if (!java.util.Collections.disjoint(yes, no) || !convergesOn(yes, latch, graph) || !convergesOn(no, latch, graph)) {
+            return null;
+        }
+        return new LatchArms(alternate, new IfInfo(first, latch, yes, no));
+    }
+
+    private static boolean convergesOn(Set<BasicBlock> arm, BasicBlock latch, ControlFlowGraph graph) {
+        return !arm.isEmpty() && arm.stream().allMatch(b -> graph.outgoingOf(b).stream()
+                .allMatch(e -> e.kind() != EdgeKind.EXCEPTION && (e.target() == latch
+                        || arm.contains(e.target()) && e.target().startOffset() > b.startOffset())));
+    }
 
     // 跳过异常边, 不把嵌套循环和带提前退出路径的区域当成简单菱形.
     private static boolean linearArm(BasicBlock start, BasicBlock join, ControlFlowGraph graph) {

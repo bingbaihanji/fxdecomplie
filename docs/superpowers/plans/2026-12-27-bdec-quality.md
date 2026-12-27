@@ -62,7 +62,7 @@ java -Xmx620m -cp "$work;$baseline;bin/soka.jar" QualityAudit $classes $prefix "
 if ($LASTEXITCODE) { throw 'Baseline failed' }
 java -Xmx620m -cp "$work;bin/soka.jar" QualityAudit $classes $prefix "$work/after" $cp
 if ($LASTEXITCODE) { throw 'Candidate failed' }
-python tools/compare_quality.py "$work/before" "$work/after"
+python tools/compare_quality.py "$work/before" "$work/after" --check-p0
 ```
 
 `compare_quality.py` 核对报告中的顶层类名和 SHA-256, 不覆盖被排除的内部类及依赖; 0 表示没有从 ok 退化的类, 1 表示有回归, 2 表示输入不可比. 反向比较 debug 报告检出 27 个回归, 混用 debug/release 报告则拒绝比较. 单类复编使用 `-proc:none -implicit:none`, 不代表整包联合编译或语义等价. 另查 `src/**/*.log` 的 `source-cleanup[compile-safety-net]`, 尤其是 `missing-return` 与 `undeclared-variable`.
@@ -83,8 +83,26 @@ python tools/compare_quality.py "$work/before" "$work/after"
 - 原 CFG 样本: 103 个方法共 300 块 = 283 精确 + 17 合成; 无调试信息样本: 18 个方法共 38 块 = 36 精确 + 2 合成, 无遗漏. 指令/行关联从 675 到 672, 三个条件偏移不再重复关联 `while` 和 `if`, 已定位偏移集合未减少.
 - diting debug 只抽取 `AxisLock`, `PreferenceValueReader`, `Decimator`, `SpectrumTrace`, `PeakQueue`, `Fft`. 61 个方法 304 块 = 278 精确 + 9 结构 + 14 合成 + 3 未定位. 58 个方法所有块都有 Java 定位. 短路规则使缺失数从 10 降至 3, 未提升精确计数. 对所有已定位块检查 Java 反查包含原块, Smali 指令逐项反查原块.
 
-### 待办与验收条件 (按优先级)
+### 首轮待办与验收条件 (下方记录复验结果)
 
 1. **P0 异常和循环后续**: release `AudioUtility.getPreferredSampleRate` 的 null/异常路径仍可能绕过采样率回退循环并返回 0, `SpectrumActivity.describeAudioFailure` 的遍历耗尽路径仍有 `return null`. 建立独立的异常、空输入、匹配和未匹配差分用例, 校验调用轨迹和返回值, 不直接删掉补全语句.
 2. **P0 SSA 与 PHI**: release `AudioUtility.getSupportedAudioSources`、`getSupportedEncodings` 仍有未声明变量补全, 后者还有默认返回. debug `WaterfallModel.accepts` 及两变体 `SpectrumTrace.accepts` 仍触发默认返回, 需对照边界行为, 不能仅凭诊断认定行为必错. 补全宽槽、跨异常边的活跃变量及多接口泛型的正反例矩阵.
 3. **P1 定位与可读性**: `Decimator.pushSamples` 的 move-exception 跳板和 `Fft.getBinBandwidths`、`getBinFrequencies` 各一个 move 块, 目前保留 Smali 回退, 不猜测 Java 行. 后续补原始指令来源、R8/Kotlin 样本, 以及别名/命名、foreach、lambda 和复杂表达式的可读性验证. 本次未验收任意 APK、整包复编或全量方法语义.
+
+### 2026-12-27 P0 复验 (bdec `62f762e` → `8c68483`, Soka 对照 `13f29cb`)
+
+- [x] `7bb269f`: SSA 优化后替换指令而不丢失局部 PHI. 区分守卫默认值、成功赋值和真正的公共后续. 只在局部赋值和边界条件成立时重放互斥分支上的复制. 循环头写入必须在最后一次检查前执行, 内部守卫与头部共用出口时不能提前消费返回.
+- [x] APK 静态核对: `AudioUtility.getPreferredSampleRate` 的 null/异常路径进入候选循环, 命中后退出而不被 44100 覆盖; `SpectrumActivity.describeAudioFailure` 耗尽和越界都走公共消息返回. `getSupportedAudioSources` 保留版本守卫与两个回边值, `getSupportedEncodings` 保留循环头赋值和条件合流. `SpectrumTrace.accepts` 和 `WaterfallModel.accepts` 不再补返回. 另核对 `LogSpacedValues.createFractionalPositions` 两个出口均返回已写数组, `Viewport.computePinchedRange` 和 `SpectrumView.onDraw` 不再把公共副作用限定在一条分支中.
+- [x] `8c68483`: 单独核对 javac 的直接短路目标、三元表达式栈 PHI 写入、同步释放后的布尔返回. `PeakQueue.add` 未满时仍插入; `LogSpacedValues.createWithLimit` 的公共构造返回不再局限于一种刻度; `SpectrumTrace.accepts` 在同步区内短路求值.
+- [x] 独立库暂存快照 `mvn clean test` 381 项通过. 新增 `DexLayoutTest` 6 项及 `ConditionalAssignmentRoundTripTest` 3 项, 包括异常/空值探测顺序、零次循环、同槽复用、跨异常边 long 快照、多接口集合和通配符重载. Soka 同步 7 个引擎文件, `MethodPipeline` 仅同步本次指令替换, 保留已有差异. IDEA 构建成功, Maven `clean package` 484 项通过. 未修改插件接口.
+
+| 同一批字节码 | 单类复编 (前后相同) | 新增复编失败 | 补返回和补声明 (前 → 后) |
+|---|---:|---:|---:|
+| debug APK | 53/60 | 0 | 2 → 0 |
+| release APK | 53/60 | 0 | 7 → 0 |
+| debug javac | 52/52 | 0 | 3 → 0 |
+| release javac | 52/52 | 0 | 3 → 0 |
+
+- `--check-p0` 另按类、方法名、类别比较两份 `src/**/*.log` 中的 `missing-return` 和 `undeclared-variable`. 新增时退出 1, 缺日志退出 2, 不加参数仍仅核对复编. 同名重载因缺少描述符只能合计. `python -B -m unittest discover -s tools` 3 项通过, 反向比较分别检出 2、7、3、3 条. 这不是所有诊断清零: 每组仍有 28 条 `constructor-super-order` 需另外核对, APK 各有 7 个 `-IA` 名称语法失败.
+- 四组最终 JAR 生成的 Java 文件与独立库隔离快照逐字节一致. 受控行为差分 75514 组一致, JavaFX 44 个场景通过. CFG 原 300/38 块样本无新增遗漏, 672 个指令/行关联通过反查. diting 抽样 304 块仍为 278 精确 + 9 结构 + 14 合成 + 3 未定位. 不运行 diting, 不把单类复编或兜底诊断计数当成实际 APK 的行为等价证明.
+- 后续: 优先核对构造器父类调用、捕获字段与参数求值顺序, 扩充复杂嵌套泛型、异常区间和不可约控制流反例. P1 三个无可靠 Java 来源的块仍保留 Smali 回退.

@@ -61,7 +61,7 @@ public class LinearIr {
     void bindLocalPhis(List<SsaForm.LocalPhi> phis) {localPhis = List.copyOf(phis);}
 
     // 返回已消解到 Java 声明的局部合流.
-    List<SsaForm.LocalPhi> localPhis() {return localPhis;}
+    public List<SsaForm.LocalPhi> localPhis() {return localPhis;}
 
     /** 是否已进行SSA优化 */
     private boolean ssaOptimized;
