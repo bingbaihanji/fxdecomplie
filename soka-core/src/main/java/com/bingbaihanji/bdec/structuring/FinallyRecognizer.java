@@ -149,6 +149,17 @@ public final class FinallyRecognizer {
                     || TryRegionAnalyzer.isSharedJump(block, ir));
             boolean returnCopy = (body.size() == 2 || body.size() == 3 && body.get(1).opcode() == IrOpcode.CONST)
                     && body.getLast().opcode() == IrOpcode.RETURN;
+            // 外层 catch 可能只保护清理调用, 将紧邻的取局部变量并返回切到下一个块.
+            if (!jumpCopy && !returnCopy && body.size() == 1) {
+                var graph = ir.controlFlowGraph();
+                var normal = graph.outgoingOf(block).stream().filter(e -> e.kind() != EdgeKind.EXCEPTION).toList();
+                if (normal.size() == 1 && normal.getFirst().kind() == EdgeKind.FALL_THROUGH) {
+                    var next = normal.getFirst().target();
+                    returnCopy = graph.incomingOf(next).size() == 1 && next.instructions().size() == 2
+                            && next.firstInstruction().mnemonic().matches("[ailfd]load(_[0-3])?")
+                            && next.lastInstruction().mnemonic().endsWith("return");
+                }
+            }
             if (!jumpCopy && !returnCopy) {
                 continue;
             }

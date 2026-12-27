@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.semantic;
 
+import com.bingbaihanji.bdec.bytecode.opcode.Opcode;
 import com.bingbaihanji.bdec.cfg.BasicBlock;
 import com.bingbaihanji.bdec.cfg.ControlFlowGraph;
 import com.bingbaihanji.bdec.cfg.EdgeKind;
@@ -71,8 +72,12 @@ public final class SynchronizedRecognizer {
             }
             // monitorenter 自身抛出的异常不归本层锁处理. 仅检查紧随它的保护范围.
             for (var range : cfg.exceptionRanges()) {
-                if (range.startPc() != enter.sourceOffset() + 1 || range.catchType() != null
+                if (range.startPc() != entry.endOffset() + 1 || range.catchType() != null
                         || range.handlerBlock() == null) {
+                    continue;
+                }
+                if (entry.instructions().stream().anyMatch(i -> i.offset() > enter.sourceOffset()
+                        && !safeGap(i.opcode()))) {
                     continue;
                 }
                 if (pair(ir, enter, entry, range.handlerBlock())) {
@@ -117,7 +122,24 @@ public final class SynchronizedRecognizer {
             }
         }
         var exits = new ArrayList<IrInstruction>();
-        if (!verifyExits(ir, entry, handler, release, exits)) {
+        // D8 可以让不同的异常保存入口跳往同一对 monitorexit/athrow.
+        var handlers = new HashSet<BasicBlock>();
+        handlers.add(handler);
+        for (var range : ir.controlFlowGraph().exceptionRanges()) {
+            var other = range.handlerBlock();
+            if (range.catchType() != null || other == null || handlers.contains(other)) {
+                continue;
+            }
+            var tail = cleanupChain(ir, other).stream().filter(i -> i.opcode() != IrOpcode.LOAD).toList();
+            if (tail.size() == 3 && tail.get(1) == chain.get(1) && tail.get(2) == chain.get(2)
+                    && tail.getFirst().opcode() == IrOpcode.STORE && tail.getFirst().operands().size() == 2
+                    && tail.getFirst().operands().getFirst() instanceof Variable alias && alias.slot() == caught.slot()
+                    && tail.getFirst().operands().getLast() instanceof Variable error && error.slot() < 0) {
+                handlers.add(other);
+                exits.add(tail.getFirst());
+            }
+        }
+        if (!verifyExits(ir, entry, handlers, release, exits)) {
             return false;
         }
         var tag = SemanticAnnotation.of(SemanticTag.SYNCHRONIZED_BLOCK,
@@ -133,7 +155,7 @@ public final class SynchronizedRecognizer {
     }
 
     // 沿正常边验证每个出口. 自身异常重试链不能充当正常释放, 纯 throw 路径无需额外解锁.
-    private boolean verifyExits(LinearIr ir, BasicBlock entry, BasicBlock handler, List<Value> release,
+    private boolean verifyExits(LinearIr ir, BasicBlock entry, Set<BasicBlock> handlers, List<Value> release,
                                 List<IrInstruction> exits) {
         var cfg = ir.controlFlowGraph();
         var pending = new ArrayDeque<BasicBlock>();
@@ -143,17 +165,35 @@ public final class SynchronizedRecognizer {
             }
         }
         Set<BasicBlock> seen = new HashSet<>();
+        boolean splitMethod = splitMethodLock(ir, entry, handlers);
         boolean terminal = false;
         while (!pending.isEmpty()) {
             var block = pending.remove();
             if (!seen.add(block)) {
                 continue;
             }
-            if (block == handler || cfg.outgoingOf(block).stream().noneMatch(e -> e.kind() == EdgeKind.EXCEPTION
-                    && e.target() == handler)) {
+            // DEX 异常表不必覆盖不会抛出的条件, 寄存器搬运和回边. 仍逐条检查真实的 JVM 指令.
+            boolean protectedBlock = cfg.outgoingOf(block).stream().anyMatch(e -> e.kind() == EdgeKind.EXCEPTION
+                    && handlers.contains(e.target()));
+            if (handlers.contains(block) || block == cfg.exitBlock()) {
                 return false;
             }
             boolean done = false;
+            if (!protectedBlock) {
+                // 未保护的出口只允许本锁的释放及其后的返回, 不能跳过另一把锁或提前 return.
+                int unlock = ir.instructionsOf(block).stream().filter(i -> i.opcode() == IrOpcode.MONITOR_EXIT
+                        && i.operands().equals(release)).mapToInt(IrInstruction::sourceOffset).findFirst().orElse(-1);
+                for (var raw : block.instructions()) {
+                    int op = raw.opcode();
+                    if (safeGap(op) || op == Opcode.MONITOREXIT.code() && raw.offset() == unlock
+                            || unlock >= 0 && raw.offset() > unlock && op >= 172 && op <= 177
+                            || splitMethod && (op >= 46 && op <= 53 || op >= 79 && op <= 86
+                            || op == Opcode.LDC.code() || op == Opcode.FDIV.code() || op == Opcode.DDIV.code())) {
+                        continue;
+                    }
+                    return false;
+                }
+            }
             for (var insn : ir.instructionsOf(block)) {
                 if (insn.opcode() == IrOpcode.MONITOR_EXIT && insn.operands().equals(release)) {
                     exits.add(insn);
@@ -176,6 +216,40 @@ public final class SynchronizedRecognizer {
             }
         }
         return terminal;
+    }
+
+    // dex2jar 可能仅为调用和字段访问保留异常范围, 漏掉循环中的数组读写.
+    // 仅在整方法锁定 this 或其字段, 唯一正常出口先解锁再返回, 同一清理链有自保护重试时允许该形态.
+    private boolean splitMethodLock(LinearIr ir, BasicBlock entry, Set<BasicBlock> handlers) {
+        var code = ir.method().instructions();
+        if (ir.method().isStatic() || entry.startOffset() != 0 || code.size() < 6
+                || code.getFirst().opcode() != Opcode.ALOAD_0.code()
+                || code.stream().filter(i -> i.opcode() == Opcode.MONITORENTER.code()).count() != 1
+                || code.stream().filter(i -> i.opcode() == Opcode.MONITOREXIT.code()).count() != 2) {
+            return false;
+        }
+        if (code.get(1).opcode() != Opcode.MONITORENTER.code() && !(code.get(1).opcode() == Opcode.GETFIELD.code()
+                && code.get(2).mnemonic().startsWith("astore") && code.get(3).mnemonic().startsWith("aload")
+                && code.get(2).varIndex() == code.get(3).varIndex() && code.get(4).opcode() == Opcode.MONITORENTER.code())) {
+            return false;
+        }
+        int returns = 0;
+        for (int i = 2; i < code.size(); i++) {
+            int op = code.get(i).opcode();
+            if (op >= 172 && op <= 177 && (++returns > 1 || code.get(i - 1).opcode() != Opcode.MONITOREXIT.code())) {
+                return false;
+            }
+        }
+        var ranges = ir.controlFlowGraph().exceptionRanges();
+        return returns == 1 && ranges.size() >= 3 && ranges.stream().allMatch(range -> range.catchType() == null
+                && handlers.contains(range.handlerBlock()))
+                && ranges.stream().anyMatch(range -> range.startPc() > range.handlerBlock().startOffset());
+    }
+
+    // 仅接受无异常的局部操作, 数值计算和跳转. 不放行数组访问, 整数除余或其他可能抛出的指令.
+    private static boolean safeGap(int op) {
+        return op <= 17 || op >= 21 && op <= 45 || op >= 54 && op <= 78
+                || op >= 87 && op <= 107 || op >= 116 && op <= 167 || op == 198 || op == 199 || op == 200;
     }
 
     // 允许重试保护区将清理代码切成多个块, 但不能沿异常边回到处理器入口.

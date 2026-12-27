@@ -66,6 +66,10 @@ public final class TryCatchAnalyzer {
                 }
             }
 
+            // DEX 的重试范围可能不含 astore 入口, 而是由入口经 goto 回到释放块.
+            if (range.catchType() == null && isMonitorRetry(graph, handler, tryBlocks)) {
+                continue;
+            }
             results.add(new TryCatchInfo(
                     tryBlocks,
                     handler,
@@ -76,6 +80,16 @@ public final class TryCatchAnalyzer {
         }
 
         return results;
+    }
+
+    // 只过滤处理器直接进入且仅执行解锁的自保护范围, 不移除业务 catch 或原始异常边.
+    private static boolean isMonitorRetry(ControlFlowGraph graph, BasicBlock handler, Set<BasicBlock> blocks) {
+        if (blocks.size() != 1 || graph.successorsOf(handler).stream().noneMatch(blocks::contains)) {
+            return false;
+        }
+        var code = blocks.iterator().next().instructions();
+        return code.size() == 2 && code.getFirst().mnemonic().startsWith("aload")
+                && code.getLast().opcode() == Opcode.MONITOREXIT.code();
     }
 
     /** 将位于 endPc 处、仅从 try 体可达且以 return 结尾的收尾块并入 try 体. */

@@ -354,6 +354,23 @@ final class LocalSsa {
         return inputs;
     }
 
+    // 只有整条定义链都能作为布尔量时才将 JVM 的 0/1 还原为 Java boolean.
+    private boolean booleanDefinition(Variable value) {
+        if (value.type().equals(JavaType.BOOLEAN)) {
+            return true;
+        }
+        var store = stores.get(value);
+        if (store == null || store.opcode() != IrOpcode.STORE || !value.type().equals(JavaType.INT)) {
+            return false;
+        }
+        var rhs = store.operands().getLast();
+        if (rhs instanceof InstructionRef ref && ref.instruction().opcode() == IrOpcode.CONST) {
+            rhs = ref.instruction().operands().getFirst();
+        }
+        return rhs instanceof ConstantValue c && (Integer.valueOf(0).equals(c.value())
+                || Integer.valueOf(1).equals(c.value()));
+    }
+
     // 合流时统一 Java 声明名和类型, 保留原始 SSA 版本及每个具体赋值的类型.
     private Map<Variable, JavaType> coalesce(Map<Variable, List<Variable>> webs) {
         Map<Variable, JavaType> result = new HashMap<>();
@@ -375,8 +392,22 @@ final class LocalSsa {
         for (var first : webs.keySet()) {
             var inputs = sources.get(first);
             var type = inputs.isEmpty() ? first.type() : types.solve(inputs, expected.getOrDefault(first, Set.of()));
+            if (!named.contains(first) && expected.getOrDefault(first, Set.of()).equals(Set.of(JavaType.BOOLEAN))
+                    && webs.get(first).stream().allMatch(this::booleanDefinition)) {
+                type = JavaType.BOOLEAN;
+            }
             if (type != null) {
                 result.put(first, type);
+            }
+        }
+        // 复制到布尔目标的 0/1 临时量也需满足布尔约束, 但不改变参数和有调试声明的局部量.
+        for (var entry : stores.entrySet()) {
+            var store = entry.getValue();
+            if (store.opcode() == IrOpcode.STORE && store.operands().getLast() instanceof Variable from
+                    && JavaType.BOOLEAN.equals(result.get(root(entry.getKey()))) && !named.contains(root(from))
+                    && !expected.containsKey(root(from)) && webs.containsKey(root(from))
+                    && webs.get(root(from)).stream().allMatch(this::booleanDefinition)) {
+                result.put(root(from), JavaType.BOOLEAN);
             }
         }
         CollectionTypes.refine(ir, webs, stores, named, result, this::root);
@@ -424,7 +455,7 @@ final class LocalSsa {
             }
             for (var v : web) {
                 v.setName(name);
-                if (!debug && !type.equals(v.type()) && (web.size() > 1 || PhiTypes.reference(type))) {
+                if (!debug && !type.equals(v.type()) && (web.size() > 1 || PhiTypes.reference(type) || type.equals(JavaType.BOOLEAN))) {
                     v.setGenericType(type);
                 }
             }

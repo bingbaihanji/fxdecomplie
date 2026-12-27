@@ -1,6 +1,7 @@
 package com.bingbaihanji.bdec.ast;
 
 import com.bingbaihanji.bdec.DecompileContext;
+import com.bingbaihanji.bdec.bytecode.model.SyntheticAccess;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.LitExpr;
 import com.bingbaihanji.bdec.ast.stmt.FieldDeclaration;
@@ -452,7 +453,7 @@ public class AstBuilder {
             // 跳过冗余桥接方法:javac 为协变返回/泛型覆写生成桥接
             //(如 Object clone() 桥接 ArrayMap clone()).存在同名的非桥接
             // 真实实现时,桥接只是转发,单独输出会产生"已在类中定义 clone()".
-            if (isRedundantBridge(method, allMethodModels)) {
+            if (isRedundantBridge(method, allMethodModels) || SyntheticAccess.target(classFile, method) != null) {
                 continue;
             }
             String[] paramNames = buildParameterNames(method);
@@ -518,8 +519,7 @@ public class AstBuilder {
             // 方法声明的 throws 子句(内部名称 → 简单名称)
             List<String> throwsTypes = new ArrayList<>();
             for (String internalName : method.declaredExceptions()) {
-                String simple = internalName.substring(internalName.lastIndexOf('/') + 1);
-                throwsTypes.add(simple);
+                throwsTypes.add(TypeReferenceUtil.nestedSimpleName(internalName));
                 TypeReferenceUtil.collectImport(JavaType.classType(internalName), imports, simpleName);
             }
 
@@ -635,7 +635,7 @@ public class AstBuilder {
             }
 
             MethodDeclaration decl = new MethodDeclaration(
-                    method.accessFlags(),
+                    methodName == null ? AccessFlags.ACC_STATIC : method.accessFlags(),
                     methodName,
                     returnType,
                     paramNames,
@@ -692,6 +692,9 @@ public class AstBuilder {
         // 不输出(如同类的 java/lang/Object).
         // 接口级 JSR-308 注解(0x10)按原始 interfaces 数组下标缓存,
         // 与名称列表同步过滤,无注解接口用空串占位保持对齐.
+        var interfaceCounts = classFile.interfaceInternalNames().stream().collect(java.util.stream.Collectors
+                .groupingBy(TypeReferenceUtil::nestedSimpleName, java.util.stream.Collectors.counting()));
+        var qualifiedInterfaces = new java.util.HashSet<String>();
         List<String> interfaceNames = new ArrayList<>();
         List<String> interfaceAnns = new ArrayList<>();
         int rawInterfaceIdx = 0;
@@ -725,6 +728,14 @@ public class AstBuilder {
                 // 无签名回退:嵌套类型取嵌套简单名
                 //(如 RecordSealedSample$Shape → Shape,二进制名非法标识符)
                 simple = TypeReferenceUtil.nestedSimpleName(ifName);
+            }
+            // 两个外部接口都名为 Listener 时, 使用限定名并保留签名中的泛型参数.
+            String suffix = TypeReferenceUtil.nestedSimpleName(ifName);
+            if (interfaceCounts.get(suffix) > 1 || simpleName.equals(suffix)) {
+                String qualified = ifName.replace('/', '.').replace('$', '.');
+                qualifiedInterfaces.add(qualified);
+                int generic = simple.indexOf('<');
+                simple = qualified + (generic >= 0 ? simple.substring(generic) : "");
             }
             sigInterfaceIdx++;
             interfaceNames.add(simple);
@@ -826,7 +837,7 @@ public class AstBuilder {
                 continue; // 同包类型无需导入
             }
             // 简单名冲突的嵌套类型已在渲染层退化为 Outer.Inner,移除其歧义 import.
-            if (conflictingNestedFqns.contains(imp)) {
+            if (conflictingNestedFqns.contains(imp) || qualifiedInterfaces.contains(imp)) {
                 continue;
             }
             // 剔除本编译单元自身嵌套类的 import(如 InnerAccess.Inner——
@@ -917,7 +928,8 @@ public class AstBuilder {
      */
     private Expression parseFieldInitializer(FieldModel field) {
         Object cv = field.constantValue();
-        if (cv == null) {
+        // 非静态 ConstantValue 不参与 JVM 初始化, 构造方法中已有实际赋值.
+        if (cv == null || (field.accessFlags() & AccessFlags.ACC_STATIC) == 0) {
             return null;
         }
         if (cv instanceof String s) {

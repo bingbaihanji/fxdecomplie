@@ -32,9 +32,9 @@ final class PhiTypes {
     private final List<Use> uses = new ArrayList<>();
     private final String ownerPackage;
 
-    // 只记录可用于消除上界歧义的引用类型.
+    // 记录引用上界以及布尔和整数的消费约束, 防止同一个 0/1 同时用于算术时误收窄.
     void expect(Value value, JavaType type) {
-        if (value instanceof Variable read && type != null && reference(type) && !OBJECT.equals(type)) {
+        if (value instanceof Variable read && type != null && !OBJECT.equals(type)) {
             uses.add(new Use(read, type));
         }
     }

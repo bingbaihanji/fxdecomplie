@@ -4,6 +4,7 @@ import com.bingbaihanji.bdec.ast.expr.BinExpr;
 import com.bingbaihanji.bdec.ast.expr.BinaryOperator;
 import com.bingbaihanji.bdec.ast.expr.CondExpr;
 import com.bingbaihanji.bdec.ast.expr.Expression;
+import com.bingbaihanji.bdec.ast.expr.LitExpr;
 import com.bingbaihanji.bdec.ast.expr.UnExpr;
 import com.bingbaihanji.bdec.ast.expr.UnaryOperator;
 import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
@@ -82,15 +83,6 @@ public final class IfTranslator {
         //(例如在最终三元条件之前的位操作),这些代码必须出现在 IfStatement 之前.
         List<Statement> preIfStmts = ops.translateHeaderNonCondition(group, ir);
 
-        // 分支内赋值、合并后读取的变量(如 String key; if(...) key=...; else key=...; return key;)
-        // 必须在 if 之前声明一次,否则各分支的声明互相遮蔽,合并后的读取引用未声明变量.
-        List<Statement> hoisted = hoistBranchVariables(ops, ifInfo, ir);
-        if (!hoisted.isEmpty()) {
-            List<Statement> combined = new ArrayList<>(preIfStmts);
-            combined.addAll(hoisted);
-            preIfStmts = combined;
-        }
-
         // 布尔短路折叠:return a && b / return a || b(javac 编译为共享假/真目标的
         // 嵌套条件,直接翻译成嵌套 if 会丢失假路径的 return,布尔方法缺 return
         // 无法编译).识别后折叠为 return a OP b.
@@ -100,6 +92,26 @@ public final class IfTranslator {
             return shortCircuit;
         }
 
+        // 分支内赋值、合并后读取的变量(如 String key; if(...) key=...; else key=...; return key;)
+        // 必须在 if 之前声明一次,否则各分支的声明互相遮蔽,合并后的读取引用未声明变量.
+        List<Statement> hoisted = hoistBranchVariables(ops, ifInfo, ir);
+        if (!hoisted.isEmpty()) {
+            List<Statement> combined = new ArrayList<>(preIfStmts);
+            combined.addAll(hoisted);
+            preIfStmts = combined;
+        }
+
+        // 两次测试经 goto 共享同一个赋值块时, 不能在第一臂消费后让另一臂丢失赋值.
+        var shared = sharedAssignment(ops, ifInfo, ir, graph, cond);
+        if (shared != null) {
+            cond = shared.condition();
+            ifInfo = shared.branch();
+            for (var candidate : groups) {
+                if (shared.tests().containsAll(candidate.blocks())) {
+                    consumed.add(candidate);
+                }
+            }
+        }
         // 翻译 then 体:找出包含 then 块的组
         Statement thenBody = translateBranchBody(ops, ifInfo.thenBlocks(), groups, ir, consumed, graph, postDom);
 
@@ -143,7 +155,7 @@ public final class IfTranslator {
         // 汇入尾部 return 的 PHI),如 lambda 谓词
         // "if (len<=3) { } else { } return phi" 实为
         // return !(len<=3).按 TRUE 分支的 PHI 值决定取反.
-        if (topLevel
+        if (topLevel && isTailReturnPhi(ifInfo.follow(), ir)
                 && StatementUtils.isEmptyBlock(thenBody) && (elseBody == null || StatementUtils.isEmptyBlock(elseBody))
                 && ir.method().returnType() != null
                 && ir.method().returnType().kind() == TypeKind.BOOLEAN
@@ -278,7 +290,8 @@ public final class IfTranslator {
 
         // 嵌套 if 的两个分支均不产生语句(值经 PHI 汇入外层表达式):
         // 不输出空 if,交由父级 resolveBranchValue 按 CFG 递归还原为三元表达式.
-        if (!topLevel
+        if ((!topLevel || ifInfo.follow() != null && ir.instructionsOf(ifInfo.follow()).stream()
+                .anyMatch(i -> i.opcode() == IrOpcode.PHI))
                 && StatementUtils.isEmptyBlock(thenBody)
                 && (elseBody == null || StatementUtils.isEmptyBlock(elseBody))) {
             return preIfStmts.isEmpty() ? null : new BlockStatement(preIfStmts);
@@ -401,8 +414,28 @@ public final class IfTranslator {
                 follow = falseTarget;
             }
 
+            // 空跳板指向 catch 与正常路径的共同后续, 另一臂 return 不得吞掉异常后的默认值.
+            if (follow == graph.exitBlock() && sharedCatchJump(trueTarget, graph)
+                    && isTerminalBranch(falseTarget, trueTarget, b, graph)) {
+                follow = trueTarget;
+            } else if (follow == graph.exitBlock() && sharedCatchJump(falseTarget, graph)
+                    && isTerminalBranch(trueTarget, falseTarget, b, graph)) {
+                follow = falseTarget;
+            }
             if (follow == graph.exitBlock()) {
                 follow = FinallyRecognizer.branchFollow(b, trueTarget, falseTarget, ir);
+            }
+
+            if (follow == graph.exitBlock()) {
+                // 另一臂中有提前 return 时, 后支配点是虚拟出口. 但跳板和循环出口仍然可能
+                // 共享同一条局部变量返回, 必须让该返回留在条件之外.
+                var tail = sharedReturn(trueTarget, falseTarget, graph);
+                if (tail == null) {
+                    tail = sharedReturn(falseTarget, trueTarget, graph);
+                }
+                if (tail != null) {
+                    follow = tail;
+                }
             }
 
             // 若某一后继即为 follow,则是 if-then(无 else)
@@ -449,6 +482,133 @@ public final class IfTranslator {
             return new IfInfo(b, follow, thenBlocks, elseBlocks, negateCondition);
         }
         return null;
+    }
+
+    // 只接受独占的空跳板和无副作用的 load + return, 不跨异常边, 不移动表达式求值.
+    private static BasicBlock sharedReturn(BasicBlock jump, BasicBlock other, ControlFlowGraph graph) {
+        if (jump.instructions().size() != 1 || !jump.instructions().getFirst().mnemonic().startsWith("goto")
+                || graph.incomingOf(jump).size() != 1 || graph.outgoingOf(jump).size() != 1) {
+            return null;
+        }
+        var tail = graph.outgoingOf(jump).getFirst().target();
+        var code = tail.instructions();
+        if (tail.startOffset() <= Math.max(jump.startOffset(), other.startOffset()) || code.size() != 2
+                || !code.getFirst().mnemonic().matches("[ailfd]load(_[0-3])?")
+                || !code.getLast().mnemonic().endsWith("return") || graph.outgoingOf(tail).size() != 1
+                || graph.incomingOf(tail).size() != 2) {
+            return null;
+        }
+        var region = collectReachableBlocks(other, tail, graph);
+        return graph.incomingOf(tail).stream().anyMatch(e -> e.kind() != EdgeKind.EXCEPTION
+                && e.source() != jump && region.contains(e.source())) ? tail : null;
+    }
+
+    // 限定为处理器能够直接到达的共享后续, 避免干扰普通三元表达式.
+    static boolean sharedCatchJump(BasicBlock block, ControlFlowGraph graph) {
+        if (block.instructions().size() != 1 || !block.instructions().getFirst().mnemonic().startsWith("goto")
+                || graph.outgoingOf(block).size() != 1) {
+            return false;
+        }
+        var target = graph.outgoingOf(block).getFirst().target();
+        return graph.incomingOf(target).stream().anyMatch(edge -> edge.source() != block
+                && graph.incomingOf(edge.source()).stream().anyMatch(e -> e.kind() == EdgeKind.EXCEPTION));
+    }
+
+    // 短路条件及其独占的中间测试块.
+    private record SharedAssignment(Expression condition, IfInfo branch, Set<BasicBlock> tests) {}
+
+    // 仅支持 C1 || !C2 的独占直线菱形, 输出两臂共有的赋值目标恰好一次.
+    private static SharedAssignment sharedAssignment(ReducerOps ops, IfInfo info, LinearIr ir,
+                                                     ControlFlowGraph graph, Expression first) {
+        if (first == null) {
+            return null;
+        }
+        var shared = graph.outgoingOf(info.header()).stream().filter(e -> e.kind() == EdgeKind.TRUE_BRANCH)
+                .map(e -> e.target()).findFirst().orElse(null);
+        if (shared == null) {
+            return null;
+        }
+        var second = graph.outgoingOf(info.header()).stream().filter(e -> e.kind() == EdgeKind.FALSE_BRANCH)
+                .map(e -> e.target()).findFirst().orElse(null);
+        if (second == null || second == shared || graph.incomingOf(second).size() != 1
+                || ir.instructionsOf(second).stream().anyMatch(i -> i.opcode() != IrOpcode.CONDITION
+                && StatementUtils.isStatementRoot(i) && i.opcode() != IrOpcode.INVOKE)
+                || second.instructions().stream().anyMatch(i -> i.mnemonic().startsWith("pop"))) {
+            return null;
+        }
+        var tests = new HashSet<BasicBlock>();
+        tests.add(second);
+        BasicBlock other = null;
+        for (var edge : graph.outgoingOf(second)) {
+            if (edge.kind() == EdgeKind.FALSE_BRANCH && skipJump(edge.target(), graph, tests) != shared) {
+                return null;
+            }
+            if (edge.kind() == EdgeKind.TRUE_BRANCH) {
+                other = edge.target();
+            }
+        }
+        if (other == null || other == shared || tests.size() != 2 || graph.incomingOf(shared).size() != 2) {
+            return null;
+        }
+        IfInfo branch;
+        if (!info.negateCondition() && info.thenBlocks().equals(Set.of(shared)) && info.elseBlocks().size() == 4
+                && info.elseBlocks().contains(shared) && info.elseBlocks().containsAll(tests)
+                && commonSuccessorOf(Set.of(shared, other), graph) == info.follow()) {
+            branch = new IfInfo(info.header(), info.follow(), Set.of(shared), Set.of(other));
+        } else if (isConditionBlock(shared, ir) && graph.outgoingOf(shared).size() == 2
+                && graph.outgoingOf(other).size() == 1 && graph.incomingOf(other).size() == 1) {
+            // 共享真分支也可能是一个赋值菱形. 不能把它当作外层的合并点, 否则另一臂会
+            // 越过真正的汇合处, 把所有路径共有的后续语句消费到条件内部.
+            var next = graph.outgoingOf(other).iterator().next();
+            var merge = next.target();
+            if (next.kind() == EdgeKind.EXCEPTION || merge == graph.exitBlock()
+                    || second.startOffset() <= info.header().startOffset() || other.startOffset() <= second.startOffset()
+                    || shared.startOffset() <= second.startOffset() || merge.startOffset() <= shared.startOffset()
+                    || merge.startOffset() <= other.startOffset()) {
+                return null;
+            }
+            var yes = new LinkedHashSet<BasicBlock>();
+            yes.add(shared);
+            for (var edge : graph.outgoingOf(shared)) {
+                var leaf = edge.target();
+                if (edge.kind() == EdgeKind.EXCEPTION || !yes.add(leaf) || graph.incomingOf(leaf).size() != 1
+                        || graph.outgoingOf(leaf).size() != 1 || leaf.startOffset() <= shared.startOffset()
+                        || leaf.startOffset() >= merge.startOffset()) {
+                    return null;
+                }
+                var jump = graph.outgoingOf(leaf).iterator().next();
+                if (jump.kind() == EdgeKind.EXCEPTION || jump.target() != merge) {
+                    return null;
+                }
+            }
+            branch = new IfInfo(info.header(), merge, yes, Set.of(other));
+        } else if (ir.instructionsOf(shared).stream().anyMatch(i -> i.opcode() == IrOpcode.MONITOR_EXIT
+                || i.opcode() == IrOpcode.RETURN)) {
+            // 两臂各自返回时, 共享的提前返回不能被当成普通后续而丢失.
+            var yes = collectReachableBlocks(shared, graph.exitBlock(), graph);
+            var no = collectReachableBlocks(other, graph.exitBlock(), graph);
+            if (!java.util.Collections.disjoint(yes, no) || yes.size() > 2 || no.contains(info.header())
+                    || yes.stream().noneMatch(b -> ir.instructionsOf(b).stream().anyMatch(i -> i.opcode() == IrOpcode.RETURN))
+                    || no.stream().noneMatch(b -> ir.instructionsOf(b).stream().anyMatch(i -> i.opcode() == IrOpcode.RETURN))) {
+                return null;
+            }
+            var parent = ops.currentBranchBlocks();
+            if (parent != null && yes.stream().allMatch(b -> parent.contains(b.id()))
+                    && no.stream().anyMatch(b -> !parent.contains(b.id()))) {
+                branch = new IfInfo(info.header(), other, yes, Set.of());
+            } else {
+                branch = new IfInfo(info.header(), graph.exitBlock(), yes, no);
+            }
+        } else {
+            return null;
+        }
+        var nested = ops.extractConditionFromHeader(second, ir);
+        if (nested == null) {
+            return null;
+        }
+        var condition = new BinExpr(BinaryOperator.OR, first, AstCleanup.negateCond(nested));
+        condition.setOrigins(StatementUtils.origins(ir, second.endOffset()));
+        return new SharedAssignment(condition, branch, tests);
     }
 
     /** 检查目标块是否有 header 之外的前驱(即它是共享延续点) */
@@ -595,7 +755,10 @@ public final class IfTranslator {
                         Statement body = LoopTranslator.translateLoopBodyStructured(ops, lpInfo, allGroups, ir,
                                 consumed, graph, postDom);
                         if (body != null && !StatementUtils.isEmptyBlock(body)) {
-                            return LoopTranslator.wrapLoopStatement(ops, lpInfo, body, ops.extractCondition(group, ir));
+                            boolean hasPrefix = LoopTranslator.headerContainsBodyStatements(ops, group, ir);
+                            return LoopTranslator.wrapLoopStatement(ops, lpInfo, body,
+                                    hasPrefix ? new LitExpr(true, com.bingbaihanji.bdec.type.JavaType.BOOLEAN)
+                                            : ops.extractCondition(group, ir), !hasPrefix);
                         }
                     }
                     Statement body = ops.translateGroup(group, ir);
@@ -609,6 +772,25 @@ public final class IfTranslator {
         // 避免两套实现漂移(三元折叠/条件赋值折叠/声明提升只在一处维护).
         IfInfo nestedIf = detectIfHeader(group, graph, ir, postDom);
         if (nestedIf != null) {
+            // 条件的另一臂可能提前 return, 导致其后支配点是方法出口. 嵌套分支仍不得消费
+            // 外层 if 和 catch 共享的循环后续, 否则空值和异常路径都会丢失整个循环.
+            var parent = ops.currentBranchBlocks();
+            if (parent != null && nestedIf.follow() == graph.exitBlock()) {
+                var blocks = new LinkedHashSet<>(nestedIf.thenBlocks());
+                blocks.addAll(nestedIf.elseBlocks());
+                if (blocks.stream().anyMatch(b -> !parent.contains(b.id()))) {
+                    var yes = new LinkedHashSet<>(nestedIf.thenBlocks());
+                    var no = new LinkedHashSet<>(nestedIf.elseBlocks());
+                    yes.removeIf(b -> !parent.contains(b.id()));
+                    no.removeIf(b -> !parent.contains(b.id()));
+                    var exits = blocks.stream().filter(b -> !parent.contains(b.id()))
+                            .filter(b -> graph.incomingOf(b).stream().anyMatch(e -> e.kind() != EdgeKind.EXCEPTION
+                                    && parent.contains(e.source().id()))).toList();
+                    if (exits.size() == 1) {
+                        nestedIf = new IfInfo(nestedIf.header(), exits.getFirst(), yes, no, nestedIf.negateCondition());
+                    }
+                }
+            }
             return translateIf(ops, nestedIf, group, ir, allGroups, consumed, graph, postDom, false);
         }
 
@@ -751,6 +933,14 @@ public final class IfTranslator {
         }
         Map<String, Set<Integer>> readSlotsByName = new HashMap<>();
         BasicBlock follow = ifInfo.follow();
+        // DEX 在局部赋值与返回之间常单独放置释放监视器的块.
+        if (follow != null && ir.instructionsOf(follow).stream().anyMatch(i -> i.opcode() == IrOpcode.MONITOR_EXIT)) {
+            var next = ir.controlFlowGraph().outgoingOf(follow).stream().filter(e -> e.kind() != EdgeKind.EXCEPTION)
+                    .map(e -> e.target()).toList();
+            if (next.size() == 1 && ir.instructionsOf(next.getFirst()).stream().anyMatch(i -> i.opcode() == IrOpcode.RETURN)) {
+                follow = next.getFirst();
+            }
+        }
         if (follow != null) {
             for (IrInstruction insn : ir.instructionsOf(follow)) {
                 if (insn.opcode() == IrOpcode.STORE) {
@@ -1185,6 +1375,9 @@ public final class IfTranslator {
         }
 
         Set<BasicBlock> consume = new HashSet<>();
+        // DEX 常用单独的 goto 将第二个条件接到共享真值块. 不跨越任何有计算的块.
+        c2True = skipJump(c2True, graph, consume);
+        c2False = skipJump(c2False, graph, consume);
         consume.add(c2);
         consume.add(c1True);
         consume.add(c1False);
@@ -1284,7 +1477,11 @@ public final class IfTranslator {
         // 与 int 返回类型不匹配.
         boolean isBoolRet = ir.method().returnType() != null
                 && ir.method().returnType().kind() == TypeKind.BOOLEAN;
-        if (!isBoolRet || merge == null) {
+        if (!isBoolRet || merge == null || ir.instructionsOf(merge).stream().noneMatch(i -> i.opcode() == IrOpcode.RETURN)
+                || ir.instructionsOf(merge).stream().anyMatch(i -> switch (i.opcode()) {
+                    case LOAD, PHI, RETURN -> false;
+                    default -> true;
+                })) {
             return null;
         }
         consume.add(merge);
@@ -1306,6 +1503,16 @@ public final class IfTranslator {
             return new BlockStatement(all);
         }
         return ret;
+    }
+
+    // 只穿透独占跳板, 有外部入口时不能随当前条件一起消费.
+    private static BasicBlock skipJump(BasicBlock block, ControlFlowGraph graph, Set<BasicBlock> consume) {
+        if (block.instructions().size() == 1 && block.instructions().getFirst().mnemonic().startsWith("goto")
+                && graph.incomingOf(block).size() == 1 && graph.outgoingOf(block).size() == 1) {
+            consume.add(block);
+            return graph.outgoingOf(block).iterator().next().target();
+        }
+        return block;
     }
 
     /** 计算集合中所有块的公共后继(短路值合并块). */

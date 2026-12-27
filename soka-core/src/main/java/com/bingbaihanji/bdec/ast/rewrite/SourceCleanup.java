@@ -1032,6 +1032,7 @@ public class SourceCleanup implements RewriteRule {
                 // 两分支各自声明同名变量时作用域局限在分支内,合并点后的引用
                 // 会触发下方 "int y = 0" 误补(语义错误).提升为 "Type y;" 前置,
                 // 分支内声明转为赋值,使 y 成为块级声明.
+                stmts = hoistLoopEntryDecls(stmts);
                 stmts = hoistConditionalDecls(stmts);
                 // 分支体内声明但后续语句仍引用的变量(如 instanceof 模式变量的
                 // 强转临时变量被三元/后续表达式引用):提升为 if 前的声明并
@@ -1109,6 +1110,10 @@ public class SourceCleanup implements RewriteRule {
                         i.elseBranch() != null
                                 ? fix(i.elseBranch(), nonVoid, retType, branchDeclared, paramNames,
                                 ctx, methodName) : null));
+            }
+            case com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement sync -> {
+                var body = fix(sync.body(), nonVoid, retType, fieldNames, paramNames, ctx, methodName);
+                return sync.derived(new com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement(sync.monitorObject(), body));
             }
             case LoopStatement l -> {
                 // 检查循环条件中的未声明变量(仅 WHILE/DO_WHILE;
@@ -1574,6 +1579,38 @@ public class SourceCleanup implements RewriteRule {
                 }
             }
             out.add(s);
+        }
+        return out;
+    }
+
+    // do 循环入口必执行一次. 若入口赋值在退出后仍被引用, 仅提升声明, 不移动求值或补默认值.
+    private List<Statement> hoistLoopEntryDecls(List<Statement> stmts) {
+        var out = new ArrayList<Statement>();
+        for (int i = 0; i < stmts.size(); i++) {
+            Statement current = stmts.get(i);
+            if (current instanceof LoopStatement loop && (loop.loopKind() == LoopStatement.LoopKind.DO_WHILE
+                    || loop.loopKind() == LoopStatement.LoopKind.WHILE && loop.condition() instanceof LitExpr value
+                    && Boolean.TRUE.equals(value.value()))
+                    && loop.body() instanceof BlockStatement body && !body.statements().isEmpty()
+                    && body.statements().getFirst() instanceof VariableDeclaration vd && vd.initializer() != null) {
+                for (int j = i + 1; j < stmts.size(); j++) {
+                    var later = stmts.get(j);
+                    if (later instanceof VariableDeclaration next && next.name().equals(vd.name())) {
+                        break;
+                    }
+                    Set<String> used = new HashSet<>();
+                    collectDirectReferencedVars(later, used);
+                    if (used.contains(vd.name())) {
+                        out.add(new VariableDeclaration(vd.type(), vd.name(), null, vd.typeAnnotations()));
+                        var items = new ArrayList<>(body.statements());
+                        items.set(0, vd.derived(new ExpressionStatement(
+                                new AssignExpr(new VarExpr(vd.name()), vd.initializer()))));
+                        current = withLoopBody(loop, body.derived(new BlockStatement(items)));
+                        break;
+                    }
+                }
+            }
+            out.add(current);
         }
         return out;
     }

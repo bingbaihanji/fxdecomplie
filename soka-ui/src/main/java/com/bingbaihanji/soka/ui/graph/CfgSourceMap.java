@@ -16,11 +16,25 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /** 方法内的双向定位表. 优先使用引擎提供的 DEX 地址, 其次使用明确标注的结构推断. */
 public final class CfgSourceMap {
-    /** 零基显示行及其来源. */
-    public record Line(int row, boolean exact) { }
+    /** 合成锚点用于没有独立 Java 语句的隐式出口和跳板, 不作为指令来源. */
+    public enum Origin { EXACT, STRUCTURE, SYNTHETIC }
+
+    /** 零基显示行及其来源. 保留旧构造器和 exact 查询. */
+    public record Line(int row, Origin origin) {
+        public Line(int row, boolean exact) {
+            this(row, exact ? Origin.EXACT : Origin.STRUCTURE);
+        }
+
+        public boolean exact() {
+            return origin == Origin.EXACT;
+        }
+    }
+
+    private final String descriptor;
 
     // 一个 Java 行可以覆盖多个基本块, 一个基本块也可包含多个语句.
     private final Map<Range, Map<Integer, Line>> rows = new LinkedHashMap<>();
@@ -30,6 +44,7 @@ public final class CfgSourceMap {
 
     /** 将块范围展开为指令索引, 反向点击不需要再次访问 DEX. */
     public CfgSourceMap(CfgAnalyzer.Graph graph) {
+        descriptor = graph.descriptor();
         blocks = new Range[graph.instructions().size()];
         graph.blocks().values().stream().sorted(Comparator.comparingInt(Range::start)).forEach(block -> {
             rows.put(block, new LinkedHashMap<>());
@@ -40,13 +55,20 @@ public final class CfgSourceMap {
     /** 构造期调用. 仅接受相同原始类, 完整签名和实际存在的指令地址. */
     public void addPositions(MethodFlow flow, String owner, String method, String source, String generated,
                              List<DexDecompiler.Position> positions) {
+        if (!matches(flow) || !method.endsWith(descriptor)) {
+            return;
+        }
         int[] displayed = align(generated, source);
         if (displayed.length == 0) {
             return;
         }
         var indices = new HashMap<Integer, Integer>();
         for (int i = 0; i < blocks.length; i++) {
-            indices.put(flow.instructions().get(i).dexOffset(), i);
+            int offset = flow.instructions().get(i).dexOffset();
+            // 缺失或重复的代码单元地址不能唯一确定一条 DEX 指令.
+            if (offset < 0 || indices.putIfAbsent(offset, i) != null) {
+                return;
+            }
         }
         var ordered = positions.stream().filter(p -> owner.equals(p.owner()) && method.equals(p.method()))
                 .sorted(Comparator.comparingInt(DexDecompiler.Position::offset)).toList();
@@ -59,6 +81,12 @@ public final class CfgSourceMap {
                 }
             }
         }
+    }
+
+    // 过期或不同重载的快照不能按序号套到当前图上.
+    private boolean matches(MethodFlow flow) {
+        return blocks.length > 0 && flow.instructions().size() == blocks.length
+                && flow.descriptor().equals(descriptor);
     }
 
     // 仅允许编辑器追加的注释和换行差异. 不按相同行数猜测不同版本的源码.
@@ -84,7 +112,7 @@ public final class CfgSourceMap {
 
     /** 补充没有地址信息的语句. 不把 DEX 调试行直接作为编辑器行号. */
     public void addStructure(MethodFlow flow, JavaFlowSource source) {
-        if (blocks.length == 0 || flow.instructions().size() != blocks.length) {
+        if (!matches(flow)) {
             return;
         }
         var target = source.target();
@@ -103,6 +131,7 @@ public final class CfgSourceMap {
         var exactRows = new HashSet<Integer>();
         rows.values().forEach(lines -> lines.values().stream().filter(Line::exact)
                 .forEach(line -> exactRows.add(line.row())));
+        linkBooleanReturn(flow, points, exactRows);
         var sites = new EnumMap<Kind, List<Integer>>(Kind.class);
         for (int i = 0; i < blocks.length; i++) {
             String op = flow.instructions().get(i).opcode();
@@ -135,6 +164,69 @@ public final class CfgSourceMap {
         linkTransfers(flow, implicitExit);
     }
 
+    // 短路表达式折叠为唯一 return 后, D8 的 0/1 赋值和共享出口没有独立的 Java 语句.
+    // 只接受同一调试行的前向分支, 且每个条件都已由引擎定位到这条 return.
+    private void linkBooleanReturn(MethodFlow flow, List<JavaFlowSource.Point> points, Set<Integer> exactRows) {
+        if (!descriptor.endsWith(")Z") || !flow.handlers().isEmpty() || points.size() != 1
+                || points.getFirst().kind() != Kind.RETURN || exactRows.size() != 1
+                || !exactRows.contains(points.getFirst().row())) {
+            return;
+        }
+        var code = flow.instructions();
+        int exit = code.size() - 1;
+        if (exit < 4 || !"return".equals(code.getLast().opcode()) || !code.getLast().text().startsWith("return ")) {
+            return;
+        }
+        String register = code.getLast().text().substring("return ".length());
+        String zero = "const/4 " + register + ", 0";
+        String one = "const/4 " + register + ", 1";
+        String left = code.get(exit - 3).text();
+        String right = code.get(exit - 1).text();
+        if (!(zero.equals(left) && one.equals(right) || one.equals(left) && zero.equals(right))
+                || !code.get(exit - 2).opcode().startsWith("goto")) {
+            return;
+        }
+        int debug = code.getLast().debugLine();
+        boolean[] reachable = new boolean[code.size()];
+        reachable[0] = true;
+        for (int i = 0; i <= exit; i++) {
+            String op = code.get(i).opcode();
+            if (!reachable[i] || debug <= 0 || code.get(i).debugLine() != debug) {
+                return;
+            }
+            if (op.startsWith("goto") || op.startsWith("if-")) {
+                var targets = flow.transfers().get(i);
+                if (targets == null || targets.size() != (op.startsWith("goto") ? 1 : 2)) {
+                    return;
+                }
+                for (var target : targets) {
+                    if (target.index() <= i || target.index() > exit || target.index() == exit - 2
+                            || (target.index() == exit) != (i == exit - 2)) {
+                        return;
+                    }
+                    reachable[target.index()] = true;
+                }
+            } else if (i < exit) {
+                reachable[i + 1] = true;
+            }
+            if (i < exit - 3 && !op.startsWith("goto") && (first(blocks[i]).filter(Line::exact).isEmpty()
+                    || !(op.startsWith("if-") || op.equals("iget-boolean") || op.startsWith("add-int")
+                    || op.startsWith("and-int")))) {
+                return;
+            }
+        }
+        int row = points.getFirst().row();
+        for (var block : rows.keySet()) {
+            if (rows.get(block).isEmpty()) {
+                if (code.get(block.start()).opcode().startsWith("goto")) {
+                    addSynthetic(block, row);
+                } else {
+                    add(block, row);
+                }
+            }
+        }
+    }
+
     // 仅补充已匹配方法的空构造器或末尾隐式返回. 显式 return 与异常出口不能借用方法结束行.
     private Range linkImplicitExit(MethodFlow flow, JavaFlowSource source) {
         var code = flow.instructions();
@@ -146,7 +238,7 @@ public final class CfgSourceMap {
         if (rows.size() == 1 && source.points().isEmpty() && target.symbol() != null
                 && "<init>".equals(target.symbol().name()) && code.size() == 2
                 && code.getFirst().opcode().startsWith("invoke-direct")) {
-            add(exit, declaration);
+            addSynthetic(exit, declaration);
             return exit;
         }
         if (exit.start() != blocks.length - 1 || target.local().endLine() < target.local().line()) {
@@ -157,7 +249,7 @@ public final class CfgSourceMap {
         if (returns != explicit.size() + 1 || explicit.stream().anyMatch(p -> atRow(p.row()).isEmpty())) {
             return null;
         }
-        add(exit, target.local().endLine() - 1);
+        addSynthetic(exit, target.local().endLine() - 1);
         return exit;
     }
 
@@ -199,7 +291,7 @@ public final class CfgSourceMap {
         while (!queue.isEmpty()) {
             var target = queue.removeFirst();
             for (var block : incoming.getOrDefault(target, List.of())) {
-                add(block, first(target).orElseThrow().row());
+                addSynthetic(block, first(target).orElseThrow().row());
                 queue.add(block);
             }
         }
@@ -293,6 +385,11 @@ public final class CfgSourceMap {
         return line;
     }
 
+    // 跳板可以双向定位到目标, 但不能借用目标的精确标记.
+    private void addSynthetic(Range block, int row) {
+        rows.get(block).putIfAbsent(row, new Line(row, Origin.SYNTHETIC));
+    }
+
     // 引擎位置始终优先于推断位置.
     private void add(Range block, int row) {
         rows.get(block).putIfAbsent(row, new Line(row, false));
@@ -309,7 +406,7 @@ public final class CfgSourceMap {
     Optional<Line> lineAt(Range block, int row) {
         var line = rows.get(block).get(row);
         if (line == null && row >= 0 && row == declaration && block.start() == 0) {
-            return Optional.of(new Line(row, false));
+            return Optional.of(new Line(row, Origin.SYNTHETIC));
         }
         return Optional.ofNullable(line);
     }

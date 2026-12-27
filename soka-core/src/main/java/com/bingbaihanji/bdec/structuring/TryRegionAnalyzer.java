@@ -36,18 +36,46 @@ public final class TryRegionAnalyzer {
     static TryCatchInfo includeLocalCopies(TryCatchInfo info, LinearIr ir) {
         var graph = ir.controlFlowGraph();
         Set<BasicBlock> region = new LinkedHashSet<>(info.tryBlocks());
+        // 对同一处理器之间的局部搬运和条件跳转求闭包. 仅从已受保护的前驱进入,
+        // 不把其他处理器或可能抛异常的未保护指令搬进 try.
+        if (!isCatchAll(info) && region.size() > 1) {
+            var gaps = new ArrayDeque<>(region);
+            while (!gaps.isEmpty()) {
+                var block = gaps.remove();
+                for (var edge : graph.outgoingOf(block)) {
+                    var next = edge.target();
+                    if (edge.kind() == EdgeKind.EXCEPTION || next == graph.exitBlock() || region.contains(next)
+                            || next.startOffset() < info.startPc() || next.endOffset() >= info.endPc()
+                            || graph.incomingOf(next).stream().anyMatch(e -> e.kind() == EdgeKind.EXCEPTION
+                            || !region.contains(e.source()))) {
+                        continue;
+                    }
+                    if (next.instructions().stream().allMatch(i -> safeGap(i.opcode()))) {
+                        region.add(next);
+                        gaps.add(next);
+                    }
+                }
+            }
+        }
         var pending = new ArrayDeque<>(region);
         while (!pending.isEmpty()) {
             for (var edge : graph.outgoingOf(pending.remove())) {
                 var next = edge.target();
                 if (edge.kind() == EdgeKind.EXCEPTION || region.contains(next) || next == graph.exitBlock()
-                        || next == info.handlerBlock() || graph.outgoingOf(next).size() != 1
-                        || !isCopyBlock(next)) {
+                        || next == info.handlerBlock() || graph.outgoingOf(next).size() != 1) {
                     continue;
                 }
                 // 只补保护区之间的空隙和共享清理调用前的保存槽, 不跨过正常的 try 后续代码.
                 var follow = graph.outgoingOf(next).getFirst().target();
-                if (!info.tryBlocks().contains(follow) && !isSharedJump(follow, ir)) {
+                // 正常路径与 catch 分别复制寄存器再回到同一循环头. 正常副本不能移到 catch 之后.
+                boolean latchCopy = !isCatchAll(info) && follow.startOffset() < info.startPc()
+                        && graph.incomingOf(follow).stream().anyMatch(e -> graph.incomingOf(e.source()).stream()
+                        .anyMatch(in -> in.kind() == EdgeKind.EXCEPTION && info.tryBlocks().contains(in.source())))
+                        && next.instructions().size() == 3 && next.firstInstruction().mnemonic().startsWith("aload")
+                        && next.instructions().get(1).mnemonic().startsWith("astore")
+                        && next.lastInstruction().mnemonic().startsWith("goto");
+                if (!latchCopy && (!isCopyBlock(next)
+                        || !info.tryBlocks().contains(follow) && !isSharedJump(follow, ir))) {
                     continue;
                 }
                 // 循环头可能另有一个纯 goto 回边, 其来源也必须在保护区内.
@@ -59,6 +87,22 @@ public final class TryRegionAnalyzer {
             }
         }
         return new TryCatchInfo(region, info.handlerBlock(), info.catchType(), info.startPc(), info.endPc());
+    }
+
+    // 限制入口为单一异常保存和可选跳转, 不吞掉其他处理器中的业务指令.
+    private static boolean isHandlerStub(BasicBlock block, ControlFlowGraph graph, String type) {
+        var code = block.instructions();
+        return !code.isEmpty() && code.getFirst().mnemonic().startsWith("astore")
+                && (code.size() == 1 || code.size() == 2 && code.getLast().mnemonic().startsWith("goto"))
+                && !graph.incomingOf(block).isEmpty()
+                && graph.incomingOf(block).stream().allMatch(e -> e.kind() == EdgeKind.EXCEPTION
+                        && type.equals(e.catchType()));
+    }
+
+    // 常量, 寄存器读写和条件比较不会引入新的受保护异常.
+    private static boolean safeGap(int op) {
+        return op <= 17 || op >= 21 && op <= 45 || op >= 54 && op <= 78 || op >= 133 && op <= 167
+                || op == 198 || op == 199 || op == 200;
     }
 
     // 只允许局部引用的装载和存储, 不把数组访问、调用、类型转换等移入保护区.
@@ -137,6 +181,16 @@ public final class TryRegionAnalyzer {
                 }
                 for (var pe : cfg.incomingOf(b)) {
                     if (!region.contains(pe.source())) {
+                        // DEX 同类型 catch 的多个 astore/goto 入口可共享唯一的终止体.
+                        // 仅接受异常入口的跳板, 普通路径汇入的块仍属于 try 之后.
+                        if (!isCatchAll(info) && !b.instructions().isEmpty()
+                                && (b.instructions().getLast().mnemonic().endsWith("return")
+                                || b.instructions().getLast().mnemonic().equals("athrow"))
+                                && cfg.incomingOf(b).stream().anyMatch(e -> e.source() == start)
+                                && cfg.incomingOf(b).stream().allMatch(e -> e.kind() != EdgeKind.EXCEPTION
+                                && isHandlerStub(e.source(), cfg, info.catchType()))) {
+                            continue;
+                        }
                         it.remove();
                         changed = true;
                         break;

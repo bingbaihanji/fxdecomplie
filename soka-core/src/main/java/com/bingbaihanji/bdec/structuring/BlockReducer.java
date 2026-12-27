@@ -103,6 +103,7 @@ public final class BlockReducer implements ReducerOps {
 
     /** 已合并到 NEW 中,需要跳过的 INIT 指令 ID 集合 */
     private Set<Integer> currentInitToSkip = Set.of();
+    private Map<Integer, IrInstruction> deferredStores = Map.of();
 
     /** STORE→Variable→LOAD 链的临时内联状态 */
     private Map<Variable, Value> currentVarStoreSource = Map.of();
@@ -237,13 +238,13 @@ public final class BlockReducer implements ReducerOps {
     /** 操作数是否为变量(直接 Variable 或 LOAD 指令结果). */
     private static boolean operandIsVar(Value op, Variable var) {
         if (op instanceof Variable ov) {
-            return ov.slot() == var.slot();
+            return ov.slot() == var.slot() && ov.name().equals(var.name());
         }
         if (op instanceof InstructionRef ref) {
             IrInstruction def = ref.instruction();
             return def.opcode() == IrOpcode.LOAD && !def.operands().isEmpty()
                     && def.operands().getFirst() instanceof Variable lv
-                    && lv.slot() == var.slot();
+                    && lv.slot() == var.slot() && lv.name().equals(var.name());
         }
         return false;
     }
@@ -426,6 +427,8 @@ public final class BlockReducer implements ReducerOps {
         ConstructionMerger.MergeResult merged = ConstructionMerger.merge(groups, ir);
         currentNewToInit = merged.newToInit();
         currentInitToSkip = merged.initToSkip();
+        deferredStores = merged.deferred();
+        deferredStores.values().forEach(store -> registerSkippedInstruction(store.id()));
 
         for (int gi = 0; gi < groups.size(); gi++) {
             BlockGroup group = groups.get(gi);
@@ -447,6 +450,11 @@ public final class BlockReducer implements ReducerOps {
             IfInfo ifInfo = findIfAnnotation(group, ifAnns);
             LoopInfo loopInfo = findLoopAnnotation(group, loopAnns);
             SwitchInfo switchInfo = findSwitchAnnotation(group, switchAnns);
+            if (loopInfo != null && group.blocks().size() == 1
+                    && LoopTranslator.resetTarget(this, loopInfo, graph) != null) {
+                // 初始化入口另有回边时, 入口只发射声明, 真正的循环由紧邻的条件头发射.
+                loopInfo = null;
+            }
 
             // 回退方案:若无 IfInfo 注解,则尝试直接从 CFG 结构检测 if-header
             //(具有 2 个后继的条件块).使用后支配树计算正确的合并点.
@@ -1104,6 +1112,10 @@ public final class BlockReducer implements ReducerOps {
             List<Statement> stmts = new ArrayList<>();
             stmts.addAll(setupMultiRefArrayVars(allInsns));
             for (IrInstruction insn : allInsns) {
+                if (deferredStores.containsKey(insn.id())) {
+                    emitDeferred(insn, ir, stmts);
+                    continue;
+                }
                 if (isSkippedInstruction(insn.id())) {
                     continue;
                 }
@@ -1202,6 +1214,19 @@ public final class BlockReducer implements ReducerOps {
         return best != null ? exprTranslator.translateExpr(best) : null;
     }
 
+    // 在构造调用处输出声明, 同时保留暂存指令和初始化调用的真实来源.
+    private void emitDeferred(IrInstruction init, LinearIr ir, List<Statement> statements) {
+        var store = deferredStores.get(init.id());
+        var statement = exprTranslator.translateStmt(store);
+        if (statement != null) {
+            statement.setSourceOffset(init.sourceOffset());
+            var origins = new ArrayList<>(StatementUtils.origins(ir, init.sourceOffset()));
+            origins.addAll(StatementUtils.origins(ir, store.sourceOffset()));
+            statement.setOrigins(origins);
+            statements.add(statement);
+        }
+    }
+
     /**
      * 将块组翻译为语句树.
      *
@@ -1278,16 +1303,12 @@ public final class BlockReducer implements ReducerOps {
                     com.bingbaihanji.bdec.semantic.SemanticTag.CONSTRUCTOR_DELEGATION)
                     && !insn.hasTag(com.bingbaihanji.bdec.semantic.SemanticTag.THIS_CONSTRUCTOR)
                     && !insn.hasTag(com.bingbaihanji.bdec.semantic.SemanticTag.SUPER_CONSTRUCTOR)) {
-                for (Value op : insn.operands()) {
-                    if (op instanceof InstructionRef ref) {
-                        IrInstruction def = ref.instruction();
-                        if (def.opcode() == IrOpcode.NEW && consumed.contains(def.id())
-                                && !currentInitToSkip.contains(insn.id())) {
-                            currentNewToInit.computeIfAbsent(def.id(),
-                                    k -> new java.util.ArrayList<>()).add(insn);
-                            currentInitToSkip.add(insn.id());
-                            break;
-                        }
+                if (!insn.operands().isEmpty() && insn.operands().getFirst() instanceof InstructionRef ref) {
+                    IrInstruction def = ref.instruction();
+                    if (def.opcode() == IrOpcode.NEW && consumed.contains(def.id())
+                            && !currentInitToSkip.contains(insn.id())) {
+                        currentNewToInit.computeIfAbsent(def.id(), k -> new ArrayList<>()).add(insn);
+                        currentInitToSkip.add(insn.id());
                     }
                 }
             }
@@ -1298,6 +1319,10 @@ public final class BlockReducer implements ReducerOps {
         List<Statement> stmts = new ArrayList<>();
         stmts.addAll(setupMultiRefArrayVars(allInsns));
         for (IrInstruction insn : allInsns) {
+            if (deferredStores.containsKey(insn.id())) {
+                emitDeferred(insn, ir, stmts);
+                continue;
+            }
             // 跳过条件——它们由 reduce() 中的 IfStatement/LoopStatement 包装器
             // 通过 extractCondition() 提取.如果条件块没有匹配的注解,
             // 则生成注释占位符以免控制流被静默丢失.

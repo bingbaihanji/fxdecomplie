@@ -11,6 +11,10 @@ import com.bingbaihanji.bdec.ir.LinearIr;
 import com.bingbaihanji.bdec.semantic.SemanticAnnotation;
 import com.bingbaihanji.bdec.semantic.SemanticTag;
 
+import com.bingbaihanji.bdec.cfg.EdgeKind;
+
+import java.util.ArrayDeque;
+import java.util.HashSet;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -48,10 +52,15 @@ public final class SynchronizedTranslator {
             if (!(statements.get(i) instanceof SynchronizedStatement header) || header.sourceOffset() != offset) {
                 continue;
             }
+            // 共享释放尾部的第二个入口不能把已填入的同步体重新覆盖成空块.
+            if (!StatementUtils.isEmptyBlock(header.body())) {
+                return true;
+            }
+            var protectedBlocks = protectedBlocks(ir, offset);
             int end = i + 1;
             while (end < indices.size() && end < statements.size()) {
                 var group = groups.get(indices.get(end));
-                if (!group.blocks().stream().allMatch(b -> protectedOrReturn(b, info, ir))) {
+                if (!group.blocks().stream().allMatch(b -> protectedBlocks.contains(b) || protectedOrReturn(b, info, ir))) {
                     break;
                 }
                 end++;
@@ -76,6 +85,34 @@ public final class SynchronizedTranslator {
         }
         // 入口可能已在内部分支归约, 对应清理链仍然不能再生成 finally.
         return true;
+    }
+
+    // 重走识别器已验证的正常路径, 跨越多个保护片段, 但不跨越本层已配对的释放点.
+    private static java.util.Set<BasicBlock> protectedBlocks(LinearIr ir, int offset) {
+        var graph = ir.controlFlowGraph();
+        var pending = new ArrayDeque<BasicBlock>();
+        var visited = new HashSet<BasicBlock>();
+        for (var block : graph.blocks()) {
+            if (block.instructions().stream().anyMatch(i -> i.offset() == offset)) {
+                visited.add(block);
+                graph.outgoingOf(block).stream().filter(e -> e.kind() == EdgeKind.FALL_THROUGH)
+                        .forEach(e -> pending.add(e.target()));
+            }
+        }
+        while (!pending.isEmpty()) {
+            var block = pending.remove();
+            if (!visited.add(block)) {
+                continue;
+            }
+            boolean released = ir.instructionsOf(block).stream().anyMatch(i -> i.opcode() == IrOpcode.MONITOR_EXIT
+                    && i.hasTag(SemanticTag.SYNCHRONIZED_BLOCK) && Integer.valueOf(offset).equals(i.getAnnotation(
+                    SemanticTag.SYNCHRONIZED_BLOCK).get(SemanticAnnotation.KEY_MONITOR_ENTER, null)));
+            if (!released) {
+                graph.outgoingOf(block).stream().filter(e -> e.kind() != EdgeKind.EXCEPTION)
+                        .forEach(e -> pending.add(e.target()));
+            }
+        }
+        return visited;
     }
 
     // javac 把栈上返回值留到解锁后返回, DEX 还会生成临时变量的 LOAD. 不移动锁外计算.

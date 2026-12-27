@@ -1,6 +1,7 @@
 package com.bingbaihanji.bdec.ir;
 
 import com.bingbaihanji.bdec.DecompileContext;
+import com.bingbaihanji.bdec.bytecode.model.SyntheticAccess;
 import com.bingbaihanji.bdec.bytecode.model.ClassFileModel;
 import com.bingbaihanji.bdec.bytecode.model.Instruction;
 import com.bingbaihanji.bdec.bytecode.model.MethodModel;
@@ -1443,13 +1444,59 @@ public final class IrBuilder {
         // 布尔字段赋值 0/1 常量 → boolean 字面量(与 handleInvoke 的 boolean 参数折叠一致).
         // JVM 将 boolean 表示为其栈上的 int(ICONST_0/1),不重标类型会渲染成非法的 "this.e = 1".
         JavaType fieldType = ConstantPoolResolver.resolveFieldType(insn, cp);
+        phiTypes.expect(val, fieldType);
         if (fieldType != null && fieldType.kind() == TypeKind.BOOLEAN) {
             ConstantValue cv = unwrapConstant(val);
             if (cv != null && cv.value() instanceof Integer i) {
                 val = new ConstantValue(i != 0, JavaType.BOOLEAN);
             }
         }
-        instructions.add(IrInstruction.fieldStore(nextId(), obj, val, offset, blockId, fieldName));
+        var store = IrInstruction.fieldStore(nextId(), obj, val, offset, blockId, fieldName);
+        if (JavaType.BOOLEAN.equals(fieldType)) {
+            store.addAnnotation(SemanticAnnotation.of(SemanticTag.BOOLEAN_FIELD));
+        }
+        instructions.add(store);
+    }
+
+    // 还原 D8 访问桥, 无法核对目标或占位参数非 null 时保留原调用.
+    private boolean inlineAccess(String owner, String name, String descriptor, Deque<Value> stack,
+                                 List<IrInstruction> instructions, int offset, int blockId) {
+        ClassFileModel model = selfClass;
+        if (model == null || !owner.equals(model.internalName())) {
+            try {
+                var bytes = decompileContext == null ? null : decompileContext.loadClassBytes(owner);
+                if (bytes == null) {
+                    return false;
+                }
+                model = new ClassFileReader().read(owner, bytes);
+            } catch (java.io.IOException | RuntimeException ignored) {
+                return false;
+            }
+        }
+        for (var method : model.methods()) {
+            if (!name.equals(method.name()) || !descriptor.equals(method.descriptor())) {
+                continue;
+            }
+            var target = SyntheticAccess.target(model, method);
+            if (target == null) {
+                return false;
+            }
+            if ("<init>".equals(name)) {
+                if (stack.isEmpty() || !PhiTypes.isNull(stack.peek())) {
+                    return false;
+                }
+                stack.pop();
+            }
+            var op = Opcode.byCode(target.opcode());
+            var cp = model.constantPool();
+            switch (op) {
+                case GETFIELD -> handleFieldLoad(op, target, stack, instructions, cp, offset, blockId);
+                case PUTFIELD -> handleFieldStore(op, target, stack, instructions, cp, offset, blockId);
+                default -> handleInvoke(op, target, stack, instructions, cp, offset, blockId);
+            }
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -1504,6 +1551,12 @@ public final class IrBuilder {
             }
         }
 
+        // 直接在调用点解释已验证的访问指令, 仍使用调用点的偏移和基本块, 不借用桥内行号.
+        if (declaringClass != null && (SyntheticAccess.candidate(methodName, methodDesc)
+                || declaringClass.contains("$$ExternalSyntheticApiModelOutline"))
+                && inlineAccess(declaringClass, methodName, methodDesc, stack, instructions, offset, blockId)) {
+            return;
+        }
         // 按逆序弹出实参
         List<Value> args = new ArrayList<>();
         for (int a = 0; a < argCount && !stack.isEmpty(); a++) {
@@ -1633,9 +1686,19 @@ public final class IrBuilder {
         }
         IrInstruction inv = IrInstruction.invoke(nextId(), receiver, args, returnType,
                 offset, blockId, methodName);
+        if (op == Opcode.INVOKESPECIAL && !"<init>".equals(methodName) && selfClass != null
+                && declaringClass != null && declaringClass.equals(selfClass.superInternalName())
+                && receiver instanceof Variable v && "this".equals(v.name())) {
+            inv.addAnnotation(SemanticAnnotation.of(SemanticTag.SUPER_METHOD));
+        }
         if (boolArgs.length() > 0) {
             inv.addAnnotation(SemanticAnnotation.of(SemanticTag.BOOLEAN_ARGS,
                     SemanticAnnotation.KEY_BOOLEAN_ARGS, boolArgs.toString()));
+        }
+        if (paramTypes != null && args.stream().anyMatch(a -> JavaType.BOOLEAN.equals(a.type())
+                || a instanceof InstructionRef ref && ref.instruction().opcode() == IrOpcode.PHI
+                || a instanceof Variable && JavaType.INT.equals(a.type()))) {
+            inv.addAnnotation(SemanticAnnotation.of(SemanticTag.NUMERIC_ARGS, "types", paramTypes));
         }
         if (pendingGenericParams != null) {
             inv.setGenericParamTypes(pendingGenericParams);
@@ -2012,6 +2075,14 @@ public final class IrBuilder {
             // 双操作数弹出:先右后左(标准JVM语义)
             Value right = !stack.isEmpty() ? stack.pop() : new ConstantValue(0, JavaType.INT);
             Value left = !stack.isEmpty() ? stack.pop() : new ConstantValue(0, JavaType.INT);
+            if (op == Opcode.IF_ICMPEQ || op == Opcode.IF_ICMPNE) {
+                if (JavaType.BOOLEAN.equals(left.type())) {
+                    phiTypes.expect(right, JavaType.BOOLEAN);
+                }
+                if (JavaType.BOOLEAN.equals(right.type())) {
+                    phiTypes.expect(left, JavaType.BOOLEAN);
+                }
+            }
             instructions.add(new IrInstruction(nextId(), IrOpcode.CONDITION,
                     JavaType.INT, List.of(left, right), offset, blockId, op.code(), null));
         } else {

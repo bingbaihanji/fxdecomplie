@@ -256,7 +256,9 @@ public final class TypeReferenceUtil {
                         if (ClassNames.isAnonymousClassName(simple)) {
                             return; // 匿名类不导入
                         }
-                        dotted = dotted.replace('$', '.');
+                        if (!dotted.contains("$$ExternalSynthetic")) {
+                            dotted = dotted.replace('$', '.');
+                        }
                         imports.add(dotted);
                     }
                 }

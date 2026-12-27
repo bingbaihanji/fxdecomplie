@@ -74,7 +74,19 @@ public class SourceEmitter {
         // 类型体内部的行号(从 1 开始),写入头部后整体平移为最终源文件行号
         Map<Integer, Integer> bodyLineMapping = new HashMap<>();
         ExpressionEmitter exprs = new ExpressionEmitter(bodyW, unit.packageName(), unit.imports());
-        exprs.setInnerClassNames(unit.innerClassNames());
+        var names = new HashMap<>(unit.innerClassNames());
+        var localNames = new java.util.HashSet<String>();
+        unit.types().forEach(type -> collectTypeNames(type, localNames));
+        // 当本编译单元声明了同名嵌套类型时, 外部嵌套类必须用限定名.
+        for (String imp : unit.imports()) {
+            int dot = imp.lastIndexOf('.');
+            if (dot <= 0 || !localNames.contains(imp.substring(dot + 1))) {
+                continue;
+            }
+            String outer = imp.substring(imp.lastIndexOf('.', dot - 1) + 1, dot);
+            names.put(outer + "$" + imp.substring(dot + 1), imp);
+        }
+        exprs.setInnerClassNames(names);
 
         // 判断是否为接口类型
         boolean isInterface = !unit.types().isEmpty() && unit.types().getFirst().isInterface();
@@ -133,6 +145,16 @@ public class SourceEmitter {
                 : unit.types().getFirst().simpleName();
 
         return new SourceFile(className, w.toString(), lineMapping, bodyW.positions(headerLines));
+    }
+
+    // 收集声明名, 不依赖可能被 DEX 转换器省略的 InnerClasses 表.
+    private static void collectTypeNames(TypeDeclaration type, java.util.Set<String> names) {
+        names.add(type.simpleName());
+        for (var member : type.children()) {
+            if (member instanceof TypeDeclaration nested) {
+                collectTypeNames(nested, names);
+            }
+        }
     }
 
     /**

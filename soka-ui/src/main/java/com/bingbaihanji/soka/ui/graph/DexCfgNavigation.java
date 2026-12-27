@@ -160,15 +160,21 @@ public final class DexCfgNavigation {
             // 同一行可同时是普通指令的精确位置和其他跳转块的结构锚点.
             long exact = matches.stream().filter(block -> links.lineAt(block, javaRow)
                     .filter(CfgSourceMap.Line::exact).isPresent()).count();
-            status.setText(I18nUtil.getString("cfg.multiple", matches.size(), exact, matches.size() - exact));
+            long synthetic = matches.stream().filter(block -> links.lineAt(block, javaRow)
+                    .filter(line -> line.origin() == CfgSourceMap.Origin.SYNTHETIC).isPresent()).count();
+            status.setText(I18nUtil.getString("cfg.multiple", matches.size(), exact,
+                    matches.size() - exact - synthetic, synthetic));
         }
     }
 
-    // 明确区分引擎位置, 语法结构推断和没有源码位置三种情况.
+    // 合成位置与真实语句的结构推断分别展示.
     private void describe(Range range, int javaRow) {
         var position = links.lineAt(range, javaRow).or(() -> links.first(range));
-        status.setText(position.map(line -> I18nUtil.getString(
-                line.exact() ? "cfg.javaLine" : "cfg.estimated", line.row() + 1))
+        status.setText(position.map(line -> I18nUtil.getString(switch (line.origin()) {
+            case EXACT -> "cfg.javaLine";
+            case STRUCTURE -> "cfg.estimated";
+            case SYNTHETIC -> "cfg.synthetic";
+        }, line.row() + 1))
                 .orElseGet(() -> I18nUtil.getString("cfg.noJava")));
     }
 

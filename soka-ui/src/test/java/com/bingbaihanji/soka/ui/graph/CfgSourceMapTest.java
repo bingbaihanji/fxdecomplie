@@ -1,0 +1,105 @@
+package com.bingbaihanji.soka.ui.graph;
+
+import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
+import com.bingbaihanji.soka.bytecode.MethodFlow;
+import com.bingbaihanji.soka.service.navigation.JavaFlowSource;
+import com.bingbaihanji.soka.service.navigation.JavaSymbolResolver;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** 验证真实地址, 结构语句和无独立源码的跳板不会混淆. */
+class CfgSourceMapTest {
+    private static final MethodFlow FLOW = new MethodFlow("()V", List.of(
+            new MethodFlow.Instruction("goto", "goto :next", 0, -1),
+            new MethodFlow.Instruction("return-void", "return-void", 2, -1)),
+            Map.of(0, MethodFlow.jump(0, 1, false), 1, List.of()), List.of());
+    private static final String SOURCE = "void run() {\n    return;\n}";
+    private static final List<DexDecompiler.Position> POINTS = List.of(new DexDecompiler.Position("A", "run()V", 2, 1));
+    private final CfgSourceMap links = new CfgSourceMap(CfgAnalyzer.analyzeDex("A", "run", FLOW));
+
+    @Test
+    void staleAndAmbiguousOffsetsAreIgnored() {
+        for (var flow : List.of(new MethodFlow("()V", List.of(), Map.of(), List.of()),
+                new MethodFlow("(I)V", FLOW.instructions(), FLOW.transfers(), List.of()),
+                new MethodFlow("()V", List.of(FLOW.instructions().getLast(), FLOW.instructions().getLast()),
+                        FLOW.transfers(), List.of()))) {
+            links.addPositions(flow, "A", "run()V", SOURCE, SOURCE, POINTS);
+        }
+        links.addPositions(FLOW, "A", "run()V", SOURCE.replace("return;", "call();"), SOURCE, POINTS);
+        links.addPositions(FLOW, "B", "run()V", SOURCE, SOURCE, POINTS);
+        assertTrue(links.atRow(1).isEmpty());
+    }
+
+    @Test
+    void jumpDoesNotBorrowExactOrigin() {
+        links.addPositions(FLOW, "A", "run()V", "/* FXD: note */\n" + SOURCE, SOURCE, POINTS);
+        links.addStructure(FLOW, new JavaFlowSource(null, List.of()));
+        var jump = links.atInstruction(0).getFirst();
+        var exit = links.atInstruction(1).getFirst();
+        assertEquals(List.of(jump, exit), links.atRow(2));
+        assertEquals(CfgSourceMap.Origin.SYNTHETIC, links.first(jump).orElseThrow().origin());
+        assertEquals(new CfgSourceMap.Line(2, true), links.first(exit).orElseThrow());
+        assertTrue(links.atInstruction(2).isEmpty());
+    }
+
+    @Test
+    void singleBooleanReturnKeepsValueBlocksSeparateFromTrampoline() {
+        var map = booleanReturn("v0", 17, 5, "iget-boolean");
+        assertEquals(5, map.atRow(1).size());
+        assertTrue(map.first(map.atInstruction(0).getFirst()).orElseThrow().exact());
+        assertEquals(CfgSourceMap.Origin.SYNTHETIC, map.first(map.atInstruction(2).getFirst()).orElseThrow().origin());
+        for (int i : List.of(3, 5, 6)) {
+            assertEquals(new CfgSourceMap.Line(1, false), map.first(map.atInstruction(i).getFirst()).orElseThrow());
+        }
+    }
+
+    @Test
+    void unrelatedValuesAndUnsafeBooleanBranchesDoNotInheritReturnRow() {
+        for (var map : List.of(booleanReturn("v1", 17, 5, "iget-boolean"),
+                booleanReturn("v0", 18, 5, "iget-boolean"), booleanReturn("v0", 17, 0, "iget-boolean"),
+                booleanReturn("v0", 17, 5, "invoke-static"))) {
+            assertTrue(map.first(map.atInstruction(6).getFirst()).isEmpty());
+        }
+    }
+
+    private static CfgSourceMap booleanReturn(String register, int line, int jumpIndex, String read) {
+        var flow = new MethodFlow("()Z", List.of(
+                new MethodFlow.Instruction(read, read + " v0, p0, LA;->flag:Z", 0, 17),
+                new MethodFlow.Instruction("if-eqz", "if-eqz v0, :zero", 2, 17),
+                new MethodFlow.Instruction("goto", "goto :one", 4, 17),
+                new MethodFlow.Instruction("const/4", "const/4 v0, 0", 5, 17),
+                new MethodFlow.Instruction("goto", "goto :exit", 6, 17),
+                new MethodFlow.Instruction("const/4", "const/4 " + register + ", 1", 7, line),
+                new MethodFlow.Instruction("return", "return v0", 8, 17)),
+                Map.of(1, MethodFlow.jump(1, 3, true), 2, MethodFlow.jump(2, jumpIndex, false),
+                        4, MethodFlow.jump(4, 6, false), 6, List.of()), List.of());
+        var map = new CfgSourceMap(CfgAnalyzer.analyzeDex("A", "test", flow));
+        String source = "boolean test() {\n    return flag;\n}";
+        map.addPositions(flow, "A", "test()Z", source, source, List.of(new DexDecompiler.Position("A", "test()Z", 0, 1)));
+        var target = new JavaSymbolResolver.Target(new JavaSymbolResolver.Symbol("A", "test", "()Z"),
+                new JavaSymbolResolver.Declaration(1, 0, 0, source.length(), 3), false);
+        map.addStructure(flow, new JavaFlowSource(target,
+                List.of(new JavaFlowSource.Point(JavaFlowSource.Kind.RETURN, 1, null, -1))));
+        return map;
+    }
+
+    @Test
+    void implicitExitAndExplicitReturnHaveDifferentOrigins() {
+        var target = new JavaSymbolResolver.Target(new JavaSymbolResolver.Symbol("A", "run", "()V"),
+                new JavaSymbolResolver.Declaration(1, 0, 0, SOURCE.length(), 3), false);
+        var exit = links.atInstruction(1).getFirst();
+        links.addStructure(FLOW, new JavaFlowSource(target, List.of()));
+        assertEquals(CfgSourceMap.Origin.SYNTHETIC, links.lineAt(exit, 2).orElseThrow().origin());
+        var explicit = new CfgSourceMap(CfgAnalyzer.analyzeDex("A", "run", FLOW));
+        explicit.addStructure(FLOW, new JavaFlowSource(target,
+                List.of(new JavaFlowSource.Point(JavaFlowSource.Kind.RETURN, 1, null, -1))));
+        assertEquals(CfgSourceMap.Origin.STRUCTURE, explicit.lineAt(exit, 1).orElseThrow().origin());
+        explicit.addPositions(FLOW, "A", "run()V", SOURCE, SOURCE, POINTS);
+        assertTrue(explicit.first(exit).orElseThrow().exact());
+    }
+}

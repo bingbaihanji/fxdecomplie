@@ -811,8 +811,7 @@ public final class TryTranslator {
         for (int i = 0; i <= internal.length(); i++) {
             if (i == internal.length() || internal.charAt(i) == '|') {
                 String part = internal.substring(start, i);
-                int slash = part.lastIndexOf('/');
-                String shortName = slash >= 0 ? part.substring(slash + 1) : part;
+                String shortName = com.bingbaihanji.bdec.ast.TypeReferenceUtil.nestedSimpleName(part);
                 if (sb.length() > 0) {
                     sb.append(" | ");
                 }

@@ -160,6 +160,10 @@ public final class TypeNameRenderer {
             return dotted.substring("java.lang.".length());
         }
 
+        // import Outer.Inner 引入的是 Inner, 不是 Outer. 仅当该嵌套名确实导入时缩写.
+        if (rawSimple.contains("$") && importedFqns != null && importedFqns.contains(dotted.replace('$', '.'))) {
+            return rawSimple.substring(rawSimple.lastIndexOf('$') + 1);
+        }
         String simple = rawSimple.replace('$', '.');
 
         // 同包类型无需导入

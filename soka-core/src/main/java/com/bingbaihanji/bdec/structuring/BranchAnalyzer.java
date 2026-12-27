@@ -92,6 +92,13 @@ public final class BranchAnalyzer {
                 follow = falseTarget;
             }
 
+            if (follow == graph.exitBlock() && IfTranslator.sharedCatchJump(trueTarget, graph)
+                    && isTerminalBranch(falseTarget, trueTarget, block, graph)) {
+                follow = trueTarget;
+            } else if (follow == graph.exitBlock() && IfTranslator.sharedCatchJump(falseTarget, graph)
+                    && isTerminalBranch(trueTarget, falseTarget, block, graph)) {
+                follow = falseTarget;
+            }
             Set<BasicBlock> thenBlocks, elseBlocks;
             boolean negateCondition = false;
 

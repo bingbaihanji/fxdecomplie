@@ -61,8 +61,17 @@ public final class ForLoopRecognizer {
                 // 否则如 while(j<n){ s += j++; } 的 s += j++ 会被误当 for 增量
                 // 并被 removeIncrement 误删(isIncrementExpr 只判增量形态不判目标).
                 if (init != null && incr != null
-                        && !sameTargetVariable(init, incr)) {
+                        && (!sameTargetVariable(init, incr) || resetsBeforeContinue(body, targetVariable(incr)))) {
                     incr = null;
+                }
+                // 循环体内声明的临时量在更新子句不可见. 普通拷贝也不能在 continue 时额外执行.
+                if (incr instanceof AssignExpr assign && assign.compoundOp() == null
+                        && assign.value() instanceof VarExpr) {
+                    incr = null;
+                }
+                if (incr == null) {
+                    result.add(s);
+                    continue;
                 }
                 Statement cleanBody = removeIncrement(body, incr);
 
@@ -71,6 +80,7 @@ public final class ForLoopRecognizer {
                     // for 的 init 只能表达 i = 0 赋值),否则 i 未声明.
                     if (s instanceof com.bingbaihanji.bdec.ast.stmt.VariableDeclaration) {
                         result.add(s);
+                        init = null;
                     }
                     // 创建for循环: for(init; cond; incr) { cleanBody }
                     LoopStatement forLoop = new LoopStatement(
@@ -137,8 +147,29 @@ public final class ForLoopRecognizer {
             return containsContinue(ifs.thenBranch())
                     || (ifs.elseBranch() != null && containsContinue(ifs.elseBranch()));
         }
-        if (s instanceof LoopStatement loop) {
-            return containsContinue(loop.body());
+        // 内层循环的 continue 不属于当前循环.
+        return false;
+    }
+
+    // 部分回边显式复位计数器后直接回到测试, 不能再经过 for 更新子句.
+    private boolean resetsBeforeContinue(Statement s, String counter) {
+        if (s instanceof IfStatement branch) {
+            return resetsBeforeContinue(branch.thenBranch(), counter)
+                    || resetsBeforeContinue(branch.elseBranch(), counter);
+        }
+        if (s instanceof BlockStatement block) {
+            Statement previous = null;
+            for (var child : block.statements()) {
+                if (child instanceof com.bingbaihanji.bdec.ast.stmt.ContinueStatement
+                        && previous instanceof ExpressionStatement expr
+                        && expr.expression() instanceof AssignExpr assign && counter.equals(targetVariable(assign))) {
+                    return true;
+                }
+                if (resetsBeforeContinue(child, counter)) {
+                    return true;
+                }
+                previous = child;
+            }
         }
         return false;
     }

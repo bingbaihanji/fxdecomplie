@@ -508,7 +508,7 @@ final class StatementUtils {
      *  而不是 {@code if(flag != 0)}——后者对布尔表达式会产生类型不匹配错误. */
     static boolean isBooleanValue(Value v) {
         if (v instanceof Variable var) {
-            return var.type().kind() == TypeKind.BOOLEAN;
+            return var.type().kind() == TypeKind.BOOLEAN || JavaType.BOOLEAN.equals(var.genericType());
         }
         if (v instanceof InstructionRef ref) {
             IrInstruction def = ref.instruction();

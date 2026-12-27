@@ -5,6 +5,7 @@ import com.bingbaihanji.bdec.ast.expr.AssignExpr;
 import com.bingbaihanji.bdec.ast.expr.BinExpr;
 import com.bingbaihanji.bdec.ast.expr.BinaryOperator;
 import com.bingbaihanji.bdec.ast.expr.CastExpr;
+import com.bingbaihanji.bdec.ast.expr.CondExpr;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.FieldAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.InstanceOfExpr;
@@ -47,6 +48,25 @@ public final class ExprTranslator {
 
     /** 归约器回调(BlockReducer 实现). */
     private final ReducerOps ops;
+
+    // 同一个 DEX 寄存器可能同时用作计数值和布尔标志, 仅在布尔消费点转换.
+    private Expression booleanSource(Expression expression, Value value) {
+        if (expression instanceof VarExpr && value instanceof Variable v && JavaType.INT.equals(v.type())
+                && !StatementUtils.isBooleanValue(v) && !ops.isVarInBooleanContext(v)) {
+            return new BinExpr(BinaryOperator.NE, expression, new LitExpr(0, JavaType.INT));
+        }
+        return ExprCleanup.coerceBooleanLiterals(expression);
+    }
+
+    // JVM 和 DEX 共用整数栈/寄存器, Java 源码必须显式转换, 保留窄类型重载选择.
+    private static Expression numericBoolean(Expression value, JavaType target) {
+        var number = new CondExpr(value, new LitExpr(1, JavaType.INT), new LitExpr(0, JavaType.INT));
+        return switch (target.kind()) {
+            case INT -> number;
+            case BYTE, SHORT, CHAR -> new CastExpr(target, number);
+            default -> value;
+        };
+    }
 
     // 以条件指令和操作数序号为键, 不按变量名匹配其他语句中的读操作.
     private final Map<Integer, Map<Integer, Update>> conditionUpdates = new HashMap<>();
@@ -229,7 +249,7 @@ public final class ExprTranslator {
                         if (declType.kind() == TypeKind.BOOLEAN) {
                             // 布尔上下文中 int 0/1(含三元分支)转布尔字面量,
                             // 否则 "boolean x = 0" / "cond ? 0 : 1" 无法编译.
-                            rhs = ExprCleanup.coerceBooleanLiterals(rhs);
+                            rhs = booleanSource(rhs, source);
                         }
                         // 泛型声明强转:声明类型为类型变量/泛型而被存值是通配符
                         // 或擦除 Object 时插入 (V)(如 V newValue = function.apply(...)
@@ -353,7 +373,7 @@ public final class ExprTranslator {
                     rhs = ExprCleanup.markTargetDiamond(rhs, lt);
                     if (lt != null && (lt.kind() == TypeKind.BOOLEAN
                                 || lt.kind() == TypeKind.INT && ops.isVarInBooleanContext(tv))) {
-                        rhs = ExprCleanup.coerceBooleanLiterals(rhs);
+                        rhs = booleanSource(rhs, source);
                     }
                 }
                 // 复合赋值检测:x = x OP y → x OP= y
@@ -404,7 +424,8 @@ public final class ExprTranslator {
                             // 内部类/内部枚举(如 EnumSwitchCheck$Color 的静态字段 RED):
                             // 源码中用其简单名引用(Color.RED),不能保留 $ 二进名.
                             int lastDollar = nestedSeparator(simple);
-                            obj = new VarExpr(lastDollar >= 0
+                            obj = new VarExpr(lastDollar >= 0 && lastDollar + 1 < simple.length()
+                                    && Character.isJavaIdentifierStart(simple.charAt(lastDollar + 1))
                                     ? simple.substring(lastDollar + 1) : simple);
                         }
                     }
@@ -443,6 +464,9 @@ public final class ExprTranslator {
                     lhs = new FieldAccessExpr(null, fName);
                 }
                 Expression rhs = val != null ? ops.valueToExpr(val) : new VarExpr("varUnresolved");
+                if (insn.hasTag(SemanticTag.BOOLEAN_FIELD)) {
+                    rhs = ExprCleanup.coerceBooleanLiterals(rhs);
+                }
                 // 字段存储同样应用复合赋值和自增/自减检测
                 BinaryOperator compoundOp = ExprCleanup.detectCompoundOp(lhs, rhs);
                 Expression assignRhs = rhs;
@@ -564,6 +588,13 @@ public final class ExprTranslator {
                     // 常规条件(无 COMPARE 合并)
                     Expression left = conditionOperand(insn, 0);
                     Expression right = conditionOperand(insn, 1);
+                    if (cmpOp == BinaryOperator.EQ || cmpOp == BinaryOperator.NE) {
+                        if (leftIsBool && right instanceof CondExpr) {
+                            right = ExprCleanup.coerceBooleanLiterals(right);
+                        } else if (rightIsBool && left instanceof CondExpr) {
+                            left = ExprCleanup.coerceBooleanLiterals(left);
+                        }
+                    }
                     yield new BinExpr(cmpOp != null ? cmpOp : BinaryOperator.EQ, left, right);
                 }
                 yield new VarExpr("/* condition */");
@@ -652,7 +683,8 @@ public final class ExprTranslator {
                 } else if (!insn.operands().isEmpty()) {
                     // 普通调用:第一个操作数是接收者 → 转为 target 表达式
                     Value firstOp = insn.operands().getFirst();
-                    target = ops.valueToExpr(firstOp);
+                    target = insn.hasTag(com.bingbaihanji.bdec.semantic.SemanticTag.SUPER_METHOD)
+                            ? new VarExpr("super") : ops.valueToExpr(firstOp);
                     argStart = 1;
                 } else {
                     // 无注解的静态调用——无目标
@@ -690,7 +722,17 @@ public final class ExprTranslator {
                     Expression arg = ops.valueToExpr(insn.operands().get(i));
                     int paramIdx = i - argStart;
                     if (boolArgIdx.contains(paramIdx)) {
-                        arg = ExprCleanup.coerceBooleanLiterals(arg);
+                        arg = booleanSource(arg, insn.operands().get(i));
+                    } else if (insn.hasTag(SemanticTag.NUMERIC_ARGS)
+                            && insn.getAnnotation(SemanticTag.NUMERIC_ARGS).get("types", null) instanceof JavaType[] types
+                            && paramIdx < types.length) {
+                        var expected = types[paramIdx];
+                        if (JavaType.BOOLEAN.equals(insn.operands().get(i).type())) {
+                            arg = numericBoolean(arg, expected);
+                        } else if (arg instanceof CondExpr && (expected.kind() == TypeKind.BYTE
+                                || expected.kind() == TypeKind.SHORT || expected.kind() == TypeKind.CHAR)) {
+                            arg = new CastExpr(expected, arg);
+                        }
                     }
                     // 泛型参数强转:自类方法泛型参数为类型变量而实参被擦除为
                     // Object 时插入 (K)/(V)(如 readObject 的 put(key, value)
@@ -818,6 +860,9 @@ public final class ExprTranslator {
                         ? ops.valueToExpr(insn.operands().get(0)) : new VarExpr("arr");
                 Expression idx = insn.operands().size() > 1
                         ? ops.valueToExpr(insn.operands().get(1)) : new VarExpr("i");
+                if (insn.operands().size() > 1 && StatementUtils.isBooleanValue(insn.operands().get(1))) {
+                    idx = numericBoolean(idx, JavaType.INT);
+                }
                 yield new ArrayAccessExpr(arr, idx);
             }
             // 数组元素存储:a[i] = v

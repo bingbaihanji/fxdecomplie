@@ -141,7 +141,7 @@ public class RecordPatternRewriter extends AstTransformer implements RewriteRule
                 }
             }
         }
-        // 无字节码可校验时(单类上下文/无加载器)保持原匹配行为.
+        // 缺少伴随类的情况下仍允许匹配无参组件读取序列.
         return true;
     }
 
@@ -580,7 +580,7 @@ public class RecordPatternRewriter extends AstTransformer implements RewriteRule
 
     /** 检查表达式是否为 castVar.comp() 形式的调用 */
     private String tryMatchComponentCall(Expression e, String castVarName) {
-        if (!(e instanceof InvocationExpr inv)) {
+        if (!(e instanceof InvocationExpr inv) || !inv.arguments().isEmpty()) {
             return null;
         }
         if (!(inv.target() instanceof VarExpr target)) {

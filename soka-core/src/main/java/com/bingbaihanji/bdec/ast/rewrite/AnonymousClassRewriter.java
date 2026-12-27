@@ -4,6 +4,7 @@ import com.bingbaihanji.bdec.DecompileContext;
 import com.bingbaihanji.bdec.ast.AstNode;
 import com.bingbaihanji.bdec.ast.CompilationUnit;
 import com.bingbaihanji.bdec.ast.TypeDeclaration;
+import com.bingbaihanji.bdec.ast.expr.AssignExpr;
 import com.bingbaihanji.bdec.ast.expr.CastExpr;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.FieldAccessExpr;
@@ -157,6 +158,7 @@ public class AnonymousClassRewriter implements RewriteRule {
                     continue; // 移除独立匿名类声明(已内联到实例化处)
                 }
                 members.add(rewriteType(nested, anonTypes));
+                currentEnclosingName = td.simpleName();
             } else if (m instanceof MethodDeclaration md && md.body() != null) {
                 members.add(withBody(md, rewriteMethodBody(md.body(), anonTypes)));
             } else if (m instanceof FieldDeclaration fd && fd.initializer() != null) {
@@ -254,6 +256,10 @@ public class AnonymousClassRewriter implements RewriteRule {
     /** 匿名类构造器是否含外围 this 合成参数(首个参数名为 this$X). */
     private boolean hasThisParam(TypeDeclaration anon) {
         for (AstNode m : anon.children()) {
+            // DEX 转换后构造参数可能只有 param0, 合成字段仍然保留外围类型.
+            if (m instanceof FieldDeclaration fd && fd.name().startsWith("this$")) {
+                return true;
+            }
             if (m instanceof MethodDeclaration md && anon.simpleName().equals(md.name())) {
                 String[] names = md.parameterNames();
                 if (names != null && names.length > 0 && names[0] != null
@@ -271,6 +277,27 @@ public class AnonymousClassRewriter implements RewriteRule {
         for (AstNode m : anon.children()) {
             if (m instanceof FieldDeclaration fd && fd.name().startsWith("val$")) {
                 fields.add(fd);
+            }
+        }
+        // DEX 字段表按名称排序, 与捕获顺序无关. 按构造器实际赋值的参数索引匹配.
+        if (fields.size() > 1) {
+            for (var member : anon.children()) {
+                if (!(member instanceof MethodDeclaration md) || !anon.simpleName().equals(md.name())
+                        || !(md.body() instanceof BlockStatement body)) {
+                    continue;
+                }
+                var positions = new HashMap<String, Integer>();
+                var names = java.util.Arrays.asList(md.parameterNames());
+                for (var statement : body.statements()) {
+                    if (statement instanceof com.bingbaihanji.bdec.ast.stmt.ExpressionStatement es
+                            && es.expression() instanceof AssignExpr assign && assign.target() instanceof FieldAccessExpr f
+                            && assign.value() instanceof VarExpr v && names.contains(v.name())) {
+                        positions.put(f.fieldName(), names.indexOf(v.name()));
+                    }
+                }
+                if (fields.stream().allMatch(f -> positions.containsKey(f.name()))) {
+                    fields.sort(java.util.Comparator.comparingInt(f -> positions.get(f.name())));
+                }
             }
         }
         return fields;
@@ -323,6 +350,12 @@ public class AnonymousClassRewriter implements RewriteRule {
         protected Expression transformFieldAccess(FieldAccessExpr e) {
             // this$0.field → field(隐式外围字段访问)
             if (e.target() instanceof VarExpr tv && tv.name().startsWith("this$")) {
+                if (e.fieldName().startsWith("this$") && !enclosingName.isEmpty()) {
+                    return new VarExpr(enclosingName + ".this");
+                }
+                if (e.fieldName().startsWith("val$")) {
+                    return new VarExpr(stripVal(e.fieldName()));
+                }
                 return new FieldAccessExpr(null, e.fieldName());
             }
             // val$x(显式 this.val$x 或隐式) → x(原局部变量)
@@ -437,6 +470,13 @@ public class AnonymousClassRewriter implements RewriteRule {
                     Math.min(syntheticCount, rawArgs.size()), rawArgs.size()));
 
             // 类体:方法与字段声明(排除构造器与合成字段),并重写外围/捕获引用
+            // 只递归内联当前匿名类内部声明的匿名类, 自引用和相互引用不参与展开.
+            var nested = new HashMap<String, TypeDeclaration>();
+            anonTypes.forEach((key, type) -> {
+                if (key.startsWith(anon.simpleName() + "$")) {
+                    nested.put(key, type);
+                }
+            });
             OuterRefRewriter ref = new OuterRefRewriter(currentEnclosingName);
             List<AstNode> body = new ArrayList<>();
             for (AstNode m : anon.children()) {
@@ -444,6 +484,9 @@ public class AnonymousClassRewriter implements RewriteRule {
                         && !md.name().equals(anon.simpleName())) {
                     Statement newBody = md.body() != null
                             ? ref.transformMethodBody(md.body()) : null;
+                    if (newBody != null && !nested.isEmpty()) {
+                        newBody = rewriteMethodBody(newBody, nested);
+                    }
                     body.add(withBody(md, newBody));
                 } else if (m instanceof FieldDeclaration fd
                         && !fd.name().startsWith("this$")

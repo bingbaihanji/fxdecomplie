@@ -285,6 +285,10 @@ final class RegionTranslator {
             if (!region.containsAll(tci.tryBlocks()) || !region.contains(tci.handlerBlock())) {
                 continue;
             }
+            // 处理器正常路径本身回到保护入口时, 这是重试边, 不能再次递归展开同一处理器.
+            if (TryRegionAnalyzer.handlerRegion(tci, ir).contains(cur)) {
+                continue;
+            }
             BasicBlock entry = null;
             for (BasicBlock b : tci.tryBlocks()) {
                 if (entry == null || b.startOffset() < entry.startOffset()) {

@@ -20,6 +20,9 @@ public enum SemanticTag {
     /** 对父类的构造函数委托:{@code super(...)} */
     SUPER_CONSTRUCTOR,
 
+    /** 对直接父类的非虚方法调用, 与普通 this 调用区分. */
+    SUPER_METHOD,
+
     /** 已被移除的 {@code Objects.requireNonNull} 或 {@code getClass()} 空检查调用 */
     NULL_CHECK_REMOVED,
 
@@ -44,6 +47,12 @@ public enum SemanticTag {
 
     /** 方法调用的 boolean 参数下标列表(逗号分隔,字符串),供实参布尔字面量转换 */
     BOOLEAN_ARGS,
+
+    /** DEX 将 boolean 的 0/1 直接用于整数实参时保留目标描述符. */
+    NUMERIC_ARGS,
+
+    /** 对 boolean 字段存储的栈 PHI 仍然携带原始字段类型. */
+    BOOLEAN_FIELD,
 
     /** 由局部 SSA 证明与正常路径结果等值的异常保存槽副本. */
     SAVED_COPY,

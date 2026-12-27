@@ -50,12 +50,15 @@ final class ConstructionMerger {
         Set<Integer> initToSkip = new HashSet<>();
         // 转换器可能将未初始化对象暂存在局部槽后再跨保护区调用无参构造器.
         Map<Variable, IrInstruction> allocations = new HashMap<>();
+        Map<Variable, IrInstruction> stores = new HashMap<>();
+        Map<Integer, IrInstruction> deferred = new HashMap<>();
         for (IrInstruction insn : allInsns) {
             if (insn.opcode() == IrOpcode.STORE && insn.operands().size() == 2
                     && insn.operands().getFirst() instanceof Variable target
                     && insn.operands().getLast() instanceof InstructionRef ref
                     && ref.instruction().opcode() == IrOpcode.NEW) {
                 allocations.put(target, ref.instruction());
+                stores.put(target, insn);
             }
             if (insn.opcode() == IrOpcode.INVOKE
                     && insn.hasTag(SemanticTag.CONSTRUCTOR_DELEGATION)
@@ -66,16 +69,50 @@ final class ConstructionMerger {
                         && ref.instruction().opcode() == IrOpcode.NEW) {
                     newToInit.computeIfAbsent(ref.instruction().id(), k -> new ArrayList<>()).add(insn);
                     initToSkip.add(insn.id());
-                } else if (insn.operands().size() == 1 && insn.operands().getFirst() instanceof Variable receiver) {
+                } else if (!insn.operands().isEmpty() && insn.operands().getFirst() instanceof Variable receiver) {
                     var allocation = allocations.get(receiver);
-                    if (allocation != null && onlyCopiesBetween(allocation, insn, ir)) {
+                    if (allocation != null && insn.operands().size() > 1
+                            && canDefer(stores.get(receiver), insn, ir, receiver)) {
+                        // 构造实参可能有前置调用和局部赋值. 声明在实际初始化点发射, 不提前求值.
+                        newToInit.put(allocation.id(), List.of(insn));
+                        deferred.put(insn.id(), stores.get(receiver));
+                    } else if (allocation != null && insn.operands().size() == 1 && onlyCopiesBetween(allocation, insn, ir)) {
                         newToInit.computeIfAbsent(allocation.id(), k -> new ArrayList<>()).add(insn);
                         initToSkip.add(insn.id());
                     }
                 }
             }
         }
-        return new MergeResult(newToInit, initToSkip);
+        return new MergeResult(newToInit, initToSkip, deferred);
+    }
+
+    // 必须是无分支, 无别名的唯一初始化路径. 允许 DEX 将同一路径按异常表拆块.
+    private static boolean canDefer(IrInstruction store, IrInstruction init, LinearIr ir, Variable receiver) {
+        int start = store.sourceOffset();
+        int end = init.sourceOffset();
+        if (start >= end || init.operands().subList(1, init.operands().size()).contains(receiver)) {
+            return false;
+        }
+        var graph = ir.controlFlowGraph();
+        for (var block : graph.blocks()) {
+            if (block.endOffset() < start || block.startOffset() > end) {
+                continue;
+            }
+            if (block.startOffset() > start && graph.incomingOf(block).size() != 1
+                    || block.endOffset() < end && graph.outgoingOf(block).stream().anyMatch(e -> switch (e.kind()) {
+                        case EXCEPTION, FALL_THROUGH -> false;
+                        default -> true;
+                    })) {
+                return false;
+            }
+            for (var i : ir.instructionsOf(block)) {
+                if (i.sourceOffset() > start && i.sourceOffset() < end && i.opcode() != IrOpcode.LOAD
+                        && i.operands().contains(receiver)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     // 不将构造移过其他调用或控制流分支.
@@ -110,5 +147,5 @@ final class ConstructionMerger {
 
     /** 合并结果:NEW 指令 ID → 对应 {@code <init>} 调用列表,及需跳过的 INVOKE ID. */
     record MergeResult(Map<Integer, List<IrInstruction>> newToInit,
-                       Set<Integer> initToSkip) {}
+                       Set<Integer> initToSkip, Map<Integer, IrInstruction> deferred) {}
 }

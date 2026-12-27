@@ -8,6 +8,11 @@ import com.bingbaihanji.bdec.ast.AstNode;
 import com.bingbaihanji.bdec.ast.CompilationUnit;
 import com.bingbaihanji.bdec.ast.TypeDeclaration;
 import com.bingbaihanji.bdec.ast.expr.ArrayAccessExpr;
+import com.bingbaihanji.bdec.ast.expr.AssignExpr;
+import com.bingbaihanji.bdec.ast.stmt.BreakStatement;
+import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
+import com.bingbaihanji.bdec.ast.stmt.VariableDeclaration;
+import com.bingbaihanji.bdec.type.JavaType;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.FieldAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.InvocationExpr;
@@ -177,6 +182,9 @@ public class EnumSwitchRewriter implements RewriteRule {
         if (s instanceof BlockStatement bs) {
             List<Statement> newStmts = new ArrayList<>();
             for (Statement st : bs.statements()) {
+                if (st instanceof VariableDeclaration vd && expandMappedValue(vd, context, newStmts)) {
+                    continue;
+                }
                 newStmts.add(rewriteStatement(st, switchMapFieldNames, context));
             }
             return new BlockStatement(newStmts);
@@ -210,6 +218,50 @@ public class EnumSwitchRewriter implements RewriteRule {
             return rewriteSwitch(sw, switchMapFieldNames, context);
         }
         return s;
+    }
+
+    // D8 可将 switch 降为对临时整数的多次比较. 只读取实际持有类的单一映射表,
+    // 不假定整数等于 ordinal + 1, 也不重复求值枚举表达式.
+    private boolean expandMappedValue(VariableDeclaration vd, DecompileContext context, List<Statement> result) {
+        if (!(vd.initializer() instanceof ArrayAccessExpr array) || !(array.array() instanceof FieldAccessExpr field)
+                || !(field.target() instanceof VarExpr owner) || !isSwitchMapFieldName(field.fieldName())
+                || context == null || context.classFile() == null || !JavaType.INT.equals(vd.type())) {
+            return false;
+        }
+        Expression selector = tryRewriteDiscriminant(array, Set.of());
+        String outer = context.classFile().internalName();
+        String holder = outer.substring(0, outer.lastIndexOf('/') + 1) + owner.name();
+        if (selector == array || !holder.startsWith(outer + "$") || !owner.name().matches(".*\\$[0-9]+")) {
+            return false;
+        }
+        byte[] bytes = context.loadClassBytes(holder);
+        if (bytes == null) {
+            return false;
+        }
+        var labels = new java.util.LinkedHashMap<Integer, String>();
+        try {
+            var model = new ClassFileReader().read(holder, bytes);
+            if (model.fields().size() != 1 || !field.fieldName().equals(model.fields().getFirst().name())
+                    || model.methods().size() != 1 || !"<clinit>".equals(model.methods().getFirst().name())) {
+                return false;
+            }
+            parseSwitchMapClinit(model, resolveEnumInternalName(field.fieldName(), context), field.fieldName(), labels);
+            long writes = model.methods().getFirst().instructions().stream().filter(i -> i.opcode() == 0x4f).count();
+            if (labels.isEmpty() || labels.size() != writes || new HashSet<>(labels.values()).size() != writes) {
+                return false;
+            }
+        } catch (Exception invalidHolder) {
+            return false;
+        }
+        var cases = new ArrayList<SwitchStatement.CaseGroup>();
+        labels.forEach((key, name) -> {
+            var assign = new AssignExpr(new VarExpr(vd.name()), new LitExpr(key, JavaType.INT));
+            cases.add(new SwitchStatement.CaseGroup(List.of(new VarExpr(name)),
+                    List.of(new ExpressionStatement(assign), new BreakStatement()), false));
+        });
+        result.add(new VariableDeclaration(vd.type(), vd.name(), new LitExpr(0, JavaType.INT), vd.typeAnnotations()));
+        result.add(vd.derived(new SwitchStatement(selector, cases)));
+        return true;
     }
 
     /**
