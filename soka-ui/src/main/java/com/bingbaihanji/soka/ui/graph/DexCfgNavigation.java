@@ -1,5 +1,6 @@
 package com.bingbaihanji.soka.ui.graph;
 
+import com.bingbaihanji.soka.decompiler.BdecDecompiler.MethodPreview;
 import com.bingbaihanji.soka.ui.code.CodeContentDeck;
 import com.bingbaihanji.soka.ui.code.CodeViewContext;
 import com.bingbaihanji.soka.ui.code.CodeViewPanel;
@@ -91,6 +92,11 @@ public final class DexCfgNavigation {
         } else if (!fromSmali && panel.sourceRevision() == revision) {
             reveal(links.atRow(row), row);
         }
+    }
+
+    /** 片段反查与编辑器使用同一个选块状态, 不把片段行号传给整类定位. */
+    public void installPreview(MethodPreview preview) {
+        dialog.installPreview(graph, preview, matches -> reveal(matches, -1));
     }
 
     // 关闭窗口后不允许编辑器的事件处理器继续保留图形和指令快照.

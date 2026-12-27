@@ -2,6 +2,7 @@ package com.bingbaihanji.soka.ui.graph;
 
 import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
 import com.bingbaihanji.soka.bytecode.MethodFlow;
+import com.bingbaihanji.soka.decompiler.BdecDecompiler;
 import com.bingbaihanji.soka.service.navigation.JavaFlowSource;
 import com.bingbaihanji.soka.service.navigation.JavaSymbolResolver;
 import org.junit.jupiter.api.Test;
@@ -21,6 +22,22 @@ class CfgSourceMapTest {
     private static final String SOURCE = "void run() {\n    return;\n}";
     private static final List<DexDecompiler.Position> POINTS = List.of(new DexDecompiler.Position("A", "run()V", 2, 1));
     private final CfgSourceMap links = new CfgSourceMap(CfgAnalyzer.analyzeDex("A", "run", FLOW));
+
+    @Test
+    void nativePreviewUsesCodeUnitsNotInstructionOrdinals() throws Exception {
+        try (var in = getClass().getResourceAsStream("/dex/Tiny.dex")) {
+            byte[] bytes = in.readAllBytes();
+            var flow = CfgAnalyzer.dexMethod(bytes, "Tiny", "calc", "(II)I");
+            assertEquals(List.of(0, 1, 3), flow.instructions().stream().map(MethodFlow.Instruction::dexOffset).toList());
+            var preview = BdecDecompiler.preview(bytes, "Tiny", "calc", flow).orElseThrow();
+            assertEquals(List.of(1, 2, 3), preview.rows());
+            assertTrue(preview.lines().get(3).strip().startsWith("return "));
+            var wrong = new MethodFlow(flow.descriptor(), flow.instructions().reversed(), Map.of(), List.of());
+            assertTrue(BdecDecompiler.preview(bytes, "Tiny", "calc", wrong).isEmpty());
+            var handler = CfgAnalyzer.dexMethod(bytes, "Tiny", "fail", "(I)I");
+            assertTrue(BdecDecompiler.preview(bytes, "Tiny", "fail", handler).isEmpty());
+        }
+    }
 
     @Test
     void staleAndAmbiguousOffsetsAreIgnored() {

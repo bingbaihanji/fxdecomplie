@@ -1,0 +1,274 @@
+package com.bingbaihanji.bdec.dex;
+
+import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
+import java.nio.BufferUnderflowException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Optional;
+
+/** 从单个标准小端 DEX 中定位方法, 仅读取 code_item 的头部和原始代码单元. */
+final class DexCodeReader {
+    // DEX 035 到 040 使用固定长度的文件头.
+    private static final int HEADER_SIZE = 0x70;
+    // 限制单次读取的代码单元数, 不按文件声明直接分配内存.
+    private static final int MAX_UNITS = 16_384;
+    // 实例方法的输入寄存器包含接收者.
+    private static final int ACC_STATIC = 0x0008;
+    // 本地方法和抽象方法没有代码.
+    private static final int NO_CODE = 0x0100 | 0x0400;
+
+    // 绝对偏移读取索引表, 相对读取字符串时不影响类数据游标.
+    private final ByteBuffer dex;
+    // 可变长度数据区的起点, 终点由缓冲区的 limit 限定.
+    private final int dataStart;
+    // 按文件头顺序排列的定长索引表.
+    private final Table strings, types, protos, fields, methods, classes;
+
+    /** 按内部类名和方法名加完整描述符查找, 未命中, 格式错误或暂不支持时返回空. */
+    static Optional<DexCode> read(byte[] dex, String owner, String key) {
+        if (dex == null || dex.length < HEADER_SIZE || owner == null || key == null
+                || owner.isEmpty() || owner.length() > 65533 || key.length() > 65535
+                || !ascii(owner) || !ascii(key)) {
+            return Optional.empty();
+        }
+        int split = key.indexOf('(');
+        if (split <= 0) {
+            return Optional.empty();
+        }
+        try {
+            // 先验证调用方的描述符, 再逐项比对文件中的类型, 不拼接不可信的长签名.
+            String type = ClassDesc.ofInternalName(owner).descriptorString();
+            MethodTypeDesc proto = MethodTypeDesc.ofDescriptor(key.substring(split));
+            return new DexCodeReader(dex).find(type, key.substring(0, split), proto);
+        } catch (IllegalArgumentException | IndexOutOfBoundsException | BufferUnderflowException invalid) {
+            return Optional.empty();
+        }
+    }
+
+    // 验证魔数, 版本, 小端标记和各区段的范围.
+    private DexCodeReader(byte[] bytes) {
+        dex = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        require(dex.getInt(0) == 0x0a786564 && bytes[4] == '0' && bytes[7] == 0);
+        require(bytes[5] == '3' && (bytes[6] == '5' || bytes[6] >= '7' && bytes[6] <= '9')
+                || bytes[5] == '4' && bytes[6] == '0');
+        require(dex.getInt(32) == bytes.length && dex.getInt(36) == HEADER_SIZE && dex.getInt(40) == 0x12345678);
+        int dataSize = dex.getInt(104);
+        dataStart = dex.getInt(108);
+        require(dataStart >= HEADER_SIZE && dataStart % 4 == 0 && dataSize > 0 && dataSize <= bytes.length - dataStart);
+        dex.limit(dataStart + dataSize);
+
+        strings = table(56, 4, HEADER_SIZE);
+        types = table(64, 4, strings.end());
+        protos = table(72, 12, types.end());
+        fields = table(80, 8, protos.end());
+        methods = table(88, 8, fields.end());
+        classes = table(96, 32, methods.end());
+        require(types.size <= 65_535 && protos.size <= 65_535 && classes.size <= types.size);
+    }
+
+    // 先按类定义定位 class_data_item, 不把其他类的方法引用当成实现.
+    private Optional<DexCode> find(String owner, String name, MethodTypeDesc proto) {
+        int match = -1;
+        for (int i = 0; i < classes.size; i++) {
+            int entry = classes.at(i);
+            int ownerId = dex.getInt(entry);
+            if (!typeMatches(ownerId, owner)) {
+                continue;
+            }
+            require(match == -1);
+            match = entry;
+        }
+        if (match == -1) {
+            return Optional.empty();
+        }
+        return findMethod(dex.getInt(match), dex.getInt(match + 24), name, proto);
+    }
+
+    // 只从唯一匹配类的声明方法中选择实现, 不接受静态标记与方法分组冲突的定义.
+    private Optional<DexCode> findMethod(int ownerId, int offset, String name, MethodTypeDesc proto) {
+        if (offset == 0) {
+            return Optional.empty();
+        }
+        checkData(offset, 4);
+        ByteBuffer cursor = dex.duplicate().position(offset);
+        int statics = uleb(cursor);
+        int instances = uleb(cursor);
+        int direct = uleb(cursor);
+        int virtual = uleb(cursor);
+        require(statics <= fields.size - instances && direct <= methods.size - virtual);
+        require(2L * (statics + instances) + 3L * (direct + virtual) <= cursor.remaining());
+        skipFields(cursor, statics, ownerId);
+        skipFields(cursor, instances, ownerId);
+
+        // 两组方法各自从索引 0 开始累加差值, 不能沿用上一组的末尾索引.
+        int index = 0;
+        Optional<DexCode> result = Optional.empty();
+        for (int j = 0; j < direct + virtual; j++) {
+            index = nextIndex(cursor, index, j == 0 || j == direct, methods.size);
+            int flags = uleb(cursor);
+            int code = uleb(cursor);
+            int method = methods.at(index);
+            require(dex.getChar(method) == ownerId && (code == 0) == ((flags & NO_CODE) != 0));
+            if (code != 0) {
+                checkData(code, 16);
+                require(code % 4 == 0);
+            }
+            if (stringMatches(dex.getInt(method + 4), name) && protoMatches(dex.getChar(method + 2), proto)) {
+                require(result.isEmpty() && code != 0);
+                require((j < direct) == ((flags & (ACC_STATIC | 0x0002 | 0x10000)) != 0));
+                result = Optional.of(readCode(code, flags, proto));
+            }
+        }
+        return result;
+    }
+
+    // 跳过一组编码字段, 同时检查差值索引和声明类.
+    private void skipFields(ByteBuffer cursor, int count, int ownerId) {
+        int index = 0;
+        for (int i = 0; i < count; i++) {
+            index = nextIndex(cursor, index, i == 0, fields.size);
+            require(dex.getChar(fields.at(index)) == ownerId);
+            uleb(cursor);
+        }
+    }
+
+    // 每组首项使用绝对索引, 后续差值必须为正且累加不能溢出.
+    private static int nextIndex(ByteBuffer cursor, int previous, boolean first, int size) {
+        int delta = uleb(cursor);
+        int base = first ? 0 : previous;
+        require((first || delta > 0) && delta < size - base);
+        return base + delta;
+    }
+
+    // 匹配完整返回类型和参数列表, 不使用无法区分引用类型的 shorty.
+    private boolean protoMatches(int index, MethodTypeDesc proto) {
+        int entry = protos.at(index);
+        if (!typeMatches(dex.getInt(entry + 4), proto.returnType().descriptorString())) {
+            return false;
+        }
+        int list = dex.getInt(entry + 8);
+        if (list == 0) {
+            return proto.parameterCount() == 0;
+        }
+        checkData(list, 4);
+        int count = dex.getInt(list);
+        require(list % 4 == 0 && count >= 0 && count <= (dex.limit() - list - 4) / 2);
+        if (count != proto.parameterCount()) {
+            return false;
+        }
+        for (int i = 0; i < count; i++) {
+            int type = dex.getChar(list + 4 + 2 * i);
+            if (!typeMatches(type, proto.parameterType(i).descriptorString())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 校验入参字数和代码范围, 保留每个代码单元的全部位.
+    private DexCode readCode(int code, int flags, MethodTypeDesc proto) {
+        int registers = dex.getChar(code);
+        int inputs = dex.getChar(code + 2);
+        int tries = dex.getChar(code + 6);
+        int debug = dex.getInt(code + 8);
+        int count = dex.getInt(code + 12);
+        require(tries == 0 && inputs <= registers && count > 0 && count <= MAX_UNITS);
+        checkData(code + 16, 2 * count);
+        if (debug != 0) {
+            checkData(debug, 1);
+        }
+        int expected = (flags & ACC_STATIC) == 0 ? 1 : 0;
+        for (ClassDesc parameter : proto.parameterList()) {
+            // 仅 long 和 double 本身占两个字, 数组始终是单字引用.
+            expected += switch (parameter.descriptorString()) {
+                case "J", "D" -> 2;
+                default -> 1;
+            };
+        }
+        require(inputs == expected);
+        short[] units = new short[count];
+        dex.position(code + 16).asShortBuffer().get(units);
+        return new DexCode(flags, registers, inputs, units);
+    }
+
+    // 经 type_ids 间接查找描述符字符串.
+    private boolean typeMatches(int index, String descriptor) {
+        return stringMatches(dex.getInt(types.at(index)), descriptor);
+    }
+
+    // ASCII 字符在 MUTF-8 中占一个字节, 同时比对 UTF-16 长度和终止符.
+    private boolean stringMatches(int index, String expected) {
+        int offset = dex.getInt(strings.at(index));
+        checkData(offset, 1);
+        dex.position(offset);
+        int length = uleb(dex);
+        require(length < dex.remaining());
+        if (length != expected.length()) {
+            return false;
+        }
+        for (int i = 0; i < length; i++) {
+            if (dex.get() != expected.charAt(i)) {
+                return false;
+            }
+        }
+        return dex.get() == 0;
+    }
+
+    // 排除控制字符和需要多字节编码的签名.
+    private static boolean ascii(String value) {
+        return value.chars().allMatch(c -> c >= 0x20 && c < 0x7f);
+    }
+
+    // 仅读取可用非负 int 表示的 ULEB128, 拒绝截断, 超长和高位溢出.
+    private static int uleb(ByteBuffer cursor) {
+        int value = 0;
+        for (int shift = 0; shift <= 28; shift += 7) {
+            int b = Byte.toUnsignedInt(cursor.get());
+            require(shift != 28 || b <= 7);
+            value |= (b & 0x7f) << shift;
+            if (b < 0x80) {
+                return value;
+            }
+        }
+        throw new IllegalArgumentException();
+    }
+
+    // 在乘法前按剩余空间限制表项数量, 空表不改变后续表的最小起点.
+    private Table table(int header, int width, int start) {
+        int size = dex.getInt(header);
+        int offset = dex.getInt(header + 4);
+        if (size == 0) {
+            require(offset == 0);
+            return new Table(start, 0, width);
+        }
+        require(size > 0 && offset >= start && offset % 4 == 0 && size <= (dataStart - offset) / width);
+        return new Table(offset, size, width);
+    }
+
+    /** 保存已经检查过整体范围的定长索引表. */
+    private record Table(int offset, int size, int width) {
+        // 将合法索引转换为文件偏移.
+        int at(int index) {
+            require(index >= 0 && index < size);
+            return offset + index * width;
+        }
+
+        // 返回表尾之后的首个字节位置.
+        int end() {
+            return offset + size * width;
+        }
+    }
+
+    // 限定可变长度项完全落在数据区内.
+    private void checkData(int offset, int length) {
+        require(offset >= dataStart && length <= dex.limit() - offset);
+    }
+
+    // 将损坏的结构统一交给入口处理.
+    private static void require(boolean valid) {
+        if (!valid) {
+            throw new IllegalArgumentException();
+        }
+    }
+}

@@ -129,6 +129,12 @@ public final class CfgAnalyzer {
                 .orElseThrow(() -> new UnavailableException(Problem.NOT_FOUND));
     }
 
+    /** 预览与构图必须使用同一份 DEX 和同一重载. */
+    public static MethodFlow dexMethod(byte[] dex, String owner, String name, String descriptor) throws IOException {
+        return DexDisassembly.method(dex, owner, name, actual -> matches(descriptor, actual))
+                .orElseThrow(() -> new UnavailableException(Problem.NOT_FOUND));
+    }
+
     /** 使用已解码的原始指令生成控制流图. */
     public static Graph analyzeDex(String owner, String name, MethodFlow flow) {
         return build(ClassNameUtil.normalizeInternalName(owner), name, flow, true);

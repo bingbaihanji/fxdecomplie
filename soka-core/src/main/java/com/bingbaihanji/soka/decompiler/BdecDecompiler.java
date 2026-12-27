@@ -4,12 +4,14 @@ import com.bingbaihanji.soka.api.decompiler.Decompiler;
 import com.bingbaihanji.soka.api.decompiler.DecompilerContext;
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
+import com.bingbaihanji.soka.bytecode.MethodFlow;
 import com.bingbaihanji.soka.model.workspace.Workspace;
 
 import com.bingbaihanji.bdec.BdecConfig;
 import com.bingbaihanji.bdec.BdecEngine;
 import com.bingbaihanji.bdec.BdecResult;
 import com.bingbaihanji.bdec.decompiler.diagnostic.DiagnosticLevel;
+import com.bingbaihanji.bdec.dex.DexFrontend;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,6 +36,44 @@ public final class BdecDecompiler implements Decompiler {
 
     // 引擎诊断不再被空监听器丢弃.
     private static final Logger log = LoggerFactory.getLogger(BdecDecompiler.class);
+
+    /** 独立方法预览, 按可执行指令序号索引片段内的零基行. 不能用作整类 SourceMap. */
+    public record MethodPreview(List<String> lines, List<Integer> rows) {
+        public MethodPreview {
+            lines = List.copyOf(lines);
+            rows = List.copyOf(rows);
+        }
+    }
+
+    /** 两个解码器必须在每条指令的 code-unit 地址上达成一致. 否则只保留原图和 Smali. */
+    public static Optional<MethodPreview> preview(byte[] dex, String owner, String name, MethodFlow flow) {
+        if (flow.instructions().isEmpty() || !flow.handlers().isEmpty()) {
+            return Optional.empty();
+        }
+        try {
+            return DexFrontend.decompile(dex, owner, name + flow.descriptor()).flatMap(fragment -> {
+                if (fragment.lines().size() != flow.instructions().size()) {
+                    return Optional.empty();
+                }
+                var lines = fragment.source().lines().toList();
+                var rows = new ArrayList<Integer>();
+                int previous = -1;
+                for (var instruction : flow.instructions()) {
+                    int offset = instruction.dexOffset();
+                    int row = fragment.lines().getOrDefault(offset, 0) - 1;
+                    if (offset <= previous || row < 0 || row >= lines.size()) {
+                        return Optional.empty();
+                    }
+                    previous = offset;
+                    rows.add(row);
+                }
+                return Optional.of(new MethodPreview(lines, rows));
+            });
+        } catch (RuntimeException | LinkageError ex) {
+            log.debug("忽略不可用的原生 DEX 方法预览: {}.{}", owner, name, ex);
+            return Optional.empty();
+        }
+    }
 
     // 只有宿主创建的 Android 上下文有稳定的依赖身份. 外部插件和导出上下文不参与复用.
     private static final BdecSnapshots SNAPSHOTS = new BdecSnapshots();

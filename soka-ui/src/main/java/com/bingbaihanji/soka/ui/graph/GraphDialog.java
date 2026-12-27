@@ -1,5 +1,6 @@
 package com.bingbaihanji.soka.ui.graph;
 
+import com.bingbaihanji.soka.decompiler.BdecDecompiler.MethodPreview;
 import com.bingbaihanji.soka.service.task.BackgroundTasks;
 import com.bingbaihanji.soka.ui.IconHelper;
 import com.bingbaihanji.soka.ui.theme.AppTheme;
@@ -14,10 +15,13 @@ import javafx.scene.control.ButtonType;
 import javafx.scene.control.Dialog;
 import javafx.scene.control.DialogPane;
 import javafx.scene.control.Label;
+import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.SelectionMode;
 import javafx.scene.control.SplitPane;
+import javafx.scene.control.Tab;
+import javafx.scene.control.TabPane;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.ToggleButton;
 import javafx.scene.image.WritableImage;
@@ -102,6 +106,8 @@ public class GraphDialog extends Dialog<Void> {
     // 完整 CFG 画布, 不包含滚动条和指令列表.
     private Node cfgCanvas;
     private HBox cfgHeader;
+    private VBox cfgDetails;
+    private Runnable updatePreview = () -> { };
     private ListView<String> cfgListing;
     private ScrollPane cfgScroll;
     private Button exportPng;
@@ -322,6 +328,7 @@ public class GraphDialog extends Dialog<Void> {
                 listing.getSelectionModel().clearSelection();
                 listing.getSelectionModel().selectRange(range.start(), range.end());
                 listing.scrollTo(range.start());
+                updatePreview.run();
                 navigate.accept(range);
             }
         });
@@ -333,12 +340,59 @@ public class GraphDialog extends Dialog<Void> {
         var header = new Label(I18nUtil.getString(graph.dex() ? "cfg.instructions" : "tab.jvmInstructions"));
         cfgHeader = new HBox(12, header);
         cfgHeader.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
-        var details = new VBox(4, cfgHeader, listing);
+        updatePreview = () -> { };
+        cfgDetails = new VBox(4, cfgHeader, listing);
         VBox.setVgrow(listing, Priority.ALWAYS);
-        var split = new SplitPane(canvas, details);
+        var split = new SplitPane(canvas, cfgDetails);
         split.setOrientation(Orientation.VERTICAL);
         split.setDividerPositions(0.72);
         return split;
+    }
+
+    /** 片段页签只在两个解码器位置完全匹配时出现, 不覆盖原始指令或编辑器的整类定位. */
+    void installPreview(CfgAnalyzer.Graph graph, MethodPreview preview, Consumer<List<CfgAnalyzer.Range>> reveal) {
+        if (cfgCanvas == null || !graph.dex() || preview.rows().size() != cfgListing.getItems().size()) {
+            return;
+        }
+        var source = new ListView<String>();
+        source.setId("cfg-native-preview");
+        source.setStyle(cfgListing.getStyle());
+        source.setFixedCellSize(22);
+        source.getItems().setAll(preview.lines());
+        source.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
+        cfgDetails.getChildren().remove(cfgListing);
+        var tabs = new TabPane(new Tab(I18nUtil.getString("cfg.instructions"), cfgListing),
+                new Tab(I18nUtil.getString("cfg.nativePreview"), source));
+        tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
+        cfgDetails.getChildren().add(tabs);
+        VBox.setVgrow(tabs, Priority.ALWAYS);
+        updatePreview = () -> {
+            var selection = source.getSelectionModel();
+            selection.clearSelection();
+            var rows = cfgListing.getSelectionModel().getSelectedIndices().stream()
+                    .mapToInt(preview.rows()::get).distinct().toArray();
+            if (rows.length > 0) {
+                selection.selectIndices(rows[0], java.util.Arrays.copyOfRange(rows, 1, rows.length));
+                source.scrollTo(rows[0]);
+            }
+        };
+        updatePreview.run();
+        source.setOnMouseClicked(event -> {
+            if (event.getButton() != javafx.scene.input.MouseButton.PRIMARY || !event.isStillSincePress()
+                    || !(event.getTarget() instanceof Node node)) {
+                return;
+            }
+            while (node != null && node != source && !(node instanceof ListCell<?>)) {
+                node = node.getParent();
+            }
+            if (!(node instanceof ListCell<?> cell) || cell.isEmpty()) {
+                return;
+            }
+            int row = cell.getIndex();
+            var matches = graph.blocks().values().stream()
+                    .filter(range -> preview.rows().subList(range.start(), range.end()).contains(row)).toList();
+            reveal.accept(matches);
+        });
     }
 
     // Android 定位控件仅挂载到 CFG 视图, 不影响普通图和导出画布.
@@ -360,6 +414,7 @@ public class GraphDialog extends Dialog<Void> {
         for (var range : matches) {
             cfgListing.getSelectionModel().selectRange(range.start(), range.end());
         }
+        updatePreview.run();
         if (!matches.isEmpty()) {
             cfgListing.scrollTo(matches.getFirst().start());
         }

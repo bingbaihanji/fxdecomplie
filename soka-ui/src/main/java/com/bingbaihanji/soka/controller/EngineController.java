@@ -3,6 +3,7 @@ package com.bingbaihanji.soka.controller;
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.soka.api.util.ClassNameUtil;
 import com.bingbaihanji.soka.config.DecompilerOptions;
+import com.bingbaihanji.soka.decompiler.BdecDecompiler;
 import com.bingbaihanji.soka.decompiler.DecompilerFactory;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
@@ -36,6 +37,7 @@ import org.slf4j.LoggerFactory;
 
 import java.lang.ref.WeakReference;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -302,13 +304,22 @@ public final class EngineController {
         }
         String path = context.classInternalName();
         String ownerName = ClassNameUtil.normalizeInternalName(path);
-        var flow = CfgAnalyzer.dexMethod(context.workspace(), method.owner(), method.name(), method.descriptor());
+        var input = context.workspace().dexInput(method.owner());
+        if (input.isEmpty()) {
+            cfgMessage(dialog, "cfg.dexUnresolved");
+            return;
+        }
+        byte[] dex = input.get().source().read();
+        var flow = CfgAnalyzer.dexMethod(dex, method.owner(), method.name(), method.descriptor());
         var graph = CfgAnalyzer.analyzeDex(method.owner(), method.name(), flow);
         String key = method.name() + graph.descriptor();
         var links = new CfgSourceMap(graph);
+        var engine = context.openFile().engine();
+        var preview = DecompilerTypeEnum.BDEC.equals(engine)
+                ? BdecDecompiler.preview(dex, method.owner(), method.name(), flow)
+                : Optional.<BdecDecompiler.MethodPreview>empty();
         if (!source.isBlank() && !DecompilerRunner.isFailureOutput(source)) {
             try {
-                var engine = context.openFile().engine();
                 var options = DecompilerOptions.forEngine(owner.config(), engine);
                 var positions = DecompilerRunner.dexSourceMap(context.workspace(), path, engine, options,
                         method.owner(), key, flow);
@@ -331,6 +342,7 @@ public final class EngineController {
             var navigation = new DexCfgNavigation(dialog, graph, key, links, origin, request, revision,
                     sameClass ? null : (panel, ready) -> showNestedSmali(panel, method.owner(), ready));
             navigation.show(raw != null, position.index());
+            preview.ifPresent(navigation::installPreview);
         });
     }
 

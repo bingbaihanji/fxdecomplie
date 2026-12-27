@@ -64,9 +64,14 @@ public final class DexDisassembly {
     // 大类构图时只解码匹配的候选方法, 避免为无关方法构建指令树.
     static DexClassNode readClass(DexDecompiler.Input input, String path, Predicate<Method> filter)
             throws IOException {
+        return readClass(input.source().read(), path, filter);
+    }
+
+    // 原生预览和 CFG 共享同一次读取的字节, 不保留整个 DEX.
+    private static DexClassNode readClass(byte[] dex, String path, Predicate<Method> filter) throws IOException {
         String descriptor = "L" + ClassNameUtil.normalizeInternalName(path) + ";";
         try {
-            var reader = new DexFileReader(input.source().read());
+            var reader = new DexFileReader(dex);
             int index = reader.getClassNames().indexOf(descriptor);
             if (index < 0 || Thread.currentThread().isInterrupted()) {
                 throw new IOException("DEX 类不可用: " + path);
@@ -105,7 +110,13 @@ public final class DexDisassembly {
         if (input.isEmpty()) {
             return Optional.empty();
         }
-        var type = readClass(input.get(), owner, method -> method.getName().equals(name)
+        return method(input.get().source().read(), owner, name, matches);
+    }
+
+    /** 从本次请求已读取的原始 DEX 中定位唯一的方法. */
+    public static Optional<MethodFlow> method(byte[] dex, String owner, String name,
+                                               Predicate<String> matches) throws IOException {
+        var type = readClass(dex, owner, method -> method.getName().equals(name)
                 && matches.test(method.getDesc()));
         if (type.methods == null || type.methods.size() != 1) {
             return Optional.empty();
