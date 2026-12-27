@@ -62,6 +62,9 @@ public class Workspace implements AutoCloseable {
     /** 工作区级资源生命周期(注册与关闭) */
     private final WorkspaceResources resources;
 
+    // 与路径相等性无关的依赖代次, 不反向引用工作区或索引.
+    private volatile Object dependencyRevision = new Object();
+
     /** 工作区是否已关闭 */
     private volatile boolean closed;
 
@@ -203,6 +206,8 @@ public class Workspace implements AutoCloseable {
         conversionWarnings = Objects.requireNonNull(warnings);
         smaliReader = Objects.requireNonNull(reader);
         dexInputs = Objects.requireNonNull(inputs);
+        // Android 索引仅引用同一批 DEX 节点, 构建完成不换代. 替换原始输入才改变依赖.
+        dependencyRevision = new Object();
     }
 
     /** 使用与类树相同的 MultiDex 去重顺序定位 DEX, 不触发 class 转换. */
@@ -246,6 +251,11 @@ public class Workspace implements AutoCloseable {
     /** 更新工作区索引(用于异步构建完成后替换) */
     public void setIndex(WorkspaceIndex index) {
         indexState.setIndex(index);
+    }
+
+    /** 同一工作区、同一依赖视图的身份标记. 不用于磁盘持久化. */
+    public Object dependencyRevision() {
+        return dependencyRevision;
     }
 
     /** @return 工作区是否已关闭 */

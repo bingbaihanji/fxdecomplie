@@ -1,6 +1,7 @@
 package com.bingbaihanji.soka.service.decompile;
 
 import com.bingbaihanji.soka.config.AppConfig;
+import com.bingbaihanji.soka.decompiler.BdecDecompiler;
 import com.bingbaihanji.soka.decompiler.DecompileOutcome;
 import com.bingbaihanji.soka.api.decompiler.DecompilerExtension;
 import com.bingbaihanji.soka.api.decompiler.DecompilerContext;
@@ -127,6 +128,9 @@ public final class ClassSourceService {
                 : CacheKeys.forDex(workspace, dex.sha256(), internalName, engine, options);
         if (bypassCache && !strict) {
             cache.invalidate(cacheKey, CodeCacheScope.CLASS);
+            if (workspace.kind().isAndroid() && DecompilerTypeEnum.BDEC.equals(engine)) {
+                BdecDecompiler.invalidate(workspace);
+            }
         }
         String rawSource = bypassCache ? null : cache.load(cacheKey).orElse(null);
         boolean cacheHit = rawSource != null && !DecompilerRunner.isFailureOutput(rawSource);
@@ -138,7 +142,7 @@ public final class ClassSourceService {
         boolean fallback = request.engine() != null && !engine.equals(installed.orElse(null));
         if (!cacheHit) {
             Thread.interrupted();
-            DecompilerContext context = DecompilerRunner.contextForWorkspace(workspace, options);
+            DecompilerContext context = DecompilerRunner.contextForWorkspace(workspace, options, !strict);
             DecompileOutcome outcome = DecompilerRunner.run(request.fullPath(), classBytes, engine, context,
                     request.active(), request.timeoutSeconds(), true, strict, dex);
             if (workspace.isClosed() || !request.active().getAsBoolean()) {

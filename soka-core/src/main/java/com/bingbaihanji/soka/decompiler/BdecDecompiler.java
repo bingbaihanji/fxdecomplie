@@ -4,6 +4,7 @@ import com.bingbaihanji.soka.api.decompiler.Decompiler;
 import com.bingbaihanji.soka.api.decompiler.DecompilerContext;
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
+import com.bingbaihanji.soka.model.workspace.Workspace;
 
 import com.bingbaihanji.bdec.BdecConfig;
 import com.bingbaihanji.bdec.BdecEngine;
@@ -12,10 +13,13 @@ import com.bingbaihanji.bdec.decompiler.diagnostic.DiagnosticLevel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.WeakHashMap;
+import java.util.concurrent.CancellationException;
 
 /**
  * bdec 反编译引擎适配器
@@ -30,6 +34,67 @@ public final class BdecDecompiler implements Decompiler {
 
     // 引擎诊断不再被空监听器丢弃.
     private static final Logger log = LoggerFactory.getLogger(BdecDecompiler.class);
+
+    // 只有宿主创建的 Android 上下文有稳定的依赖身份. 外部插件和导出上下文不参与复用.
+    private static final BdecSnapshots SNAPSHOTS = new BdecSnapshots();
+    // 键是上下文本身而非路径, 避免关闭后同路径重新打开误命中. 值不强持有工作区.
+    private static final Map<DecompilerContext, Binding> BINDINGS = new WeakHashMap<>();
+    // 每代只登记一次释放回调, 不按浏览次数积累关闭任务.
+    private static final Map<Object, Boolean> REGISTERED = new WeakHashMap<>();
+
+    /** 在宿主创建上下文时绑定依赖代次, 不改变插件 SPI 或用户选项. */
+    public static void bind(DecompilerContext context, Workspace workspace) {
+        if (!workspace.kind().isAndroid() || workspace.isClosed() || context == DecompilerContext.EMPTY) {
+            return;
+        }
+        Object revision = workspace.dependencyRevision();
+        synchronized (BINDINGS) {
+            BINDINGS.put(context, new Binding(new WeakReference<>(workspace), revision));
+            if (REGISTERED.putIfAbsent(revision, true) == null) {
+                workspace.registerCloseable(() -> SNAPSHOTS.invalidate(revision));
+            }
+        }
+    }
+
+    /** 主动刷新时同时失效依赖此类的外层类快照, 不影响其他会话. */
+    public static void invalidate(Workspace workspace) {
+        SNAPSHOTS.invalidate(workspace.dependencyRevision());
+    }
+
+    /** 在加载前后检查代次, 防止输入切换或工作区关闭后重建旧代缓存. */
+    private record Binding(WeakReference<Workspace> workspace, Object revision) {
+        // 令牌与索引均不通过缓存反向持有工作区.
+        boolean active() {
+            var current = workspace.get();
+            return current != null && !current.isClosed() && current.dependencyRevision() == revision;
+        }
+    }
+
+    // 浏览和定位共享完整结果. 失败和部分源码只交给本次调用方.
+    private static BdecResult snapshot(String type, byte[] bytes, DecompilerContext context) {
+        Binding binding;
+        synchronized (BINDINGS) {
+            binding = BINDINGS.get(context);
+        }
+        if (binding == null) {
+            return run(type, bytes, context, null);
+        }
+        if (!binding.active()) {
+            throw new CancellationException("工作区依赖已失效");
+        }
+        try {
+            var result = SNAPSHOTS.get(binding.revision(), type, bytes, context.options(),
+                    () -> run(type, bytes, context, binding.workspace().get()));
+            if (!binding.active() || Thread.currentThread().isInterrupted()) {
+                throw new CancellationException("反编译快照已取消");
+            }
+            return result;
+        } finally {
+            if (!binding.active()) {
+                SNAPSHOTS.invalidate(binding.revision());
+            }
+        }
+    }
 
     // 保持字符串接口的错误头兼容.
     private static String failureOutput(String typeName, String reason) {
@@ -62,18 +127,16 @@ public final class BdecDecompiler implements Decompiler {
             return failureOutput(typeName, "类字节码为空");
         }
         try {
-            List<String> missing = new ArrayList<>();
-            BdecResult result = run(typeName, classBytes, context, missing);
+            BdecResult result = snapshot(DecompilerContext.normalizeInternalName(typeName), classBytes, context);
             if (!result.success()) {
                 Throwable cause = result.cause();
                 String reason = cause != null && cause.getMessage() != null
                         ? cause.getMessage() : "反编译失败";
                 return failureOutput(typeName, reason);
             }
-            if (!missing.isEmpty()) {
-                return "// Bdec partial: " + String.join(", ", missing) + "\n" + result.decompiledCode();
-            }
             return result.decompiledCode();
+        } catch (CancellationException cancelled) {
+            throw cancelled;
         } catch (Exception e) {
             String reason = e.getMessage() != null ? e.getMessage()
                     : e.getClass().getSimpleName();
@@ -82,11 +145,20 @@ public final class BdecDecompiler implements Decompiler {
     }
 
     // 普通浏览和位置查询使用同一管线与依赖加载策略.
-    private static BdecResult run(String typeName, byte[] classBytes, DecompilerContext context, List<String> missing) {
+    private static BdecResult run(String typeName, byte[] classBytes, DecompilerContext context, Workspace workspace) {
+        List<String> missing = new ArrayList<>();
         BdecConfig config = BdecConfig.builder().build();
         // 桥接依赖解析: Soka context → bdec classByteLoader
         var bdecCtx = new com.bingbaihanji.bdec.DecompileContext(
-                config, name -> context.getClassBytes(name));
+                config, name -> {
+                    byte[] resolved = context.getClassBytes(name);
+                    // DEX 转换超时可能被依赖提供器表示为 null, 不把这种部分结果写入任一级缓存.
+                    if (resolved == null && workspace != null && workspace.findNodeByPath(
+                            DecompilerContext.normalizeInternalName(name) + ".class") != null) {
+                        missing.add(name.replace('\r', ' ').replace('\n', ' '));
+                    }
+                    return resolved;
+                });
         // 报错的方法没有完整实现. SSA 优化回退等普通警告不应触发整类回退.
         BdecResult result = new BdecEngine(config, diagnostic -> {
             if (diagnostic.level() == DiagnosticLevel.ERROR) {
@@ -104,6 +176,10 @@ public final class BdecDecompiler implements Decompiler {
                 missing.add(warning.replaceAll("[\\r\\n]", " "));
             }
         }
+        if (result.success() && !missing.isEmpty()) {
+            String source = "// Bdec partial: " + String.join(", ", missing) + "\n" + result.decompiledCode();
+            return new BdecResult(true, source, null, result.warnings(), Map.of(), List.of());
+        }
         return result;
     }
 
@@ -118,9 +194,8 @@ public final class BdecDecompiler implements Decompiler {
         if (bytes == null) {
             return Optional.empty();
         }
-        var missing = new ArrayList<String>();
-        var result = run(type, bytes, context, missing);
-        if (!result.success() || !missing.isEmpty()) {
+        var result = snapshot(type, bytes, context);
+        if (!result.success() || Thread.currentThread().isInterrupted() || result.positions().isEmpty()) {
             return Optional.empty();
         }
         var positions = new ArrayList<DexDecompiler.Position>();

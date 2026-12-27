@@ -14,7 +14,6 @@ import com.bingbaihanji.soka.model.workspace.Workspace;
 import com.bingbaihanji.soka.service.android.DexInstructionOrigins;
 import com.bingbaihanji.soka.service.archive.WorkspaceByteReader;
 import com.bingbaihanji.soka.service.task.BackgroundTasks;
-import com.bingbaihanji.soka.service.workspace.WorkspaceClassBytecodeProvider;
 import com.bingbaihanji.soka.util.cache.LruCache;
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
 import org.slf4j.Logger;
@@ -279,12 +278,21 @@ public final class DecompilerRunner {
 
     public static DecompilerContext contextForWorkspace(Workspace workspace,
                                                         Map<String, String> options) {
+        return contextForWorkspace(workspace, options, true);
+    }
+
+    // 严格对比不得读取或写入浏览快照.
+    static DecompilerContext contextForWorkspace(Workspace workspace, Map<String, String> options, boolean cache) {
         if (workspace == null) {
             return DecompilerContext.withOptions(options);
         }
         WorkspaceClassPath classPath = new WorkspaceClassPath(workspace);
-        return DecompilerContext.of(classPath::getClassBytes, options, classPath,
+        var context = DecompilerContext.of(classPath::getClassBytes, options, classPath,
                 CommentScope.workspaceHash(workspace));
+        if (cache) {
+            BdecDecompiler.bind(context, workspace);
+        }
+        return context;
     }
 
     /**
@@ -316,14 +324,13 @@ public final class DecompilerRunner {
         try {
             if (DecompilerTypeEnum.BDEC.equals(engine) && workspace.kind().isAndroid() && flow != null) {
                 work = executor.submit(() -> {
-                    var provider = new WorkspaceClassBytecodeProvider(workspace);
-                    var input = workspace.dexInput(owner).orElseThrow();
-                    byte[] bytes = provider.getClassBytes(owner);
-                    var trace = DexInstructionOrigins.traceWithHandlers(input, owner, key, flow, bytes);
-                    // 查询源码时复用已核验的字节, 匿名类由外层类的依赖解析回调加载.
-                    var context = DecompilerContext.of(name -> owner.equals(name) ? bytes : provider.getClassBytes(name),
-                            options, null, CommentScope.workspaceHash(workspace));
-                    return BdecDecompiler.sourceMap(path, context, owner, key, trace.offsets()).map(trace::expand);
+                    // 与浏览使用同一查找顺序, 避免索引和虚拟节点返回不同依赖.
+                    try (var context = contextForWorkspace(workspace, options)) {
+                        var input = workspace.dexInput(owner).orElseThrow();
+                        byte[] bytes = context.getClassBytes(owner);
+                        var trace = DexInstructionOrigins.traceWithHandlers(input, owner, key, flow, bytes);
+                        return BdecDecompiler.sourceMap(path, context, owner, key, trace.offsets()).map(trace::expand);
+                    }
                 });
             } else if (ClassSourceService.usesDex(workspace, engine)) {
                 var input = workspace.dexInput(path).orElseThrow();
@@ -568,7 +575,8 @@ public final class DecompilerRunner {
         }
 
         private byte[] readClassBytes(String normalized) {
-            if (workspace.isIndexReady()) {
+            // Android 以原始 DEX 对应的虚拟节点为准, 不因异步索引发布改变依赖顺序.
+            if (!workspace.kind().isAndroid() && workspace.isIndexReady()) {
                 byte[] bytes = workspace.getIndex().getClassBytes(normalized);
                 if (bytes != null) {
                     return bytes;

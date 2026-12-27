@@ -32,9 +32,11 @@
 验收记录 (独立提交 1937fec, 8fda985, 12d050e): 每批均使用隔离快照 381 项通过, diting debug/release 转换 class 各 53/60, javac 各 52/52, 三类 P0 诊断无新增. M1 共 224 份逐字节一致. M2 保留不能证明可删除的空条件, javac 的 AxisScale 多一次布尔参数读取, PeakQueue 暴露旧版第二个 break 丢失. M3 核对原始源码和实际跳板, 修复 PeakQueue 的共享退出及 WaterfallModel 的公共尾更新, 新增有/无调试信息的受控差分. IDEA 构建及 Soka clean package 484 项、Python 3 项通过. 初次验收存在 Windows 提交内存不足, 释放子代理后串行复跑通过. 公共运算符包改变, 直接使用独立引擎内部 AST 的代码须更新 import 并重编, Soka 插件接口不变. 独立验证目前覆盖两类实际改写, 未声称证明所有规则.
 
 ## M4 同一结果的源码和定位
-- [ ] A: S/decompiler/BdecDecompiler.java 周边实现有界不可变快照, 同键并发合并, 失败/partial/取消不驻留.
-- [ ] B: 核查 S/service/decompile/DecompilerRunner.java、工作区代次和关闭路径, 不持有工作区或插件对象.
-- [ ] 主: 接入源码与 sourceMap, 验证键隔离、失效、容量、取消和位置一致性. 不改变其他引擎 SPI.
+- [x] A: S/decompiler/BdecDecompiler.java 周边实现有界不可变快照, 同键并发合并, 失败/partial/取消不驻留.
+- [x] B: 核查 S/service/decompile/DecompilerRunner.java、工作区代次和关闭路径, 不持有工作区或插件对象.
+- [x] 主: 接入源码与 sourceMap, 验证键隔离、失效、容量、取消和位置一致性. 不改变其他引擎 SPI.
+
+M4 验收: Android 工作区单独令牌, 原始 DEX 输入换代, 同键共享, 256 条及估算 64 MiB 双上限. 严格对比及未绑定上下文不复用, 刷新清除当前代, L2/L3 仅命中文本时首次定位仍需一次计算. 8 并发请求加载一次, 源码和位置跨上下文引用同一个文本实例. 失效、部分结果、失败、超重及关闭检查通过. IDEA 与 Maven 484 项、Python 3 项通过, CFG 300/38 块零遗漏, 674 对反查, diting 304 块有 3 块仍回退 Smali.
 
 ## M5 原生 DEX 首批可验证路径
 - [ ] A: B/dex 建立解码指令、寄存器与 code-unit 地址的输入及校验; B: 核查 S/service/android 已有 DEX 读取、CFG 和位置边界.
