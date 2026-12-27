@@ -7,17 +7,16 @@ import com.bingbaihanji.bdec.ast.TypeDeclaration;
 import com.bingbaihanji.bdec.ast.expr.ArrayAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.AssignExpr;
 import com.bingbaihanji.bdec.ast.expr.Expression;
-import com.bingbaihanji.bdec.ast.expr.FieldAccessExpr;
-import com.bingbaihanji.bdec.ast.expr.InvocationExpr;
 import com.bingbaihanji.bdec.ast.expr.LitExpr;
 import com.bingbaihanji.bdec.ast.expr.NewExpr;
 import com.bingbaihanji.bdec.ast.expr.VarExpr;
 import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
 import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
-import com.bingbaihanji.bdec.ast.stmt.ReturnStatement;
 import com.bingbaihanji.bdec.ast.stmt.MethodDeclaration;
 import com.bingbaihanji.bdec.ast.stmt.Statement;
 import com.bingbaihanji.bdec.ast.stmt.VariableDeclaration;
+import com.bingbaihanji.bdec.bytecode.model.ClassFileModel;
+import com.bingbaihanji.bdec.verify.ArrayInlineVerifier;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -46,17 +45,17 @@ public class ArrayInlineRewriter implements RewriteRule {
     public CompilationUnit rewrite(CompilationUnit unit, DecompileContext context) {
         List<TypeDeclaration> types = new ArrayList<>();
         for (TypeDeclaration td : unit.types()) {
-            types.add(rewriteType(td));
+            types.add(rewriteType(td, context.classFile()));
         }
         return new CompilationUnit(unit.packageName(), unit.imports(), types,
                 unit.innerClassNames());
     }
 
-    private TypeDeclaration rewriteType(TypeDeclaration td) {
+    private TypeDeclaration rewriteType(TypeDeclaration td, ClassFileModel owner) {
         List<AstNode> members = new ArrayList<>();
         for (AstNode m : td.children()) {
             if (m instanceof MethodDeclaration md && md.body() != null) {
-                members.add(withBody(md, new ArrayFolder().transformMethodBody(md.body())));
+                members.add(withBody(md, new ArrayFolder(owner).transformMethodBody(md.body())));
             } else {
                 members.add(m);
             }
@@ -66,6 +65,14 @@ public class ArrayInlineRewriter implements RewriteRule {
 
     /** 从右向左折叠连续的实参数组, 避免把第一个数组延后到第二个数组的副作用之后. */
     private static final class ArrayFolder extends AstTransformer {
+        // 仅在当前类内核验原始指令和异常区间.
+        private final ClassFileModel owner;
+
+        // 不在可复用的规则实例上保存当前类.
+        private ArrayFolder(ClassFileModel owner) {
+            this.owner = owner;
+        }
+
         @Override
         protected Statement transformBlock(BlockStatement block) {
             var statements = new ArrayList<>(transformStmtList(block.statements()));
@@ -76,9 +83,7 @@ public class ArrayInlineRewriter implements RewriteRule {
                         || !(dim.value() instanceof Number number)) {
                     continue;
                 }
-                // 只有直接由 NEW_ARRAY 生成的临时声明可移回原表达式. 真正的 STORE 可能早于其他实参求值.
-                if (decl.origins().isEmpty() || !decl.origins().equals(array.origins())
-                        || !array.typeAnnotations().isEmpty() || decl.type().arrayDimensions() != 1) {
+                if (!array.typeAnnotations().isEmpty() || decl.type().arrayDimensions() != 1) {
                     continue;
                 }
                 int size = number.intValue();
@@ -87,8 +92,7 @@ public class ArrayInlineRewriter implements RewriteRule {
                 }
                 int use = i + size + 1;
                 String name = decl.name();
-                if (!directUse(statements.get(use), name)
-                        || statements.subList(use, statements.size()).stream().mapToInt(st -> refs(st, name)).sum() != 1) {
+                if (!ArrayInlineVerifier.permits(owner, statements, i, use)) {
                     continue;
                 }
                 List<Expression> values = elements(statements.subList(i + 1, use), name);
@@ -96,7 +100,7 @@ public class ArrayInlineRewriter implements RewriteRule {
                     continue;
                 }
                 var inline = new NewExpr(decl.type(), List.of(), List.of(), List.of(), values, array.typeAnnotations());
-                var origins = new ArrayList<>(array.origins());
+                var origins = new ArrayList<Statement.Origin>();
                 for (var removed : statements.subList(i, use)) {
                     origins.addAll(removed.origins());
                 }
@@ -110,30 +114,7 @@ public class ArrayInlineRewriter implements RewriteRule {
                 statements.set(use, replacement);
                 statements.subList(i, use).clear();
             }
-            return new BlockStatement(statements);
-        }
-
-        /** 只内联紧邻的直接消费, 不跨越语句, 条件, 循环或延迟求值边界. */
-        private static boolean directUse(Statement statement, String name) {
-            Expression value = switch (statement) {
-                case ExpressionStatement es -> es.expression();
-                case VariableDeclaration decl -> decl.initializer();
-                case ReturnStatement ret -> ret.value();
-                default -> null;
-            };
-            if (value instanceof AssignExpr assign && assign.compoundOp() == null
-                    && (assign.target() instanceof VarExpr || assign.target() instanceof FieldAccessExpr)) {
-                value = assign.value();
-            }
-            if (value instanceof VarExpr v) {
-                return name.equals(v.name());
-            }
-            List<Expression> args = switch (value) {
-                case InvocationExpr call -> call.arguments();
-                case NewExpr creation -> creation.constructorArgs();
-                case null, default -> List.of();
-            };
-            return args.stream().anyMatch(arg -> arg instanceof VarExpr v && name.equals(v.name()));
+            return block.derived(new BlockStatement(statements));
         }
 
         /** 数组下标必须从零连续写入, 且元素计算不允许反向读取或泄漏该数组. */
@@ -144,24 +125,12 @@ public class ArrayInlineRewriter implements RewriteRule {
                         || a.compoundOp() != null || !(a.target() instanceof ArrayAccessExpr item)
                         || !(item.array() instanceof VarExpr v) || !name.equals(v.name())
                         || !(item.index() instanceof LitExpr index) || !(index.value() instanceof Number n)
-                        || n.intValue() != values.size() || refs(a.value(), name) != 0) {
+                        || n.intValue() != values.size() || ArrayInlineVerifier.references(a.value(), name) != 0) {
                     return List.of();
                 }
                 values.add(a.value());
             }
             return values;
-        }
-
-        /** 统计全部 AST 子节点, 包括赋值, 下标, 分支和异常处理器内的重复引用. */
-        private static int refs(AstNode node, String name) {
-            if (node instanceof VarExpr v) {
-                return name.equals(v.name()) ? 1 : 0;
-            }
-            int count = 0;
-            for (var child : node.children()) {
-                count += refs(child, name);
-            }
-            return count;
         }
     }
 }

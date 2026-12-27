@@ -5,7 +5,6 @@ import com.bingbaihanji.bdec.ast.AstNode;
 import com.bingbaihanji.bdec.ast.CompilationUnit;
 import com.bingbaihanji.bdec.ast.TypeDeclaration;
 import com.bingbaihanji.bdec.ast.stmt.MethodDeclaration;
-import com.bingbaihanji.bdec.ir.ForLoopRecognizer;
 
 import java.util.ArrayList;
 import java.util.List;

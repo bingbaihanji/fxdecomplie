@@ -26,6 +26,7 @@ import com.bingbaihanji.bdec.ast.stmt.TryStatement;
 import com.bingbaihanji.bdec.ast.stmt.VariableDeclaration;
 import com.bingbaihanji.bdec.type.JavaType;
 import com.bingbaihanji.bdec.type.TypeKind;
+import com.bingbaihanji.bdec.verify.ExpressionEffects;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -205,68 +206,19 @@ public class SourceCleanup implements RewriteRule {
         return s == null || (s instanceof BlockStatement bs && bs.statements().isEmpty());
     }
 
-    /** 移除空 if-else(then/else 均空且条件无副作用)与空 if(无 else). */
+    /** 仅在两个分支均为空且条件求值可安全省略时删除整个 if. */
     private static List<Statement> removeEmptyIfs(List<Statement> stmts) {
         List<Statement> out = new ArrayList<>();
         for (Statement s : stmts) {
             if (s instanceof IfStatement i
                     && isEmptyBranch(i.thenBranch())
-                    && (i.elseBranch() == null || isEmptyBranch(i.elseBranch()))
-                    && isSideEffectFreeExpr(i.condition())) {
-                continue; // 空 if-else,丢弃
+                    && isEmptyBranch(i.elseBranch())
+                    && ExpressionEffects.isDiscardableCondition(i.condition())) {
+                continue;
             }
             out.add(s);
         }
         return out;
-    }
-
-    /** 表达式是否无副作用(读操作/字面量/变量/比较等). */
-    private static boolean isSideEffectFreeExpr(Expression e) {
-        if (e instanceof LitExpr || e instanceof VarExpr) {
-            return true;
-        }
-        if (e instanceof BinExpr b) {
-            return isSideEffectFreeExpr(b.left()) && isSideEffectFreeExpr(b.right());
-        }
-        if (e instanceof UnExpr u) {
-            return isSideEffectFreeExpr(u.operand());
-        }
-        if (e instanceof com.bingbaihanji.bdec.ast.expr.CastExpr ce) {
-            return isSideEffectFreeExpr(ce.operand());
-        }
-        if (e instanceof com.bingbaihanji.bdec.ast.expr.CondExpr cn) {
-            return isSideEffectFreeExpr(cn.condition())
-                    && isSideEffectFreeExpr(cn.trueExpr())
-                    && isSideEffectFreeExpr(cn.falseExpr());
-        }
-        if (e instanceof FieldAccessExpr) {
-            return true; // 字段读
-        }
-        if (e instanceof com.bingbaihanji.bdec.ast.expr.InstanceOfExpr io) {
-            return isSideEffectFreeExpr(io.operand());
-        }
-        if (e instanceof com.bingbaihanji.bdec.ast.expr.ArrayAccessExpr aa) {
-            return isSideEffectFreeExpr(aa.array()) && isSideEffectFreeExpr(aa.index());
-        }
-        return false; // InvocationExpr/new 等可能有副作用
-    }
-
-    /** 语句(含嵌套块/if)中是否含 break. */
-    private static boolean containsBreak(Statement s) {
-        if (s instanceof BreakStatement) {
-            return true;
-        }
-        if (s instanceof BlockStatement bs) {
-            for (Statement c : bs.statements()) {
-                if (containsBreak(c)) {
-                    return true;
-                }
-            }
-        } else if (s instanceof IfStatement i) {
-            return containsBreak(i.thenBranch())
-                    || (i.elseBranch() != null && containsBreak(i.elseBranch()));
-        }
-        return false;
     }
 
     /** 把语句中的 break 替换为 {@code return value}(递归嵌套块/if/循环). */
@@ -361,7 +313,7 @@ public class SourceCleanup implements RewriteRule {
                         ctx, displayName);
                 // 兜底:非 void 方法末尾仍可能正常完成(结构化/重写丢失尾部 return,
                 // 如共享 return 汇合块未被归入任何分支)——补默认值 return 保证可编译.
-                if (nonVoid && body != null && mayCompleteNormally(body)) {
+                if (nonVoid && body != null && StatementCompletion.mayCompleteNormally(body)) {
                     Expression dflt = defaultVal(md.returnType());
                     ReturnStatement ret = new ReturnStatement(dflt);
                     List<Statement> bs = body instanceof BlockStatement b
@@ -444,9 +396,9 @@ public class SourceCleanup implements RewriteRule {
         if (s instanceof BlockStatement bs) {
             List<Statement> stmts = new ArrayList<>();
             for (Statement c : bs.statements()) {
-                // 先按原始语句判断是否为泄漏清理块——递归清理会剥掉其
+                // 先按原始语句判断是否为泄漏清理块, 递归清理会剥掉其
                 // finally 中的 addSuppressed,使后续判断误以为不是清理块.
-                if (isLeakedTryResourceCleanup(c)) {
+                if (ResourceCleanupMatcher.isLeakedTryResourceCleanup(c)) {
                     reportFallback(FallbackLevel.SEMANTIC_REPAIR,
                             "leaked-try-resource-cleanup", null);
                     continue;
@@ -466,7 +418,7 @@ public class SourceCleanup implements RewriteRule {
             }
             Statement fin = t.finallyBody() != null
                     ? cleanupResourceArtifacts(t.finallyBody()) : null;
-            if (fin != null && isLeakedTryResourceCleanup(fin)) {
+            if (fin != null && ResourceCleanupMatcher.isLeakedTryResourceCleanup(fin)) {
                 reportFallback(FallbackLevel.SEMANTIC_REPAIR,
                         "leaked-try-resource-cleanup", null);
                 fin = null;
@@ -489,7 +441,7 @@ public class SourceCleanup implements RewriteRule {
             for (var cg : sw.cases()) {
                 List<Statement> body = new ArrayList<>();
                 for (Statement c : cg.body()) {
-                    if (isLeakedTryResourceCleanup(c)) {
+                    if (ResourceCleanupMatcher.isLeakedTryResourceCleanup(c)) {
                         changed = true;
                         continue;
                     }
@@ -515,95 +467,6 @@ public class SourceCleanup implements RewriteRule {
                     sy.monitorObject(), body)) : sy;
         }
         return s;
-    }
-
-    /**
-     * 判断语句是否为 javac try-with-resources 异常路径泄漏的清理块
-     * (仅含 close/addSuppressed,且至少包含一次 addSuppressed).
-     *
-     * @param s 待判断的语句
-     * @return 若为泄漏清理块返回 {@code true}
-     */
-    private boolean isLeakedTryResourceCleanup(Statement s) {
-        return s != null && containsAddSuppressed(s) && isCleanupOnlyStmt(s);
-    }
-
-    /** 语句(含嵌套结构)是否仅由 close/addSuppressed 调用组成. */
-    private boolean isCleanupOnlyStmt(Statement s) {
-        if (s == null) {
-            return true;
-        }
-        if (s instanceof BlockStatement bs) {
-            if (bs.statements().isEmpty()) {
-                return false;
-            }
-            for (Statement c : bs.statements()) {
-                if (!isCleanupOnlyStmt(c)) {
-                    return false;
-                }
-            }
-            return true;
-        }
-        if (s instanceof ExpressionStatement es && es.expression() instanceof InvocationExpr inv) {
-            return "close".equals(inv.methodName()) || "addSuppressed".equals(inv.methodName());
-        }
-        if (s instanceof IfStatement i) {
-            return isCleanupOnlyStmt(i.thenBranch())
-                    && (i.elseBranch() == null || isCleanupOnlyStmt(i.elseBranch()));
-        }
-        if (s instanceof TryStatement t) {
-            if (t.resources() != null && !t.resources().isEmpty()) {
-                return false;
-            }
-            boolean bodyOk = t.tryBody() == null || isCleanupOnlyStmt(t.tryBody());
-            boolean catchOk = true;
-            for (var c : t.catchClauses()) {
-                Statement cb = c.body();
-                boolean empty = cb == null
-                        || (cb instanceof BlockStatement b2 && b2.statements().isEmpty());
-                if (!empty && !isCleanupOnlyStmt(cb)) {
-                    catchOk = false;
-                    break;
-                }
-            }
-            boolean finOk = t.finallyBody() == null || isCleanupOnlyStmt(t.finallyBody());
-            return bodyOk && catchOk && finOk;
-        }
-        return false;
-    }
-
-    /** 语句(含嵌套块/if/try)中是否包含 addSuppressed 调用. */
-    private boolean containsAddSuppressed(Statement s) {
-        if (s == null) {
-            return false;
-        }
-        if (s instanceof ExpressionStatement es && es.expression() instanceof InvocationExpr inv) {
-            return "addSuppressed".equals(inv.methodName());
-        }
-        if (s instanceof BlockStatement bs) {
-            for (Statement c : bs.statements()) {
-                if (containsAddSuppressed(c)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (s instanceof IfStatement i) {
-            return containsAddSuppressed(i.thenBranch())
-                    || containsAddSuppressed(i.elseBranch());
-        }
-        if (s instanceof TryStatement t) {
-            if (containsAddSuppressed(t.tryBody())) {
-                return true;
-            }
-            for (var c : t.catchClauses()) {
-                if (containsAddSuppressed(c.body())) {
-                    return true;
-                }
-            }
-            return containsAddSuppressed(t.finallyBody());
-        }
-        return false;
     }
 
     /**
@@ -768,155 +631,6 @@ public class SourceCleanup implements RewriteRule {
         return s;
     }
 
-    /**
-     * 语句是否可能正常执行到末尾(保守判断,用于决定是否补默认 return).
-     *
-     * @param s 待判断的语句
-     * @return 若控制流可能从语句末尾流出返回 {@code true}
-     */
-    private static boolean mayCompleteNormally(Statement s) {
-        if (s == null) {
-            return true;
-        }
-        if (s instanceof ReturnStatement || s instanceof ThrowStatement
-                || s instanceof BreakStatement || s.kind() == com.bingbaihanji.bdec.ast.AstKind.CONTINUE) {
-            return false;
-        }
-        if (s instanceof BlockStatement bs) {
-            for (Statement c : bs.statements()) {
-                if (!mayCompleteNormally(c)) {
-                    return false;
-                }
-            }
-            return true;
-        }
-        if (s instanceof IfStatement i) {
-            if (mayCompleteNormally(i.thenBranch())) {
-                return true;
-            }
-            return i.elseBranch() == null || mayCompleteNormally(i.elseBranch());
-        }
-        if (s instanceof TryStatement t) {
-            if (t.finallyBody() != null && !mayCompleteNormally(t.finallyBody())) {
-                return false;
-            }
-            boolean tryMay = mayCompleteNormally(t.tryBody());
-            if (tryMay) {
-                return true;
-            }
-            for (var cc : t.catchClauses()) {
-                if (mayCompleteNormally(cc.body())) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (s instanceof com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement sy) {
-            return mayCompleteNormally(sy.body());
-        }
-        if (s instanceof LoopStatement l) {
-            if ((l.loopKind() == LoopStatement.LoopKind.WHILE
-                    || l.loopKind() == LoopStatement.LoopKind.DO_WHILE)
-                    && l.condition() instanceof LitExpr lit
-                    && Boolean.TRUE.equals(lit.value()) && !containsBreak(l.body())) {
-                return false; // while(true) 无 break 不会正常完成
-            }
-            return true;
-        }
-        if (s instanceof com.bingbaihanji.bdec.ast.stmt.SwitchStatement sw) {
-            return switchMayCompleteNormally(sw);
-        }
-        return true;
-    }
-
-    /** 语句在 switch case 内的控制流:是否贯穿到后续语句 / 是否以 break 完成 switch. */
-    private record SwitchFlow(boolean fallsThrough, boolean completesSwitch) {}
-
-    /** switch 语句是否可能正常完成(逐组模拟贯穿/break/return). */
-    private static boolean switchMayCompleteNormally(
-            com.bingbaihanji.bdec.ast.stmt.SwitchStatement sw) {
-        List<com.bingbaihanji.bdec.ast.stmt.SwitchStatement.CaseGroup> cases = sw.cases();
-        boolean hasDefault = false;
-        int n = cases.size();
-        boolean[] entryCompletes = new boolean[n];
-        boolean next = true; // 最后一组贯穿出 switch → switch 正常完成
-        for (int i = n - 1; i >= 0; i--) {
-            var cg = cases.get(i);
-            if (cg.isDefault()) {
-                hasDefault = true;
-            }
-            SwitchFlow f = switchFlowOfBlock(cg.body());
-            entryCompletes[i] = f.completesSwitch() || (f.fallsThrough() && next);
-            next = entryCompletes[i];
-        }
-        if (!hasDefault) {
-            return true;
-        }
-        for (boolean b : entryCompletes) {
-            if (b) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static SwitchFlow switchFlowOfBlock(List<Statement> stmts) {
-        boolean falls = true;
-        boolean completes = false;
-        for (Statement c : stmts) {
-            if (!falls) {
-                break;
-            }
-            SwitchFlow f = switchFlowOf(c);
-            completes |= f.completesSwitch();
-            falls = f.fallsThrough();
-        }
-        return new SwitchFlow(falls, completes);
-    }
-
-    private static SwitchFlow switchFlowOf(Statement s) {
-        if (s == null) {
-            return new SwitchFlow(true, false);
-        }
-        if (s instanceof ReturnStatement || s instanceof ThrowStatement) {
-            return new SwitchFlow(false, false);
-        }
-        if (s instanceof BreakStatement) {
-            return new SwitchFlow(false, true);
-        }
-        if (s.kind() == com.bingbaihanji.bdec.ast.AstKind.CONTINUE) {
-            return new SwitchFlow(false, false);
-        }
-        if (s instanceof BlockStatement bs) {
-            return switchFlowOfBlock(bs.statements());
-        }
-        if (s instanceof IfStatement i) {
-            SwitchFlow t = switchFlowOf(i.thenBranch());
-            SwitchFlow e = i.elseBranch() != null
-                    ? switchFlowOf(i.elseBranch()) : new SwitchFlow(true, false);
-            return new SwitchFlow(t.fallsThrough() || e.fallsThrough(),
-                    t.completesSwitch() || e.completesSwitch());
-        }
-        if (s instanceof TryStatement t) {
-            SwitchFlow tf = switchFlowOf(t.tryBody());
-            boolean falls = tf.fallsThrough();
-            boolean completes = tf.completesSwitch();
-            for (var cc : t.catchClauses()) {
-                SwitchFlow cf = switchFlowOf(cc.body());
-                falls |= cf.fallsThrough();
-                completes |= cf.completesSwitch();
-            }
-            if (t.finallyBody() != null) {
-                SwitchFlow ff = switchFlowOf(t.finallyBody());
-                if (!ff.fallsThrough()) {
-                    return new SwitchFlow(false, ff.completesSwitch());
-                }
-            }
-            return new SwitchFlow(falls, completes);
-        }
-        return new SwitchFlow(true, false);
-    }
-
     /** 递归收集语句(含嵌套控制流)中引用的变量名. */
     private void collectReferencedVars(Statement s, Set<String> out) {
         if (s == null) {
@@ -1038,8 +752,7 @@ public class SourceCleanup implements RewriteRule {
                 // try 后死代码 return Y → 循环内 break 改 return X,循环正常退出 return Y,
                 // 移除死代码(如 equals 的 while 内 break 应为 return false,正常退出 return true).
                 stmts = repairBreakLoopReturn(stmts);
-                // 移除空 if-else(两分支均为空且条件无副作用):
-                // 值三元纯菱形抑制后残留(如 toString 的 if (value != this) {} else {}).
+                // 清理三元表达式还原后残留的空分支, 保留可能产生副作用或抛错的条件.
                 stmts = removeEmptyIfs(stmts);
 
                 List<Statement> cleaned = new ArrayList<>();
@@ -1550,7 +1263,7 @@ public class SourceCleanup implements RewriteRule {
                 if (loopIdx >= 0 && retIdx >= 0) {
                     LoopStatement loop = (LoopStatement) tbStmts.get(loopIdx);
                     ReturnStatement postLoopRet = (ReturnStatement) tbStmts.get(retIdx);
-                    if (containsBreak(loop.body())) {
+                    if (StatementCompletion.containsBreak(loop.body())) {
                         // 循环内 break → return X;循环后 return X → return Y(正常退出);移除死代码
                         Statement newLoop = replaceBreaksWithReturn(loop, postLoopRet.value());
                         List<Statement> newTryBody = new ArrayList<>();
@@ -1902,7 +1615,7 @@ public class SourceCleanup implements RewriteRule {
             String typeName = null;
             Expression cond = ce.condition();
             if (cond instanceof BinExpr be
-                    && be.operator() == com.bingbaihanji.bdec.ast.expr.BinaryOperator.INSTANCEOF
+                    && be.operator() == com.bingbaihanji.bdec.model.BinaryOperator.INSTANCEOF
                     && be.right() instanceof VarExpr tv) {
                 tested = be.left();
                 typeName = tv.name();
@@ -1921,7 +1634,7 @@ public class SourceCleanup implements RewriteRule {
             reportFallback(FallbackLevel.SEMANTIC_REPAIR,
                     "repair-pattern-ternary", name + " instanceof " + typeName);
             Expression newCond = new BinExpr(
-                    com.bingbaihanji.bdec.ast.expr.BinaryOperator.INSTANCEOF,
+                    com.bingbaihanji.bdec.model.BinaryOperator.INSTANCEOF,
                     tested, new VarExpr(typeName + " " + name));
             var folded = new com.bingbaihanji.bdec.ast.expr.CondExpr(newCond, ce.trueExpr(), ce.falseExpr());
             out.set(i + 1, Statement.folded(new ReturnStatement(folded), vd, rs));
@@ -2097,7 +1810,7 @@ public class SourceCleanup implements RewriteRule {
      */
     private void collectPatternVars(Expression e, Set<String> out) {
         if (e instanceof BinExpr b
-                && b.operator() == com.bingbaihanji.bdec.ast.expr.BinaryOperator.INSTANCEOF
+                && b.operator() == com.bingbaihanji.bdec.model.BinaryOperator.INSTANCEOF
                 && b.right() instanceof VarExpr tv) {
             String pattern = tv.name();
             int open = pattern.indexOf('(');
@@ -2158,7 +1871,7 @@ public class SourceCleanup implements RewriteRule {
     /** 递归收集表达式中的 instanceof 模式变量(仅 "Type name" 简单模式). */
     private void collectPatternVarsInExpr(Expression e, Set<String> out) {
         if (e instanceof BinExpr b
-                && b.operator() == com.bingbaihanji.bdec.ast.expr.BinaryOperator.INSTANCEOF
+                && b.operator() == com.bingbaihanji.bdec.model.BinaryOperator.INSTANCEOF
                 && b.right() instanceof VarExpr tv) {
             String[] tokens = tv.name().trim().split("\\s+");
             if (tokens.length >= 2) {

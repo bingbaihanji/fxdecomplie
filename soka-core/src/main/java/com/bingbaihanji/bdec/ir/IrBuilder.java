@@ -1,7 +1,6 @@
 package com.bingbaihanji.bdec.ir;
 
 import com.bingbaihanji.bdec.DecompileContext;
-import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
 import com.bingbaihanji.bdec.bytecode.model.SyntheticAccess;
 import com.bingbaihanji.bdec.bytecode.model.ClassFileModel;
 import com.bingbaihanji.bdec.bytecode.model.Instruction;
@@ -73,22 +72,14 @@ public final class IrBuilder {
      */
     private ClassFileModel selfClass = null;
 
-    /** handleInvoke 解析到的自类方法泛型参数(下一条 invoke 指令设置用). */
-    private List<JavaType> pendingGenericParams = null;
+    // 本次构建的泛型签名解析与绑定.
+    private MethodSignatureBinder signatures;
 
     /**
      * 反编译上下文(可为 null):用于解析非当前类(如匿名类的外层 ArrayMap)
      * 的方法泛型签名,供参数强转.仅 build 期间有效.
      */
     private DecompileContext decompileContext = null;
-
-    /**
-     * 判断一个值是否为类别2类型(long或double,在JVM操作数栈中占用两个槽位).
-     */
-    private static boolean isCategory2(Value v) {
-        return v.type() != null && (v.type().kind() == TypeKind.LONG
-                || v.type().kind() == TypeKind.DOUBLE);
-    }
 
     /**
      * 沿InstructionRef链追溯底层常量值.
@@ -146,68 +137,6 @@ public final class IrBuilder {
         };
     }
 
-    // ── 主模拟 — 模拟一个基本块 ───────────────────────────────────────
-
-    /**
-     * 类签名中的类型参数(如 {@code [K, V]}).
-     */
-    private static JavaType[] classTypeParams(String classSignature) {
-        if (classSignature == null || classSignature.isEmpty()) {
-            return new JavaType[0];
-        }
-        List<String> names = SignatureParser.extractTypeParams(classSignature);
-        JavaType[] result = new JavaType[names.size()];
-        for (int i = 0; i < names.size(); i++) {
-            result[i] = JavaType.typeVariable(names.get(i));
-        }
-        return result;
-    }
-
-    /** 方法签名中的泛型参数类型(含类型变量,如 (TK;TV;) → [K, V]);无签名返回 null. */
-    private static JavaType[] genericParamTypes(MethodModel method) {
-        String sig = method.signature();
-        if (sig == null || sig.isEmpty()) {
-            return null;
-        }
-        try {
-            JavaType[] parts = SignatureParser.parseMethodSignature(sig);
-            if (parts == null || parts.length < 1) {
-                return null;
-            }
-            return java.util.Arrays.copyOfRange(parts, 0, parts.length - 1);
-        } catch (Exception ignored) {
-            return null;
-        }
-    }
-
-    /** 在给定类文件模型中按 (方法名, 描述符) 查找方法泛型签名. */
-    private static SelfMethodSig findInModel(ClassFileModel model, String methodName,
-                                             String descriptor) {
-        if (model == null) {
-            return null;
-        }
-        for (MethodModel m : model.methods()) {
-            if (!methodName.equals(m.name()) || !descriptor.equals(m.descriptor())) {
-                continue;
-            }
-            String sig = m.signature();
-            if (sig == null || sig.isEmpty()) {
-                return null;
-            }
-            try {
-                JavaType[] parts = SignatureParser.parseMethodSignature(sig);
-                if (parts == null || parts.length < 1) {
-                    return null;
-                }
-                JavaType[] sigParams = java.util.Arrays.copyOfRange(parts, 0, parts.length - 1);
-                return new SelfMethodSig(sigParams, parts[parts.length - 1]);
-            } catch (Exception ignored) {
-                return null;
-            }
-        }
-        return null;
-    }
-
     /**
      * 通过对每个基本块进行符号执行,从控制流图构建线性IR.
      *
@@ -247,6 +176,7 @@ public final class IrBuilder {
         this.selfClass = selfClass;
         phiTypes = new PhiTypes(context, selfClass);
         this.decompileContext = context;
+        this.signatures = new MethodSignatureBinder(selfClass, context);
         this.currentBootstrapMethods = bootstrapMethods != null
                 ? bootstrapMethods : Collections.emptyList();
         List<IrInstruction> allInstructions = new ArrayList<>();
@@ -271,7 +201,7 @@ public final class IrBuilder {
             // 槽位0 = 'this'.类型设为自类泛型形态(如 Cache<K,V>),而非
             // Object——否则 this.get(key) 的接收者类型无实参,泛型返回
             // 推断("this.get 返回 V")无法触发,get 被擦成 Object.
-            JavaType thisType = selfType();
+            JavaType thisType = signatures.selfType();
             Variable thisVar = new Variable(slot, 0, thisType, false, slot);
             thisVar.setName("this");
             variables.add(thisVar);
@@ -281,7 +211,7 @@ public final class IrBuilder {
         if (method.parameterTypes() != null) {
             // 泛型签名参数(如 (TK;TV;)):参数变量用类型变量 K/V 而非擦除的 Object,
             // 使调用点实参保持 K/V,避免冗余强转(如 put((K) key) 的 key 本就是 K).
-            JavaType[] genericParams = genericParamTypes(method);
+            JavaType[] genericParams = MethodSignatureBinder.genericParamTypes(method);
             int paramIdx = 0;
             for (JavaType pt : method.parameterTypes()) {
                 if (slot < maxLocals) {
@@ -354,71 +284,6 @@ public final class IrBuilder {
         var ir = new LinearIr(method, cfg, allInstructions, variables);
         ir.bindLocalPhis(new LocalSsa(ir, phiTypes).analyze());
         return ir;
-    }
-
-    /**
-     * {@code this} 的类型:自类泛型形态(如 {@code Cache<K,V>}).
-     *
-     * <p>从类 Signature 属性提取类型参数名,构造
-     * {@code TYPE_VARIABLE(K)} 作为类型实参;无签名或解析失败时
-     * 回退 Object(保持旧行为).</p>
-     */
-    private JavaType selfType() {
-        if (selfClass != null) {
-            String sig = selfClass.signature();
-            if (sig != null && !sig.isEmpty()) {
-                try {
-                    List<String> typeParams = SignatureParser.extractTypeParams(sig);
-                    if (!typeParams.isEmpty()) {
-                        String internal = selfClass.internalName();
-                        List<JavaType> args = new ArrayList<>(typeParams.size());
-                        for (String tp : typeParams) {
-                            args.add(JavaType.typeVariable(tp));
-                        }
-                        return new JavaType(TypeKind.CLASS, internal,
-                                "L" + internal + ";", args, 0);
-                    }
-                } catch (Exception ignored) {
-                    // 签名解析失败:回退 Object
-                }
-            }
-        }
-        return JavaType.classType("java/lang/Object");
-    }
-
-    /**
-     * 声明类方法签名查找:按 (声明类, 方法名, 描述符) 定位方法,取 Signature
-     * 属性(如 {@code (TK;)TV;})解析出含类型变量的参数/返回类型.先在当前类
-     * (selfClass)中查,再尝试经 {@link DecompileContext} 加载声明类字节码
-     * (覆盖匿名类调用外层类方法等跨类场景).匹配失败/无签名返回 {@code null}.
-     * 调用方分别做返回类型推断(经 {@link GenericMethodResolver#inferFromSignature})
-     * 与参数强转(记录泛型参数).
-     */
-    private SelfMethodSig findDeclaredMethodSignature(String declaringClass,
-                                                      String methodName, String descriptor) {
-        if (declaringClass == null) {
-            return null;
-        }
-        String selfName = selfClass != null ? selfClass.internalName() : null;
-        if (declaringClass.equals(selfName)) {
-            SelfMethodSig self = findInModel(selfClass, methodName, descriptor);
-            if (self != null) {
-                return self;
-            }
-        }
-        // 跨类:匿名类调用外层方法等——经 context 加载声明类字节码解析签名
-        if (decompileContext != null && !declaringClass.equals(selfName)) {
-            try {
-                byte[] bytes = decompileContext.loadClassBytes(declaringClass);
-                if (bytes != null) {
-                    ClassFileModel cfm = new ClassFileReader().read(declaringClass, bytes);
-                    return findInModel(cfm, methodName, descriptor);
-                }
-            } catch (Exception ignored) {
-                // 加载/解析失败:保持默认行为
-            }
-        }
-        return null;
     }
 
     /**
@@ -692,8 +557,8 @@ public final class IrBuilder {
                 // 栈操作
                 case NOP -> {
                 }
-                case POP, POP2 -> handlePop(op, stack);
-                case DUP, DUP_X1, DUP_X2, DUP2, DUP2_X1, DUP2_X2, SWAP -> handleDup(op, stack);
+                case POP, POP2 -> JvmStackOps.handlePop(op, stack);
+                case DUP, DUP_X1, DUP_X2, DUP2, DUP2_X1, DUP2_X2, SWAP -> JvmStackOps.handleDup(op, stack);
 
                 // 常量
                 case ACONST_NULL, ICONST_M1, ICONST_0, ICONST_1, ICONST_2,
@@ -823,291 +688,7 @@ public final class IrBuilder {
         return new FrameState(stack, locals);
     }
 
-    /**
-     * 处理POP/POP2操作码,从操作数栈弹出值.
-     * <p>category 2 值(long/double)在 IR 模型中只用一个 {@link Value} 表示,
-     * 但在 JVM 操作数栈中占两个槽位.POP2 在栈顶为 category 2 值时只弹出一个
-     * Value 即已完成两个槽位的弹出;栈顶为 category 1 值时才弹出两个 Value
-     * (参照 CFR {@code OperationFactoryPop2}).</p>
-     */
-    private void handlePop(Opcode op, Deque<Value> stack) {
-        if (stack.isEmpty()) {
-            return;
-        }
-        if (op == Opcode.POP) {
-            stack.pop();
-            return;
-        }
-        // POP2:category 2 值占两个槽位,单个 Value 即满足;否则弹出两个 category 1 值.
-        Value v1 = stack.pop();
-        if (isCategory2(v1)) {
-            return;
-        }
-        if (!stack.isEmpty()) {
-            stack.pop();
-        } else {
-            // 栈不足(非法字节码):恢复原顺序,不静默改变栈.
-            stack.push(v1);
-        }
-    }
-
     // ── 常量 ───────────────────────────────────────────────────────
-
-    /**
-     * 处理DUP系列操作码,复制或交换操作数栈上的值.
-     * <p>category 2 值(long/double)在 IR 模型中只用一个 {@link Value} 表示,
-     * 但按 JVM 规则占两个栈槽位.各 form 的判定与弹出/压入顺序参照 CFR
-     * {@code OperationFactoryDup}/{@code OperationFactoryDupX1}/
-     * {@code OperationFactoryDupX2}/{@code OperationFactoryDup2X1}/
-     * {@code OperationFactoryDup2X2}:每个 form 都先按栈顶优先弹出所需的值,
-     * 判定类型后再按"栈底优先"顺序压回(即 push 序列的最后一个值位于栈顶).</p>
-     */
-    private void handleDup(Opcode op, Deque<Value> stack) {
-        switch (op) {
-            case DUP -> {
-                if (stack.isEmpty()) {
-                    return;
-                }
-                Value v = stack.pop();
-                stack.push(v);
-                stack.push(v);
-            }
-            case DUP_X1 -> {
-                if (stack.size() < 2) {
-                    return;
-                }
-                Value v1 = stack.pop(), v2 = stack.pop();
-                // DUP_X1 要求两个值均为 category 1;非法 form 恢复原顺序.
-                if (isCategory2(v1) || isCategory2(v2)) {
-                    stack.push(v2);
-                    stack.push(v1);
-                    return;
-                }
-                stack.push(v1);
-                stack.push(v2);
-                stack.push(v1);
-            }
-            case DUP_X2 -> {
-                if (stack.isEmpty()) {
-                    return;
-                }
-                Value v1 = stack.pop();
-                if (stack.isEmpty()) {
-                    // 栈不足:恢复原顺序.
-                    stack.push(v1);
-                    return;
-                }
-                Value v2 = stack.pop();
-                if (isCategory2(v2)) {
-                    // form 2: v2 为 category 2,v1 必须为 category 1.
-                    // 原栈(v2, v1) → 新栈(v1, v2, v1).
-                    if (isCategory2(v1)) {
-                        // 非法 form:恢复原顺序.
-                        stack.push(v2);
-                        stack.push(v1);
-                        return;
-                    }
-                    stack.push(v1);
-                    stack.push(v2);
-                    stack.push(v1);
-                } else {
-                    // form 1: v1/v2/v3 均为 category 1 —— 需要再弹出 v3.
-                    if (stack.isEmpty()) {
-                        // 栈不足:恢复原顺序.
-                        stack.push(v2);
-                        stack.push(v1);
-                        return;
-                    }
-                    Value v3 = stack.pop();
-                    if (isCategory2(v3)) {
-                        // 非法 form:三者均须为 category 1,恢复原顺序.
-                        stack.push(v3);
-                        stack.push(v2);
-                        stack.push(v1);
-                        return;
-                    }
-                    // 原栈(v3, v2, v1) → 新栈(v1, v3, v2, v1).
-                    stack.push(v1);
-                    stack.push(v3);
-                    stack.push(v2);
-                    stack.push(v1);
-                }
-            }
-            case DUP2_X1 -> {
-                if (stack.isEmpty()) {
-                    return;
-                }
-                Value v1 = stack.pop();
-                if (isCategory2(v1)) {
-                    // form 2(top 为 category 2): v1 为 category 2,v2 必须为 category 1.
-                    // 原栈(v2, v1) → 新栈(v1, v2, v1).
-                    if (stack.isEmpty()) {
-                        stack.push(v1);
-                        return;
-                    }
-                    Value v2 = stack.pop();
-                    if (isCategory2(v2)) {
-                        // 非法 form:恢复原顺序.
-                        stack.push(v2);
-                        stack.push(v1);
-                        return;
-                    }
-                    stack.push(v1);
-                    stack.push(v2);
-                    stack.push(v1);
-                } else {
-                    // form 1(三个 category 1): v1/v2/v3 均须为 category 1.
-                    if (stack.isEmpty()) {
-                        stack.push(v1);
-                        return;
-                    }
-                    Value v2 = stack.pop();
-                    if (isCategory2(v2) || stack.isEmpty()) {
-                        // 非法 form 或栈不足:恢复原顺序.
-                        stack.push(v2);
-                        stack.push(v1);
-                        return;
-                    }
-                    Value v3 = stack.pop();
-                    if (isCategory2(v3)) {
-                        // 非法 form(第三个值也必须为 category 1):恢复原顺序.
-                        stack.push(v3);
-                        stack.push(v2);
-                        stack.push(v1);
-                        return;
-                    }
-                    // 原栈(v3, v2, v1) → 新栈(v2, v1, v3, v2, v1).
-                    stack.push(v2);
-                    stack.push(v1);
-                    stack.push(v3);
-                    stack.push(v2);
-                    stack.push(v1);
-                }
-            }
-            case DUP2_X2 -> {
-                if (stack.isEmpty()) {
-                    return;
-                }
-                Value v1 = stack.pop();
-                if (isCategory2(v1)) {
-                    if (stack.isEmpty()) {
-                        stack.push(v1);
-                        return;
-                    }
-                    Value v2 = stack.pop();
-                    if (isCategory2(v2)) {
-                        // form 4: v1/v2 均为 category 2.
-                        // 原栈(v2, v1) → 新栈(v1, v2, v1).
-                        stack.push(v1);
-                        stack.push(v2);
-                        stack.push(v1);
-                    } else if (stack.isEmpty()) {
-                        // form 2 需要 v3,栈不足:恢复原顺序.
-                        stack.push(v2);
-                        stack.push(v1);
-                    } else {
-                        // form 2: v1 为 category 2,v2/v3 为 category 1.
-                        Value v3 = stack.pop();
-                        if (isCategory2(v3)) {
-                            // 非法 form:恢复原顺序.
-                            stack.push(v3);
-                            stack.push(v2);
-                            stack.push(v1);
-                            return;
-                        }
-                        // 原栈(v3, v2, v1) → 新栈(v1, v3, v2, v1).
-                        stack.push(v1);
-                        stack.push(v3);
-                        stack.push(v2);
-                        stack.push(v1);
-                    }
-                } else {
-                    // v1 为 category 1,需要 v2/v3.
-                    if (stack.isEmpty()) {
-                        stack.push(v1);
-                        return;
-                    }
-                    Value v2 = stack.pop();
-                    if (isCategory2(v2) || stack.isEmpty()) {
-                        // 非法 form(v2 必须为 category 1)或栈不足:恢复原顺序.
-                        stack.push(v2);
-                        stack.push(v1);
-                        return;
-                    }
-                    Value v3 = stack.pop();
-                    if (isCategory2(v3)) {
-                        // form 3: v1/v2 为 category 1,v3 为 category 2.
-                        // 原栈(v3, v2, v1) → 新栈(v2, v1, v3, v2, v1).
-                        stack.push(v2);
-                        stack.push(v1);
-                        stack.push(v3);
-                        stack.push(v2);
-                        stack.push(v1);
-                    } else {
-                        // form 1: v1/v2/v3 均为 category 1,需要再弹出 v4.
-                        if (stack.isEmpty()) {
-                            // 栈不足:恢复原顺序.
-                            stack.push(v3);
-                            stack.push(v2);
-                            stack.push(v1);
-                            return;
-                        }
-                        Value v4 = stack.pop();
-                        if (isCategory2(v4)) {
-                            // 非法 form:恢复原顺序.
-                            stack.push(v4);
-                            stack.push(v3);
-                            stack.push(v2);
-                            stack.push(v1);
-                            return;
-                        }
-                        // 原栈(v4, v3, v2, v1) → 新栈(v2, v1, v4, v3, v2, v1).
-                        stack.push(v2);
-                        stack.push(v1);
-                        stack.push(v4);
-                        stack.push(v3);
-                        stack.push(v2);
-                        stack.push(v1);
-                    }
-                }
-            }
-            case DUP2 -> {
-                if (stack.isEmpty()) {
-                    return;
-                }
-                Value v1 = stack.pop();
-                if (isCategory2(v1)) {
-                    // 栈顶值为long/double(类别2)——只复制该项
-                    stack.push(v1);
-                    stack.push(v1);
-                } else if (!stack.isEmpty()) {
-                    // 栈顶两个值均为类别1——复制两个
-                    Value v2 = stack.pop();
-                    // DUP2 form1 要求两个值均为 category 1;非法 form 恢复原顺序.
-                    if (isCategory2(v2)) {
-                        stack.push(v2);
-                        stack.push(v1);
-                        return;
-                    }
-                    stack.push(v2);
-                    stack.push(v1);
-                    stack.push(v2);
-                    stack.push(v1);
-                } else {
-                    stack.push(v1);
-                    stack.push(v1);
-                }
-            }
-            case SWAP -> {
-                if (stack.size() < 2) {
-                    return;
-                }
-                Value v1 = stack.pop(), v2 = stack.pop();
-                stack.push(v1);
-                stack.push(v2);
-            }
-        }
-    }
 
     /**
      * 处理各种iconst/lconst/fconst/dconst和bipush/sipush常量加载.
@@ -1508,7 +1089,6 @@ public final class IrBuilder {
     private void handleInvoke(Opcode op, Instruction insn, Deque<Value> stack,
                               List<IrInstruction> instructions, ConstantPoolEntry[] cp,
                               int offset, int blockId) {
-        pendingGenericParams = null;
         int cpIdx = insn.rawOperands().isEmpty() ? 0 : insn.rawOperands().get(0);
         int argCount = 0;
         JavaType returnType = JavaType.classType("java/lang/Object");
@@ -1610,68 +1190,10 @@ public final class IrBuilder {
             }
         }
 
-        // 从调用点实参 + 方法泛型签名推断返回类型的泛型参数
-        // (反射取 java.* 方法签名,绑定类型变量;如 Map.of("a",1) → Map<String,Integer>)
-        if (op != Opcode.INVOKESTATIC && receiver != null) {
-            // 实例方法:接收者的类型实参替换类类型变量
-            // (如 List<String> l 的 l.get(0) → String,供冗余强转抑制)
-            JavaType recvType = receiver instanceof Variable rv && rv.genericType() != null
-                    ? rv.genericType() : receiver.type();
-            returnType = GenericMethodResolver.inferInstanceReturnType(declaringClass,
-                    methodName, recvType, returnType, paramTypes, args);
-            // 声明类方法:被反编译的类自身方法(如 Cache<K,V> 接口的 get)或
-            // 上下文可加载的类(如匿名类的外层 ArrayMap)的泛型签名在 ClassFileModel
-            // 中可得,反射路径不覆盖用户类——据此把 this.get(key) 返回类型还原为 V
-            // (否则擦除为 Object).仅实例调用(静态方法无接收者,类类型变量不适用,
-            // 且 receiver==null 时取 receiver.type() 会 NPE 损坏方法 IR).
-            if (declaringClass != null && methodName != null && methodDesc != null) {
-                SelfMethodSig sig = findDeclaredMethodSignature(
-                        declaringClass, methodName, methodDesc);
-                if (sig != null) {
-                    // 仅当前类的方法签名含类类型参数(跨类加载的 ArrayMap 签名
-                    // 无此上下文,类类型变量不参与返回推断,参数强转不受影响)
-                    String classSig = declaringClass.equals(selfClass != null
-                            ? selfClass.internalName() : null)
-                            ? selfClass.signature() : null;
-                    JavaType sigRet = GenericMethodResolver.inferFromSignature(
-                            sig.paramTypes(), sig.returnType(),
-                            classTypeParams(classSig),
-                            recvType, returnType, args);
-                    if (sigRet != null) {
-                        returnType = sigRet;
-                    }
-                    // 记录泛型参数类型,供 ExprTranslator 对擦除为 Object 的
-                    // 实参插入 (K)/(V) 强转(如 readObject 的 put(key,value)).
-                    // 跨类(JDK)方法形参须绑定到接收者类型实参:Predicate.test 的
-                    // T 在调用类不在作用域,直接记录会插 (T) 未定义变量;绑定为
-                    // ? super E 后经 wildcardBound 转 E.自类路径(类签名可得)
-                    // 恒等绑定保留在作用域类型变量.无法绑定(原始接收者/反射失败)
-                    // 返回 null → 不设泛型参数(避免未绑定类型变量强转).
-                    JavaType[] boundParams = GenericMethodResolver.bindParamsToReceiver(
-                            sig.paramTypes(),
-                            classTypeParams(classSig),
-                            declaringClass, recvType);
-                    pendingGenericParams = boundParams != null
-                            ? java.util.Arrays.asList(boundParams) : null;
-                } else if (declaringClass.startsWith("java/")
-                        || declaringClass.startsWith("javax/")) {
-                    // JDK 实例方法的参数泛型绑定:如 List<T>.add(T) 的 T 经
-                    // 接收者 List<T> 绑定为 T,实参擦除为 WorldObject 时
-                    // ExprTranslator 插入 (T) 强转.
-                    JavaType[] gp = GenericMethodResolver.genericParamTypes(
-                            declaringClass, methodName, paramTypes);
-                    if (gp != null) {
-                        JavaType[] boundParams = GenericMethodResolver.bindParamsToReceiver(
-                                gp, null, declaringClass, recvType);
-                        pendingGenericParams = boundParams != null
-                                ? java.util.Arrays.asList(boundParams) : null;
-                    }
-                }
-            }
-        } else {
-            returnType = GenericMethodResolver.inferGenericReturnType(declaringClass, methodName,
-                    returnType, paramTypes, args);
-        }
+        // 实参折叠后再按调用点绑定泛型签名.
+        var binding = signatures.bind(op, receiver, declaringClass, methodName, methodDesc,
+                returnType, paramTypes, args);
+        returnType = binding.returnType();
 
         // 记录 boolean 参数位置:实参中的 int 0/1(如 cond ? 0 : 1)翻译后需转为布尔字面量.
         StringBuilder boolArgs = new StringBuilder();
@@ -1703,10 +1225,10 @@ public final class IrBuilder {
         }
         if (selfClass != null && selfClass.internalName().equals(declaringClass)
                 && paramTypes != null && methodDesc != null && methodDesc.contains("Ljava/lang/Object;")) {
-            preserveObjectOverload(inv, methodName, methodDesc, paramTypes);
+            signatures.preserveObjectOverload(inv, methodName, methodDesc, paramTypes);
         }
-        if (pendingGenericParams != null) {
-            inv.setGenericParamTypes(pendingGenericParams);
+        if (binding.genericParams() != null) {
+            inv.setGenericParamTypes(binding.genericParams());
         }
         instructions.add(inv);
 
@@ -1734,33 +1256,6 @@ public final class IrBuilder {
         if (returnType.kind() != TypeKind.VOID) {
             inv.setResultValue(new InstructionRef(inv, returnType));
             stack.push(new InstructionRef(inv, returnType));
-        }
-    }
-
-    /** 推断出的 {@code List<String>.get} 等可能令 javac 改选更窄的重载. 仅保护有确切描述符的普通方法. */
-    private void preserveObjectOverload(IrInstruction call, String name, String descriptor, JavaType[] params) {
-        boolean found = false;
-        Set<Integer> positions = new HashSet<>();
-        for (var method : selfClass.methods()) {
-            if (!method.name().equals(name) || (method.accessFlags() & AccessFlags.ACC_BRIDGE) != 0) {
-                continue;
-            }
-            if (descriptor.equals(method.descriptor())) {
-                found = method.signature() == null || method.signature().isEmpty();
-                continue;
-            }
-            var other = TypeResolver.parseMethodParameterTypes(method.descriptor());
-            if (other.length != params.length) {
-                continue;
-            }
-            for (int i = 0; i < params.length; i++) {
-                if ("java/lang/Object".equals(params[i].internalName()) && !params[i].equals(other[i])) {
-                    positions.add(i);
-                }
-            }
-        }
-        if (found && !positions.isEmpty()) {
-            call.addAnnotation(SemanticAnnotation.of(SemanticTag.OBJECT_OVERLOAD_ARGS, "positions", Set.copyOf(positions)));
         }
     }
 
@@ -2198,9 +1693,5 @@ public final class IrBuilder {
             case I2S -> JavaType.SHORT;
             default -> JavaType.INT;
         };
-    }
-
-    /** 自类方法的泛型签名:参数类型与返回类型(含类型变量). */
-    private record SelfMethodSig(JavaType[] paramTypes, JavaType returnType) {
     }
 }

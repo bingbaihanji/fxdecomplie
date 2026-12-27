@@ -1,7 +1,6 @@
 package com.bingbaihanji.bdec.ir;
 
 import com.bingbaihanji.bdec.bytecode.parser.SignatureParser;
-import com.bingbaihanji.bdec.structuring.ExprCleanup;
 import com.bingbaihanji.bdec.type.JavaType;
 import com.bingbaihanji.bdec.type.TypeKind;
 
@@ -389,7 +388,7 @@ public final class GenericMethodResolver {
      * 直接作为泛型参数会插入 {@code (T) x} 强转到未定义类型变量(编译错误).
      * 当接收者携带泛型实参(如 {@code param0 : Predicate<? super E>})时,
      * 按位置把类类型参数绑定为接收者实参 → {@code test} 形参变为 {@code ? super E},
-     * 强转目标经 {@link ExprCleanup#wildcardBound} 得 {@code E}({@code (E) x}).</p>
+     * 强转目标经 {@code wildcardBound} 得 {@code E}({@code (E) x}).</p>
      *
      * <p>两个来源的类类型参数:</p>
      * <ul>

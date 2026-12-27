@@ -1,4 +1,4 @@
-package com.bingbaihanji.bdec.ast.expr;
+package com.bingbaihanji.bdec.model;
 
 /**
  * 二元运算符枚举.

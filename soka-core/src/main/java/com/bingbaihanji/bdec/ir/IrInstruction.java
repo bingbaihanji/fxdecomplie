@@ -1,6 +1,6 @@
 package com.bingbaihanji.bdec.ir;
 
-import com.bingbaihanji.bdec.ast.expr.BinaryOperator;
+import com.bingbaihanji.bdec.model.BinaryOperator;
 import com.bingbaihanji.bdec.semantic.SemanticAnnotation;
 import com.bingbaihanji.bdec.semantic.SemanticTag;
 import com.bingbaihanji.bdec.type.JavaType;

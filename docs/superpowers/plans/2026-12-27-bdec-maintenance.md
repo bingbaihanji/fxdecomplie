@@ -15,19 +15,21 @@
 每一批 A/B 独立写集, 子代理不提交; 主代理负责公共接线、逐项核对需求及代码质量、修复、验收与提交. 失败就停在当前批, 不混入下一批. 独立仓库用 `git diff --cached --check`、`git checkout-index --all --prefix=<空目录>/`、`mvn -B -ntp -f <空目录>/pom.xml clean test` 隔离验证. 纯拆分对照 diting 四组 224 个输出, 语义修改核查差异与 `python tools/compare_quality.py <基准> <结果> --check-p0`. 不得隐去 APK 的 7 个占位类. 先提交独立 master, 按提交差异同步 B 到 soka-core, 更新 DecompilerTypeEnum 版本, IDEA 构建和 `./mvnw.cmd -B -ntp clean package`, 再提交 Soka master.
 
 ## M1 职责与依赖方向
-- [ ] A: B/ast/rewrite/SourceCleanup.java 拆出正常完成分析和资源残留识别, 不调换规则顺序.
-- [ ] B: B/ir/IrBuilder.java 拆出 JVM 栈变换与方法签名绑定, 不改变槽宽或调用约束.
-- [ ] 主: B/ir/ForLoopRecognizer.java 移入 ast/rewrite, BinaryOperator 和 UnaryOperator 移到公共模型, 清除 ir 对 ast、structuring 的 import, 复核所有引用. 验收输出无漂移.
+- [x] A: B/ast/rewrite/SourceCleanup.java 拆出正常完成分析和资源残留识别, 不调换规则顺序.
+- [x] B: B/ir/IrBuilder.java 拆出 JVM 栈变换与方法签名绑定, 不改变槽宽或调用约束.
+- [x] 主: B/ir/ForLoopRecognizer.java 移入 ast/rewrite, BinaryOperator 和 UnaryOperator 移到公共模型, 清除 ir 对 ast、structuring 的 import, 复核所有引用. 验收输出无漂移.
 
 ## M2 验证层与类型约束
-- [ ] A: B/verify 对 AST 的求值、副作用、潜在异常提供独立保守判据, 接入空分支删除等真实改写.
-- [ ] B: 从 B/ir/PhiTypes.java、CollectionTypes.java 提取共用类型约束, 明确未知、冲突和确定证据, 不强行收窄重载.
-- [ ] 主: 审查 B/ast/rewrite/ArrayInlineRewriter.java 的唯一使用、定义顺序、异常边界及来源; 保留不满足条件的展开式. 核对异常/数组/泛型回归.
+- [x] A: B/verify 对 AST 的求值、副作用、潜在异常提供独立保守判据, 接入空分支删除等真实改写.
+- [x] B: 从 B/ir/PhiTypes.java、CollectionTypes.java 提取共用类型约束, 明确未知、冲突和确定证据, 不强行收窄重载.
+- [x] 主: 审查 B/ast/rewrite/ArrayInlineRewriter.java 的唯一使用、定义顺序、异常边界及来源; 保留不满足条件的展开式. 核对异常/数组/泛型回归.
 
 ## M3 控制流状态隔离
-- [ ] A: B/structuring/BlockReducer.java 将临时表达式或作用域状态收拢到方法实例, 限制可变集合逃逸.
-- [ ] B: 审查 B/structuring/IfTranslator.java、LoopTranslator.java、TryTranslator.java 的进入/退出配对, 异常时也应恢复.
-- [ ] 主: 缩小 ReducerOps 的共享面, 检查嵌套分支、后置自增、异常与并发隔离. JVM 输出必须保持稳定.
+- [x] A: B/structuring/BlockReducer.java 将临时表达式或作用域状态收拢到方法实例, 限制可变集合逃逸.
+- [x] B: 审查 B/structuring/IfTranslator.java、LoopTranslator.java、TryTranslator.java 的进入/退出配对, 异常时也应恢复.
+- [x] 主: 缩小 ReducerOps 的共享面, 检查嵌套分支、后置自增、异常与并发隔离. JVM 输出必须保持稳定.
+
+验收记录 (独立提交 1937fec, 8fda985, 12d050e): 每批均使用隔离快照 381 项通过, diting debug/release 转换 class 各 53/60, javac 各 52/52, 三类 P0 诊断无新增. M1 共 224 份逐字节一致. M2 保留不能证明可删除的空条件, javac 的 AxisScale 多一次布尔参数读取, PeakQueue 暴露旧版第二个 break 丢失. M3 核对原始源码和实际跳板, 修复 PeakQueue 的共享退出及 WaterfallModel 的公共尾更新, 新增有/无调试信息的受控差分. IDEA 构建及 Soka clean package 484 项、Python 3 项通过. 初次验收存在 Windows 提交内存不足, 释放子代理后串行复跑通过. 公共运算符包改变, 直接使用独立引擎内部 AST 的代码须更新 import 并重编, Soka 插件接口不变. 独立验证目前覆盖两类实际改写, 未声称证明所有规则.
 
 ## M4 同一结果的源码和定位
 - [ ] A: S/decompiler/BdecDecompiler.java 周边实现有界不可变快照, 同键并发合并, 失败/partial/取消不驻留.

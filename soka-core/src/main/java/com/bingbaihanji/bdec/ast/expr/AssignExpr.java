@@ -3,6 +3,7 @@ package com.bingbaihanji.bdec.ast.expr;
 import com.bingbaihanji.bdec.ast.AstKind;
 import com.bingbaihanji.bdec.ast.AstNode;
 import com.bingbaihanji.bdec.ast.AstVisitor;
+import com.bingbaihanji.bdec.model.BinaryOperator;
 
 import java.util.List;
 

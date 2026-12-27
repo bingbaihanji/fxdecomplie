@@ -192,7 +192,7 @@ public class LambdaRewriter implements RewriteRule {
         // if (cond) { return false; } → !cond
         if (isBooleanLiteral(thenRet.value(), false)) {
             return new com.bingbaihanji.bdec.ast.expr.UnExpr(
-                    com.bingbaihanji.bdec.ast.expr.UnaryOperator.NOT,
+                    com.bingbaihanji.bdec.model.UnaryOperator.NOT,
                     ifStmt.condition());
         }
         // if (cond) { return true; } → cond
@@ -220,7 +220,7 @@ public class LambdaRewriter implements RewriteRule {
         // then=false, other=true → !cond
         if (thenIsFalse && otherIsTrue) {
             return new com.bingbaihanji.bdec.ast.expr.UnExpr(
-                    com.bingbaihanji.bdec.ast.expr.UnaryOperator.NOT, cond);
+                    com.bingbaihanji.bdec.model.UnaryOperator.NOT, cond);
         }
         return null;
     }

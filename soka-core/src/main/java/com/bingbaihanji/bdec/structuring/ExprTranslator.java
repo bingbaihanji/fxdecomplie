@@ -3,7 +3,6 @@ package com.bingbaihanji.bdec.structuring;
 import com.bingbaihanji.bdec.ast.expr.ArrayAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.AssignExpr;
 import com.bingbaihanji.bdec.ast.expr.BinExpr;
-import com.bingbaihanji.bdec.ast.expr.BinaryOperator;
 import com.bingbaihanji.bdec.ast.expr.CastExpr;
 import com.bingbaihanji.bdec.ast.expr.CondExpr;
 import com.bingbaihanji.bdec.ast.expr.Expression;
@@ -13,7 +12,6 @@ import com.bingbaihanji.bdec.ast.expr.InvocationExpr;
 import com.bingbaihanji.bdec.ast.expr.LitExpr;
 import com.bingbaihanji.bdec.ast.expr.NewExpr;
 import com.bingbaihanji.bdec.ast.expr.UnExpr;
-import com.bingbaihanji.bdec.ast.expr.UnaryOperator;
 import com.bingbaihanji.bdec.ast.expr.VarExpr;
 import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
 import com.bingbaihanji.bdec.ast.stmt.ReturnStatement;
@@ -26,6 +24,8 @@ import com.bingbaihanji.bdec.ir.IrInstruction;
 import com.bingbaihanji.bdec.ir.IrOpcode;
 import com.bingbaihanji.bdec.ir.Value;
 import com.bingbaihanji.bdec.ir.Variable;
+import com.bingbaihanji.bdec.model.BinaryOperator;
+import com.bingbaihanji.bdec.model.UnaryOperator;
 import com.bingbaihanji.bdec.semantic.SemanticTag;
 import com.bingbaihanji.bdec.type.JavaType;
 import com.bingbaihanji.bdec.type.TypeKind;
@@ -326,10 +326,10 @@ public final class ExprTranslator {
         }
         var ir = ops.currentIr();
         var origins = StatementUtils.origins(ir, insn.sourceOffset());
-        if (insn.opcode() == IrOpcode.NEW && ops.currentNewToInit().containsKey(insn.id())) {
+        if (insn.opcode() == IrOpcode.NEW) {
             // 只关联通过接收者身份验证的初始化调用, 不按类名匹配嵌套 new.
             origins = new ArrayList<>(origins);
-            for (var init : ops.currentNewToInit().get(insn.id())) {
+            for (var init : ops.initializers(insn.id())) {
                 origins.addAll(StatementUtils.origins(ir, init.sourceOffset()));
             }
         }
@@ -387,10 +387,10 @@ public final class ExprTranslator {
                 if (compoundOp != null && StatementUtils.isOneLiteral(assignRhs)) {
                     if (compoundOp == BinaryOperator.ADD) {
                         yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
-                                com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_INC, lhs);
+                                UnaryOperator.POST_INC, lhs);
                     } else if (compoundOp == BinaryOperator.SUB) {
                         yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
-                                com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_DEC, lhs);
+                                UnaryOperator.POST_DEC, lhs);
                     }
                 }
                 // 自增/自减检测:x = x + 1 → x++, x = x - 1 → x--
@@ -477,10 +477,10 @@ public final class ExprTranslator {
                 if (compoundOp != null && StatementUtils.isOneLiteral(assignRhs)) {
                     if (compoundOp == BinaryOperator.ADD) {
                         yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
-                                com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_INC, lhs);
+                                UnaryOperator.POST_INC, lhs);
                     } else if (compoundOp == BinaryOperator.SUB) {
                         yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
-                                com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_DEC, lhs);
+                                UnaryOperator.POST_DEC, lhs);
                     }
                 }
                 if (compoundOp == null && rhs instanceof BinExpr bin
@@ -768,8 +768,8 @@ public final class ExprTranslator {
             // 对象创建——若已折叠则携带合并后的构造函数参数
             case NEW -> {
                 NewExpr created;
-                if (ops.currentNewToInit().containsKey(insn.id())) {
-                    List<IrInstruction> inits = ops.currentNewToInit().get(insn.id());
+                List<IrInstruction> inits = ops.initializers(insn.id());
+                if (!inits.isEmpty()) {
                     List<Expression> ctorArgs = new ArrayList<>();
                     for (IrInstruction init : inits) {
                         // 构造器 boolean 形参:实参中的 int 0/1(如 cond ? 0 : 1)
@@ -877,9 +877,11 @@ public final class ExprTranslator {
                 // 若数组操作数是多次引用的 NEW_ARRAY,
                 // 使用临时变量而非内联 new 表达式(语义正确性).
                 if (!insn.operands().isEmpty()
-                        && insn.operands().get(0) instanceof InstructionRef ref
-                        && ops.currentMultiRefArrayVar().containsKey(ref.instruction().id())) {
-                    arr = new VarExpr(ops.currentMultiRefArrayVar().get(ref.instruction().id()));
+                        && insn.operands().get(0) instanceof InstructionRef ref) {
+                    String name = ops.arrayVariable(ref.instruction().id());
+                    if (name != null) {
+                        arr = new VarExpr(name);
+                    }
                 }
                 Expression idx = insn.operands().size() > 1
                         ? ops.valueToExpr(insn.operands().get(1)) : new VarExpr("i");
@@ -904,10 +906,10 @@ public final class ExprTranslator {
                 if (compoundOp != null && StatementUtils.isOneLiteral(assignRhs)) {
                     if (compoundOp == BinaryOperator.ADD) {
                         yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
-                                com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_INC, lhs);
+                                UnaryOperator.POST_INC, lhs);
                     } else if (compoundOp == BinaryOperator.SUB) {
                         yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
-                                com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_DEC, lhs);
+                                UnaryOperator.POST_DEC, lhs);
                     }
                 }
                 yield new AssignExpr(lhs, assignRhs, compoundOp);
@@ -931,11 +933,11 @@ public final class ExprTranslator {
                             && lr.value() instanceof Integer i) {
                         if (i == 1) {
                             yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
-                                    com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_INC, var);
+                                    UnaryOperator.POST_INC, var);
                         }
                         if (i == -1) {
                             yield new com.bingbaihanji.bdec.ast.expr.UnExpr(
-                                    com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_DEC, var);
+                                    UnaryOperator.POST_DEC, var);
                         }
                     }
                     yield new AssignExpr(var, new BinExpr(BinaryOperator.ADD, var, rhs));
@@ -953,7 +955,7 @@ public final class ExprTranslator {
             case PHI -> {
                 // 条件赋值折叠已把此 PHI 折叠为三元表达式(见 IfTranslator)——
                 // 后续 STORE 翻译时直接返回折叠结果,避免丢 false 分支值.
-                Expression replaced = ops.phiReplacements().get(insn.id());
+                Expression replaced = ops.phiReplacement(insn.id());
                 if (replaced != null) {
                     yield replaced;
                 }

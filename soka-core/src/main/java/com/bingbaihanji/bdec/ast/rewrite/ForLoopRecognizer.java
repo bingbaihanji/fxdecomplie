@@ -1,15 +1,15 @@
-package com.bingbaihanji.bdec.ir;
+package com.bingbaihanji.bdec.ast.rewrite;
 
 import com.bingbaihanji.bdec.ast.expr.AssignExpr;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.UnExpr;
-import com.bingbaihanji.bdec.ast.expr.UnaryOperator;
 import com.bingbaihanji.bdec.ast.expr.VarExpr;
 import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
 import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
 import com.bingbaihanji.bdec.ast.stmt.IfStatement;
 import com.bingbaihanji.bdec.ast.stmt.LoopStatement;
 import com.bingbaihanji.bdec.ast.stmt.Statement;
+import com.bingbaihanji.bdec.model.UnaryOperator;
 import com.bingbaihanji.bdec.type.JavaType;
 
 import java.util.ArrayList;
@@ -28,7 +28,7 @@ import java.util.List;
  * }</pre>
  * 同时还能检测基于迭代器的for-each模式.
  */
-public final class ForLoopRecognizer {
+final class ForLoopRecognizer {
 
     /**
      * 处理一个块语句,将匹配的while循环转换为for循环.
@@ -36,7 +36,7 @@ public final class ForLoopRecognizer {
      * @param block 原始块语句
      * @return 识别后的块语句
      */
-    public BlockStatement recognize(BlockStatement block) {
+    BlockStatement recognize(BlockStatement block) {
         List<Statement> statements = new ArrayList<>(block.statements());
         List<Statement> result = new ArrayList<>();
 

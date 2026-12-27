@@ -1,11 +1,9 @@
 package com.bingbaihanji.bdec.structuring;
 
 import com.bingbaihanji.bdec.ast.expr.BinExpr;
-import com.bingbaihanji.bdec.ast.expr.BinaryOperator;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.LitExpr;
 import com.bingbaihanji.bdec.ast.expr.UnExpr;
-import com.bingbaihanji.bdec.ast.expr.UnaryOperator;
 import com.bingbaihanji.bdec.ast.expr.VarExpr;
 import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
 import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
@@ -23,6 +21,8 @@ import com.bingbaihanji.bdec.cfg.EdgeKind;
 import com.bingbaihanji.bdec.ir.InstructionRef;
 import com.bingbaihanji.bdec.ir.IrInstruction;
 import com.bingbaihanji.bdec.ir.IrOpcode;
+import com.bingbaihanji.bdec.model.BinaryOperator;
+import com.bingbaihanji.bdec.model.UnaryOperator;
 import com.bingbaihanji.bdec.type.JavaType;
 
 import java.util.ArrayList;

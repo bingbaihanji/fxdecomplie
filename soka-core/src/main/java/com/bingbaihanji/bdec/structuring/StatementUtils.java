@@ -3,7 +3,6 @@ package com.bingbaihanji.bdec.structuring;
 import com.bingbaihanji.bdec.ast.expr.ArrayAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.AssignExpr;
 import com.bingbaihanji.bdec.ast.expr.BinExpr;
-import com.bingbaihanji.bdec.ast.expr.BinaryOperator;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.FieldAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.InvocationExpr;
@@ -11,7 +10,6 @@ import com.bingbaihanji.bdec.ast.expr.LambdaExpr;
 import com.bingbaihanji.bdec.ast.expr.LitExpr;
 import com.bingbaihanji.bdec.ast.expr.NewExpr;
 import com.bingbaihanji.bdec.ast.expr.UnExpr;
-import com.bingbaihanji.bdec.ast.expr.UnaryOperator;
 import com.bingbaihanji.bdec.ast.expr.VarExpr;
 import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
 import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
@@ -26,6 +24,8 @@ import com.bingbaihanji.bdec.ir.IrOpcode;
 import com.bingbaihanji.bdec.ir.LinearIr;
 import com.bingbaihanji.bdec.ir.Value;
 import com.bingbaihanji.bdec.ir.Variable;
+import com.bingbaihanji.bdec.model.BinaryOperator;
+import com.bingbaihanji.bdec.model.UnaryOperator;
 import com.bingbaihanji.bdec.type.JavaType;
 import com.bingbaihanji.bdec.type.TypeKind;
 import com.bingbaihanji.bdec.type.TypeResolver;
@@ -307,9 +307,9 @@ final class StatementUtils {
         return e instanceof com.bingbaihanji.bdec.ast.expr.AssignExpr
                 || e instanceof com.bingbaihanji.bdec.ast.expr.UnExpr
                 && (((com.bingbaihanji.bdec.ast.expr.UnExpr) e).operator()
-                == com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_INC
+                == UnaryOperator.POST_INC
                 || ((com.bingbaihanji.bdec.ast.expr.UnExpr) e).operator()
-                == com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_DEC);
+                == UnaryOperator.POST_DEC);
     }
 
     /** 判断语句块是否为空或仅包含空块 */
@@ -417,10 +417,10 @@ final class StatementUtils {
             return null;
         }
         if (bin.operator() == BinaryOperator.ADD) {
-            return com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_INC;
+            return UnaryOperator.POST_INC;
         }
         if (bin.operator() == BinaryOperator.SUB) {
-            return com.bingbaihanji.bdec.ast.expr.UnaryOperator.POST_DEC;
+            return UnaryOperator.POST_DEC;
         }
         return null;
     }

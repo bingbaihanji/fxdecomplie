@@ -45,12 +45,6 @@ public interface ReducerOps {
     Statement translateHandlerWithoutThrow(TryCatchInfo info, LinearIr ir,
                                            List<IrInstruction> handlerInsns);
 
-    /** 待折叠的后置自增挂起语句(翻译器间传递),可为 null. */
-    Statement pendingPostInc();
-
-    /** 设置待折叠的后置自增挂起语句. */
-    void setPendingPostInc(Statement s);
-
     /** 从块头提取并简化条件表达式. */
     Expression extractConditionFromHeader(BasicBlock header, LinearIr ir);
 
@@ -103,16 +97,16 @@ public interface ReducerOps {
     // ── 表达式翻译上下文(供 ExprTranslator 回调) ───────────────
 
     /** NEW 指令 → 其 <init> 调用列表(NEW+INVOKE 合并). */
-    Map<Integer, List<IrInstruction>> currentNewToInit();
+    List<IrInstruction> initializers(int id);
 
-    /** 多引用数组临时变量映射. */
-    Map<Integer, String> currentMultiRefArrayVar();
+    /** 查询多引用数组临时变量名, 未分配时为 null. */
+    String arrayVariable(int id);
 
     /** 当前方法的线性 IR. */
     LinearIr currentIr();
 
-    /** PHI 折叠结果映射(后续 STORE 翻译替换 PHI 解析). */
-    Map<Integer, Expression> phiReplacements();
+    /** 查询 PHI 折叠结果, 未替换时为 null. */
+    Expression phiReplacement(int id);
 
     /** invokedynamic lambda/方法引用翻译器. */
     IndyTranslator indyTranslator();

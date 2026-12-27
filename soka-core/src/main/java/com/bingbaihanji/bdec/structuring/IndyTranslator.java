@@ -9,6 +9,7 @@ import com.bingbaihanji.bdec.ast.expr.VarExpr;
 import com.bingbaihanji.bdec.ir.IrInstruction;
 import com.bingbaihanji.bdec.ir.Value;
 import com.bingbaihanji.bdec.ir.Variable;
+import com.bingbaihanji.bdec.model.BinaryOperator;
 import com.bingbaihanji.bdec.type.JavaType;
 import com.bingbaihanji.bdec.type.TypeKind;
 import com.bingbaihanji.bdec.type.TypeResolver;
@@ -207,7 +208,7 @@ public final class IndyTranslator {
         Expression result = parts.get(0);
         for (int i = 1; i < parts.size(); i++) {
             result = new com.bingbaihanji.bdec.ast.expr.BinExpr(
-                    com.bingbaihanji.bdec.ast.expr.BinaryOperator.ADD,
+                    BinaryOperator.ADD,
                     result, parts.get(i));
         }
         return result;

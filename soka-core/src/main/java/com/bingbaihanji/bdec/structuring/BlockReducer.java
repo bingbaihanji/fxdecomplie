@@ -76,21 +76,8 @@ public final class BlockReducer implements ReducerOps {
     /** 当前方法是否为实例方法 */
     private final boolean isInstanceMethod;
 
-    /** 已声明变量名的作用域栈.进入/离开分支体时压入/弹出,
-     *  确保每个分支拥有独立的临时变量声明. */
-    private final Deque<Set<String>> declaredVarNameStack = new ArrayDeque<>();
-
-    /** handler/finally 独立翻译时,临时忽略的外层变量名(仅由 try 体翻译产生,
-     *  在 handler 作用域内可重新声明同名局部变量). */
-    private Set<String> suppressedOuterNames = Set.of();
-
-    /** 记录被忽略的外层作用域集合(按对象身份);handler 内新压入的作用域不受忽略影响. */
-    private Set<Set<String>> suppressedOuterScopes =
-            Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-
-    /** 嵌套 handler 独立作用域的保存栈(内层结束恢复外层屏蔽状态). */
-    private final Deque<Set<String>> suppressedNamesStack = new ArrayDeque<>();
-    private final Deque<Set<Set<String>>> suppressedScopesStack = new ArrayDeque<>();
+    /** 每次归约独立维护声明和分支状态, 直接翻译块组时也可使用. */
+    private ReductionState state = new ReductionState();
 
     /** INDY 指令翻译器,将 invokedynamic 模式转换为 LambdaExpr */
     private final IndyTranslator indyTranslator;
@@ -128,21 +115,6 @@ public final class BlockReducer implements ReducerOps {
 
     /** 已被内联,需要跳过的 STORE 指令 ID 集合 */
     private Set<Integer> currentStoresToSkip = Set.of();
-
-    /** PHI 指令 ID → 已折叠的三元表达式(条件赋值折叠后,后续 STORE 翻译时
-     *  按此映射替换 PHI 解析,避免丢 false 分支值). */
-    private Map<Integer, Expression> phiReplacements = Map.of();
-
-    /** 待跳过的指令 ID 集合(switch 表达式 follow 的 STORE/RETURN←PHI,
-     *  由 SwitchTranslator 注册——case 体已把 PHI 值解析进各 case). */
-    private Set<Integer> currentSkipInsns = Set.of();
-
-    /** 待向前折叠的后置自增语句(自增在引用语句之前的情况) */
-    private Statement pendingPostInc = null;
-
-    /** 分支上下文中的基本块 ID 集合,用于 PHI 解析.
-     *  在翻译分支体时记录哪些块属于当前分支,以便 PHI 节点选择正确的操作数. */
-    private Set<Integer> currentBranchBlocks = null;
 
     // ── ReducerOps 回调实现(供 ExprTranslator 等翻译器访问归约状态) ──
 
@@ -249,14 +221,17 @@ public final class BlockReducer implements ReducerOps {
         return false;
     }
 
+    /** 返回指定 NEW 指令的不可变初始化调用列表, 未匹配时返回空列表. */
     @Override
-    public java.util.Map<Integer, List<IrInstruction>> currentNewToInit() {
-        return currentNewToInit;
+    public List<IrInstruction> initializers(int id) {
+        List<IrInstruction> calls = currentNewToInit.get(id);
+        return calls == null ? List.of() : List.copyOf(calls);
     }
 
+    /** 查询当前组的数组临时变量名, 未分配时返回 null. */
     @Override
-    public java.util.Map<Integer, String> currentMultiRefArrayVar() {
-        return currentMultiRefArrayVar;
+    public String arrayVariable(int id) {
+        return currentMultiRefArrayVar.get(id);
     }
 
     @Override
@@ -264,9 +239,10 @@ public final class BlockReducer implements ReducerOps {
         return currentIr;
     }
 
+    /** 查询 PHI 的折叠结果, 未替换时返回 null. */
     @Override
-    public java.util.Map<Integer, Expression> phiReplacements() {
-        return phiReplacements;
+    public Expression phiReplacement(int id) {
+        return state.phiReplacement(id);
     }
 
     @Override
@@ -323,6 +299,12 @@ public final class BlockReducer implements ReducerOps {
                                  Map<BasicBlock, IfInfo> ifAnns,
                                  Map<BasicBlock, SwitchInfo> switchAnns,
                                  List<TryCatchInfo> tryCatchAnns) {
+        // 空方法也必须丢弃上次归约留下的作用域和分支上下文.
+        state = new ReductionState();
+        state.pushScope();
+        currentNewToInit = Map.of();
+        currentInitToSkip = Set.of();
+
         // 按支配树先序遍历排序基本块(而非起始偏移量排序),
         // 确保构造函数体按控制流顺序出现.
         List<BasicBlock> sorted = dominatorTreeOrder(graph);
@@ -334,7 +316,6 @@ public final class BlockReducer implements ReducerOps {
         currentMethodReturnsBoolean = ir.method().returnType() != null
                 && ir.method().returnType().kind() == TypeKind.BOOLEAN;
         this.currentIr = ir;
-        currentSkipInsns = Set.of();
         // 保存槽的 IR 仍供异常路径匹配使用, 但不再形成循环头或 catch 中的独立赋值.
         for (var insn : ir.instructions()) {
             if (insn.hasTag(SemanticTag.SAVED_COPY)) {
@@ -345,13 +326,6 @@ public final class BlockReducer implements ReducerOps {
         this.currentSwitchAnns = switchAnns;
         this.currentLoopAnns = loopAnns;
         this.currentTryCatchAnns = tryCatchAnns;
-        this.declaredVarNameStack.clear();
-        this.declaredVarNameStack.push(new HashSet<>()); // 顶层作用域
-        this.suppressedOuterNames = Set.of();
-        this.suppressedOuterScopes =
-                Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-        this.suppressedNamesStack.clear();
-        this.suppressedScopesStack.clear();
         this.methodMultiRefArrayVars = computeMultiRefArrayVars(ir);
 
         // 预先计算后支配树,用于在 BranchAnalyzer 注解缺失时
@@ -419,7 +393,6 @@ public final class BlockReducer implements ReducerOps {
         currentVarStoreSource = inline.varStoreSource();
         currentStoresToSkip = inline.storesToSkip();
         globalVarUseCount = inline.varUseCount();
-        phiReplacements = new HashMap<>();
 
         // 全局预遍历:跨组合并 NEW + INVOKE <init> 对(CondenseConstruction).
         // 某些情况下 NEW 指令位于一个 BlockGroup 而对应的 <init> 调用
@@ -945,7 +918,7 @@ public final class BlockReducer implements ReducerOps {
 
     /** 只预分配名称. 数组分配可能抛出异常, 必须在原指令位置执行, 不能提升到组首. */
     private void emitArrayDeclaration(IrInstruction insn, LinearIr ir, List<Statement> statements) {
-        String name = currentMultiRefArrayVar.get(insn.id());
+        String name = arrayVariable(insn.id());
         if (name != null) {
             var declaration = new com.bingbaihanji.bdec.ast.stmt.VariableDeclaration(
                     insn.resultType(), name, exprTranslator.translateExpr(insn));
@@ -964,50 +937,17 @@ public final class BlockReducer implements ReducerOps {
      *  分支作用域在翻译后弹出,彼此不可见.</p> */
     @Override
     public boolean tryDeclareVar(String name) {
-        for (Set<String> scope : declaredVarNameStack) {
-            if (scope != null && scope.contains(name)) {
-                // handler 独立翻译期间,忽略 try 体翻译遗留在外层作用域的同名声明,
-                // 允许 handler(如 finally 中与 try 副本同名的局部变量)重新声明.
-                if (suppressedOuterNames.contains(name)
-                        && suppressedOuterScopes.contains(scope)) {
-                    continue;
-                }
-                return false;
-            }
-        }
-        Set<String> currentScope = declaredVarNameStack.peek();
-        if (currentScope == null) {
-            return false;
-        }
-        return currentScope.add(name);
+        return state.tryDeclare(name);
     }
 
     /** 进入 handler/finally 独立声明作用域:压入新作用域并临时忽略外层指定名字. */
     void beginIsolatedHandlerScope(Set<String> namesToSuppress) {
-        suppressedNamesStack.push(suppressedOuterNames);
-        suppressedScopesStack.push(suppressedOuterScopes);
-        suppressedOuterNames = namesToSuppress != null
-                ? new HashSet<>(namesToSuppress) : Set.of();
-        suppressedOuterScopes =
-                Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-        for (Set<String> scope : declaredVarNameStack) {
-            if (scope != null) {
-                suppressedOuterScopes.add(scope);
-            }
-        }
-        declaredVarNameStack.push(new HashSet<>());
+        state.beginHandler(namesToSuppress);
     }
 
     /** 退出 handler/finally 独立声明作用域. */
     void endIsolatedHandlerScope() {
-        if (!declaredVarNameStack.isEmpty()) {
-            declaredVarNameStack.pop();
-        }
-        suppressedOuterNames = suppressedNamesStack.isEmpty()
-                ? Set.of() : suppressedNamesStack.pop();
-        suppressedOuterScopes = suppressedScopesStack.isEmpty()
-                ? Collections.newSetFromMap(new java.util.IdentityHashMap<>())
-                : suppressedScopesStack.pop();
+        state.endHandler();
     }
 
     /** 按支配树先序遍历排序基本块.
@@ -1100,9 +1040,9 @@ public final class BlockReducer implements ReducerOps {
         Map<Variable, Value> prevVarStore = currentVarStoreSource;
         Set<Integer> prevStoreSkip = currentStoresToSkip;
         Map<Integer, String> prevMultiRefArray = currentMultiRefArrayVar;
-        currentVarStoreSource = Collections.unmodifiableMap(varStoreSource);
-        currentStoresToSkip = Set.copyOf(storesToSkip);
         try {
+            currentVarStoreSource = Collections.unmodifiableMap(varStoreSource);
+            currentStoresToSkip = Set.copyOf(storesToSkip);
             List<Statement> stmts = new ArrayList<>();
             currentMultiRefArrayVar = methodMultiRefArrayVars;
             for (IrInstruction insn : allInsns) {
@@ -1290,180 +1230,176 @@ public final class BlockReducer implements ReducerOps {
                 }
             }
         }
-        currentVarStoreSource = Collections.unmodifiableMap(varStoreSource);
-        currentStoresToSkip = Set.copyOf(storableToSkip);
-
-        // 预遍历:合并 NEW + INVOKE <init> 对(CondenseConstruction 模式)
-        // 在全局预遍历结果的基础上添加本组内发现的合并对
-        for (IrInstruction insn : allInsns) {
-            if (insn.opcode() == IrOpcode.INVOKE && insn.hasTag(
-                    com.bingbaihanji.bdec.semantic.SemanticTag.CONSTRUCTOR_DELEGATION)
-                    && !insn.hasTag(com.bingbaihanji.bdec.semantic.SemanticTag.THIS_CONSTRUCTOR)
-                    && !insn.hasTag(com.bingbaihanji.bdec.semantic.SemanticTag.SUPER_CONSTRUCTOR)) {
-                if (!insn.operands().isEmpty() && insn.operands().getFirst() instanceof InstructionRef ref) {
-                    IrInstruction def = ref.instruction();
-                    if (def.opcode() == IrOpcode.NEW && consumed.contains(def.id())
-                            && !currentInitToSkip.contains(insn.id())) {
-                        currentNewToInit.computeIfAbsent(def.id(), k -> new ArrayList<>()).add(insn);
-                        currentInitToSkip.add(insn.id());
-                    }
-                }
-            }
-        }
-
-        // 跨组使用同一组数组临时变量名.
-        Map<Integer, String> prevMultiRefArray = currentMultiRefArrayVar;
+        // 组内补充的内联和构造配对仅在本组有效, 嵌套翻译结束后恢复调用方现场.
+        var prevVarStore = currentVarStoreSource;
+        var prevStoreSkip = currentStoresToSkip;
+        var prevMultiRefArray = currentMultiRefArrayVar;
+        var prevNewToInit = currentNewToInit;
+        var prevInitSkip = currentInitToSkip;
         List<Statement> stmts = new ArrayList<>();
-        currentMultiRefArrayVar = methodMultiRefArrayVars;
-        for (IrInstruction insn : allInsns) {
-            if (insn.opcode() == IrOpcode.NEW_ARRAY) {
-                emitArrayDeclaration(insn, ir, stmts);
-            }
-            if (deferredStores.containsKey(insn.id())) {
-                emitDeferred(insn, ir, stmts);
-                continue;
-            }
-            // 跳过条件——它们由 reduce() 中的 IfStatement/LoopStatement 包装器
-            // 通过 extractCondition() 提取.如果条件块没有匹配的注解,
-            // 则生成注释占位符以免控制流被静默丢失.
-            if (insn.opcode() == IrOpcode.CONDITION) {
-                // CONDITION 指令由 reduce() 中的 IfStatement/LoopStatement 包装器
-                // 通过 extractCondition() 提取.在此处静默跳过——
-                // 条件块总是在组级别进行结构化.
-                continue;
-            }
+        Statement pendingPostInc = null;
+        try {
+            currentVarStoreSource = Collections.unmodifiableMap(varStoreSource);
+            currentStoresToSkip = Set.copyOf(storableToSkip);
+            currentMultiRefArrayVar = methodMultiRefArrayVars;
+            mergeGroupInitializers(allInsns, consumed);
+            for (IrInstruction insn : allInsns) {
+                if (insn.opcode() == IrOpcode.NEW_ARRAY) {
+                    emitArrayDeclaration(insn, ir, stmts);
+                }
+                if (deferredStores.containsKey(insn.id())) {
+                    emitDeferred(insn, ir, stmts);
+                    continue;
+                }
+                // 跳过条件——它们由 reduce() 中的 IfStatement/LoopStatement 包装器
+                // 通过 extractCondition() 提取.如果条件块没有匹配的注解,
+                // 则生成注释占位符以免控制流被静默丢失.
+                if (insn.opcode() == IrOpcode.CONDITION) {
+                    // CONDITION 指令由 reduce() 中的 IfStatement/LoopStatement 包装器
+                    // 通过 extractCondition() 提取.在此处静默跳过——
+                    // 条件块总是在组级别进行结构化.
+                    continue;
+                }
 
-            // 跳过合成的 $assertionsDisabled 字段存储——这些是 JVM 断言伪影,
-            // 在源码中并不存在.
-            if (insn.opcode() == IrOpcode.FIELD_STORE
-                    && "$assertionsDisabled".equals(insn.nameHint())) {
-                continue;
-            }
+                // 跳过合成的 $assertionsDisabled 字段存储——这些是 JVM 断言伪影,
+                // 在源码中并不存在.
+                if (insn.opcode() == IrOpcode.FIELD_STORE
+                        && "$assertionsDisabled".equals(insn.nameHint())) {
+                    continue;
+                }
 
-            // this$X 字段现在保留在输出中,其存储操作也需保留
+                // this$X 字段现在保留在输出中,其存储操作也需保留
 
-            // 跳过对 java.lang.Object 的隐式 super() 调用.
-            // 在字节码中每个构造函数都以 INVOKESPECIAL Object.<init>() 开始,
-            // 但 Java 源码并不会显式写出.
-            if (insn.opcode() == IrOpcode.INVOKE
-                    && insn.hasTag(com.bingbaihanji.bdec.semantic.SemanticTag.SUPER_CONSTRUCTOR)) {
-                // 检查声明类是否为 java/lang/Object(即隐式 super 调用)
-                String declaringClass = null;
-                for (var ann : insn.annotations()) {
-                    if (ann.is(com.bingbaihanji.bdec.semantic.SemanticTag.DECLARING_CLASS)) {
-                        declaringClass = ann.getString(
-                                com.bingbaihanji.bdec.semantic.SemanticAnnotation.KEY_DECLARING_CLASS);
+                // 跳过对 java.lang.Object 的隐式 super() 调用.
+                // 在字节码中每个构造函数都以 INVOKESPECIAL Object.<init>() 开始,
+                // 但 Java 源码并不会显式写出.
+                if (insn.opcode() == IrOpcode.INVOKE
+                        && insn.hasTag(com.bingbaihanji.bdec.semantic.SemanticTag.SUPER_CONSTRUCTOR)) {
+                    // 检查声明类是否为 java/lang/Object(即隐式 super 调用)
+                    String declaringClass = null;
+                    for (var ann : insn.annotations()) {
+                        if (ann.is(com.bingbaihanji.bdec.semantic.SemanticTag.DECLARING_CLASS)) {
+                            declaringClass = ann.getString(
+                                    com.bingbaihanji.bdec.semantic.SemanticAnnotation.KEY_DECLARING_CLASS);
+                        }
+                    }
+                    if ("java/lang/Object".equals(declaringClass)) {
+                        continue; // 跳过隐式 super()——在 Java 源码中不出现
                     }
                 }
-                if ("java/lang/Object".equals(declaringClass)) {
-                    continue; // 跳过隐式 super()——在 Java 源码中不出现
-                }
-            }
 
-            // 跳过已合并到 NEW 中的 INIT 调用
-            if (currentInitToSkip.contains(insn.id())) {
-                continue;
-            }
-
-            // 跳过已被内联的 STORE 指令
-            if (currentStoresToSkip.contains(insn.id())) {
-                continue;
-            }
-
-            // 跳过 switch 表达式 follow 的 STORE/RETURN←PHI(值已由 case 体解析)
-            if (isSkippedInstruction(insn.id())) {
-                continue;
-            }
-
-            // 仅输出有副作用的指令作为语句
-            if (StatementUtils.isStatementRoot(insn)) {
-                Statement s = StatementUtils.trace(exprTranslator.translateStmt(insn), ir, insn.sourceOffset());
-                if (s != null) {
-                    // 记录该语句起始字节码偏移(后续行号映射使用).
-                    s.setSourceOffset(insn.sourceOffset());
+                // 跳过已合并到 NEW 中的 INIT 调用
+                if (currentInitToSkip.contains(insn.id())) {
+                    continue;
                 }
 
-                if (s != null) {
-                    // IINC 之前没有留在栈上的旧值时, 后续 LOAD 读取的是新版本.
-                    // 不能按同名引用将独立的 j--; sum += j; 折成 sum += j--;.
-                    if (s instanceof ExpressionStatement es && StatementUtils.isPostIncDec(es.expression())
-                            && (insn.opcode() != IrOpcode.INC || insn.hasTag(SemanticTag.STACK_BEFORE_INCREMENT))) {
-                        UnExpr inc = (UnExpr) es.expression();
-                        // 局部变量/字段/数组元素的自增均可参与折叠,目标按
-                        // 表达式结构匹配(如 this.nextIndex++ 折进
-                        // return array[nextIndex++],arr[i]++ 折进 return arr[i]);
-                        // 目标为空时直接独立输出.
-                        Expression incTarget = inc.operand();
-                        if (incTarget == null) {
-                            stmts.add(s);
-                            continue;
-                        }
-                        // 先挂 pending,优先向前折叠进后续引用该目标的语句——
-                        // 向后折叠(自增折进前一句)只在自增是该目标最后一次引用时
-                        // 才安全.字节码 "lastIndex = nextIndex; return
-                        // array[nextIndex++]" 的 iinc 紧邻 return 的数组下标,
-                        // 向后折进 lastIndex 会错成 "lastIndex = nextIndex++"
-                        // 且 return 读到自增后的值(数组错位一跳,首元素变 null).
-                        if (pendingPostInc == null) {
+                // 跳过已被内联的 STORE 指令
+                if (currentStoresToSkip.contains(insn.id())) {
+                    continue;
+                }
+
+                // 跳过 switch 表达式 follow 的 STORE/RETURN←PHI(值已由 case 体解析)
+                if (isSkippedInstruction(insn.id())) {
+                    continue;
+                }
+
+                // 仅输出有副作用的指令作为语句
+                if (StatementUtils.isStatementRoot(insn)) {
+                    Statement s = StatementUtils.trace(exprTranslator.translateStmt(insn), ir, insn.sourceOffset());
+                    if (s != null) {
+                        // 记录该语句起始字节码偏移(后续行号映射使用).
+                        s.setSourceOffset(insn.sourceOffset());
+                    }
+
+                    if (s != null) {
+                        // IINC 之前没有留在栈上的旧值时, 后续 LOAD 读取的是新版本.
+                        // 不能按同名引用将独立的 j--; sum += j; 折成 sum += j--;.
+                        if (s instanceof ExpressionStatement es && StatementUtils.isPostIncDec(es.expression())
+                                && (insn.opcode() != IrOpcode.INC || insn.hasTag(SemanticTag.STACK_BEFORE_INCREMENT))) {
+                            UnExpr inc = (UnExpr) es.expression();
+                            // 局部变量/字段/数组元素的自增均可参与折叠,目标按
+                            // 表达式结构匹配(如 this.nextIndex++ 折进
+                            // return array[nextIndex++],arr[i]++ 折进 return arr[i]);
+                            // 目标为空时直接独立输出.
+                            Expression incTarget = inc.operand();
+                            if (incTarget == null) {
+                                stmts.add(s);
+                                continue;
+                            }
+                            // 先挂 pending,优先向前折叠进后续引用该目标的语句——
+                            // 向后折叠(自增折进前一句)只在自增是该目标最后一次引用时
+                            // 才安全.字节码 "lastIndex = nextIndex; return
+                            // array[nextIndex++]" 的 iinc 紧邻 return 的数组下标,
+                            // 向后折进 lastIndex 会错成 "lastIndex = nextIndex++"
+                            // 且 return 读到自增后的值(数组错位一跳,首元素变 null).
+                            if (pendingPostInc == null) {
+                                pendingPostInc = s;
+                                continue;
+                            }
+                            stmts.add(pendingPostInc);
                             pendingPostInc = s;
                             continue;
                         }
-                        stmts.add(pendingPostInc);
-                        pendingPostInc = s;
-                        continue;
-                    }
-                    if (pendingPostInc != null) {
-                        UnExpr inc = (UnExpr) ((ExpressionStatement) pendingPostInc).expression();
-                        Expression pTarget = inc.operand();
-                        if (pTarget == null) {
-                            stmts.add(pendingPostInc);
-                            pendingPostInc = null;
-                            stmts.add(s);
-                            continue;
-                        }
-                        // 优先向前折叠进当前语句(如 return array[nextIndex++] 的
-                        // 数组下标引用自增前的值,iinc 紧邻其后)
-                        Statement folded = StatementUtils.foldPostInc(s, pTarget, inc.operator());
-                        if (folded != null) {
-                            stmts.add(Statement.folded(folded, s, pendingPostInc));
-                            pendingPostInc = null;
-                            continue;
-                        }
-                        // 向前失败(当前语句不引用该目标)→ 向后折叠进前一条语句
-                        //(如 println(v); v++ 的 v++ 是尾部,折进 println(v)).
-                        if (!stmts.isEmpty()) {
-                            Statement back = StatementUtils.foldPostInc(
-                                    stmts.get(stmts.size() - 1),
-                                    pTarget, inc.operator());
-                            if (back != null) {
-                                stmts.set(stmts.size() - 1, Statement.folded(back, stmts.getLast(), pendingPostInc));
+                        if (pendingPostInc != null) {
+                            UnExpr inc = (UnExpr) ((ExpressionStatement) pendingPostInc).expression();
+                            Expression pTarget = inc.operand();
+                            if (pTarget == null) {
+                                stmts.add(pendingPostInc);
                                 pendingPostInc = null;
                                 stmts.add(s);
                                 continue;
                             }
+                            // 优先向前折叠进当前语句(如 return array[nextIndex++] 的
+                            // 数组下标引用自增前的值,iinc 紧邻其后)
+                            Statement folded = StatementUtils.foldPostInc(s, pTarget, inc.operator());
+                            if (folded != null) {
+                                stmts.add(Statement.folded(folded, s, pendingPostInc));
+                                pendingPostInc = null;
+                                continue;
+                            }
+                            // 向前失败(当前语句不引用该目标)→ 向后折叠进前一条语句
+                            //(如 println(v); v++ 的 v++ 是尾部,折进 println(v)).
+                            if (!stmts.isEmpty()) {
+                                Statement back = StatementUtils.foldPostInc(
+                                        stmts.get(stmts.size() - 1),
+                                        pTarget, inc.operator());
+                                if (back != null) {
+                                    stmts.set(stmts.size() - 1,
+                                            Statement.folded(back, stmts.getLast(), pendingPostInc));
+                                    pendingPostInc = null;
+                                    stmts.add(s);
+                                    continue;
+                                }
+                            }
+                            stmts.add(pendingPostInc);
+                            pendingPostInc = null;
                         }
-                        stmts.add(pendingPostInc);
-                        pendingPostInc = null;
+                        stmts.add(s);
                     }
-                    stmts.add(s);
-                }
-            } else if (!consumed.contains(insn.id()) && insn.resultValue() != null) {
-                // 独立表达式(结果未被任何指令消费)——仍输出
-                Expression e = exprTranslator.translateExpr(insn);
-                if (e != null && !StatementUtils.isIgnorableExpr(e)) {
-                    stmts.add(StatementUtils.trace(new ExpressionStatement(e), ir, insn.sourceOffset()));
-                }
-            } else if (insn.opcode() == IrOpcode.NEW
-                    && currentNewToInit.containsKey(insn.id())
-                    && isBareConstruction(insn, allInsns, currentNewToInit.get(insn.id()))) {
-                // 裸 new 表达式语句(构造器有副作用,结果被 pop):
-                // new FileInputStream("x") —— 结果仅被合并的 <init> 消费,
-                // 不能因"结果被消费"而丢弃整条语句.
-                Expression e = exprTranslator.translateExpr(insn);
-                if (e != null && !StatementUtils.isIgnorableExpr(e)) {
-                    stmts.add(StatementUtils.trace(new ExpressionStatement(e), ir, insn.sourceOffset()));
+                } else if (!consumed.contains(insn.id()) && insn.resultValue() != null) {
+                    // 独立表达式(结果未被任何指令消费)——仍输出
+                    Expression e = exprTranslator.translateExpr(insn);
+                    if (e != null && !StatementUtils.isIgnorableExpr(e)) {
+                        stmts.add(StatementUtils.trace(new ExpressionStatement(e), ir, insn.sourceOffset()));
+                    }
+                } else if (insn.opcode() == IrOpcode.NEW
+                        && currentNewToInit.containsKey(insn.id())
+                        && isBareConstruction(insn, allInsns, currentNewToInit.get(insn.id()))) {
+                    // 裸 new 表达式语句(构造器有副作用,结果被 pop):
+                    // new FileInputStream("x") —— 结果仅被合并的 <init> 消费,
+                    // 不能因"结果被消费"而丢弃整条语句.
+                    Expression e = exprTranslator.translateExpr(insn);
+                    if (e != null && !StatementUtils.isIgnorableExpr(e)) {
+                        stmts.add(StatementUtils.trace(new ExpressionStatement(e), ir, insn.sourceOffset()));
+                    }
                 }
             }
+        } finally {
+            currentVarStoreSource = prevVarStore;
+            currentStoresToSkip = prevStoreSkip;
+            currentMultiRefArrayVar = prevMultiRefArray;
+            currentNewToInit = prevNewToInit;
+            currentInitToSkip = prevInitSkip;
         }
 
         // 冲刷待折叠的后置自增(必须在空检查之前——
@@ -1482,11 +1418,9 @@ public final class BlockReducer implements ReducerOps {
             }
             if (pendingPostInc != null) {
                 stmts.add(pendingPostInc);
-                pendingPostInc = null;
             }
         }
         if (stmts.isEmpty()) {
-            currentMultiRefArrayVar = prevMultiRefArray;
             return new BlockStatement(List.of());
         }
 
@@ -1552,11 +1486,34 @@ public final class BlockReducer implements ReducerOps {
             }
         }
 
-        currentMultiRefArrayVar = prevMultiRefArray;
         if (stmts.size() == 1) {
             return stmts.getFirst();
         }
         return new BlockStatement(stmts);
+    }
+
+    // 仅在全局预遍历遗漏配对时复制映射和受影响的列表, 避免修改外层构造信息.
+    private void mergeGroupInitializers(List<IrInstruction> instructions, Set<Integer> consumed) {
+        boolean copied = false;
+        for (IrInstruction insn : instructions) {
+            if (insn.opcode() != IrOpcode.INVOKE || !insn.hasTag(SemanticTag.CONSTRUCTOR_DELEGATION)
+                    || insn.hasTag(SemanticTag.THIS_CONSTRUCTOR) || insn.hasTag(SemanticTag.SUPER_CONSTRUCTOR)
+                    || insn.operands().isEmpty() || !(insn.operands().getFirst() instanceof InstructionRef ref)
+                    || ref.instruction().opcode() != IrOpcode.NEW || !consumed.contains(ref.instruction().id())
+                    || currentInitToSkip.contains(insn.id())) {
+                continue;
+            }
+            if (!copied) {
+                currentNewToInit = new HashMap<>(currentNewToInit);
+                currentInitToSkip = new HashSet<>(currentInitToSkip);
+                copied = true;
+            }
+            int id = ref.instruction().id();
+            var calls = new ArrayList<>(currentNewToInit.getOrDefault(id, List.of()));
+            calls.add(insn);
+            currentNewToInit.put(id, calls);
+            currentInitToSkip.add(insn.id());
+        }
     }
 
     /** 从 INDY 注解属性中获取字符串值 */
@@ -1597,7 +1554,7 @@ public final class BlockReducer implements ReducerOps {
                     && sv.slot() == var.slot() && sv.version() == var.version()
                     && insn.operands().get(1) instanceof InstructionRef ref
                     && ref.instruction().opcode() == IrOpcode.PHI
-                    && phiReplacements.containsKey(ref.instruction().id())) {
+                    && phiReplacement(ref.instruction().id()) != null) {
                 return true;
             }
         }
@@ -1692,10 +1649,11 @@ public final class BlockReducer implements ReducerOps {
             if (fi.opcode() != IrOpcode.PHI) {
                 continue;
             }
-            if (currentBranchBlocks != null) {
+            Set<Integer> branchBlocks = currentBranchBlocks();
+            if (branchBlocks != null) {
                 List<BasicBlock> preds = ir.controlFlowGraph().predecessorsOf(follow);
                 for (int i = 0; i < preds.size() && i < fi.operands().size(); i++) {
-                    if (currentBranchBlocks.contains(preds.get(i).id())) {
+                    if (branchBlocks.contains(preds.get(i).id())) {
                         return valueToExpr(fi.operands().get(i));
                     }
                 }
@@ -1708,25 +1666,19 @@ public final class BlockReducer implements ReducerOps {
     /** 注册 PHI 折叠结果:后续 STORE 翻译时,该 PHI 解析为给定三元表达式. */
     @Override
     public void registerPhiReplacement(int phiId, Expression expr) {
-        if (phiReplacements.isEmpty()) {
-            phiReplacements = new HashMap<>();
-        }
-        phiReplacements.put(phiId, expr);
+        state.registerPhiReplacement(phiId, expr);
     }
 
     /** 注册待跳过的指令 ID(switch 表达式 follow 的 STORE/RETURN←PHI). */
     @Override
     public void registerSkippedInstruction(int insnId) {
-        if (currentSkipInsns.isEmpty()) {
-            currentSkipInsns = new HashSet<>();
-        }
-        currentSkipInsns.add(insnId);
+        state.skipInstruction(insnId);
     }
 
     /** 该指令 ID 是否已被注册为跳过. */
     @Override
     public boolean isSkippedInstruction(int insnId) {
-        return currentSkipInsns.contains(insnId);
+        return state.isSkipped(insnId);
     }
 
     /**
@@ -1841,22 +1793,28 @@ public final class BlockReducer implements ReducerOps {
     @Override
     public Set<BasicBlock> handlerBlocks() {return currentHandlerBlocks;}
 
+    /** 进入分支声明作用域. */
     @Override
     public void pushDeclaredScope() {
-        declaredVarNameStack.push(new HashSet<>());
+        state.pushScope();
     }
 
+    /** 离开分支声明作用域. */
     @Override
     public void popDeclaredScope() {
-        declaredVarNameStack.pop();
+        state.popScope();
     }
 
+    /** 获取当前分支的块编号集合. */
     @Override
-    public java.util.Set<Integer> currentBranchBlocks() {return currentBranchBlocks;}
+    public Set<Integer> currentBranchBlocks() {
+        return state.branchBlocks();
+    }
 
+    /** 设置 PHI 解析所用的分支上下文. */
     @Override
-    public void setCurrentBranchBlocks(java.util.Set<Integer> blockIds) {
-        currentBranchBlocks = blockIds;
+    public void setCurrentBranchBlocks(Set<Integer> blockIds) {
+        state.setBranchBlocks(blockIds);
     }
 
     @Override
@@ -1878,12 +1836,4 @@ public final class BlockReducer implements ReducerOps {
 
     @Override
     public SwitchInfo switchAnnotation(BasicBlock b) {return currentSwitchAnns.get(b);}
-
-
-    @Override
-    public Statement pendingPostInc() {return pendingPostInc;}
-
-    @Override
-    public void setPendingPostInc(Statement s) {pendingPostInc = s;}
-
 }

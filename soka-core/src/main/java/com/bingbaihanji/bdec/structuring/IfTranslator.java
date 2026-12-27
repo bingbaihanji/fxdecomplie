@@ -1,12 +1,10 @@
 package com.bingbaihanji.bdec.structuring;
 
 import com.bingbaihanji.bdec.ast.expr.BinExpr;
-import com.bingbaihanji.bdec.ast.expr.BinaryOperator;
 import com.bingbaihanji.bdec.ast.expr.CondExpr;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.LitExpr;
 import com.bingbaihanji.bdec.ast.expr.UnExpr;
-import com.bingbaihanji.bdec.ast.expr.UnaryOperator;
 import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
 import com.bingbaihanji.bdec.ast.stmt.IfStatement;
 import com.bingbaihanji.bdec.ast.stmt.Statement;
@@ -21,6 +19,8 @@ import com.bingbaihanji.bdec.ir.IrOpcode;
 import com.bingbaihanji.bdec.ir.LinearIr;
 import com.bingbaihanji.bdec.ir.Value;
 import com.bingbaihanji.bdec.ir.Variable;
+import com.bingbaihanji.bdec.model.BinaryOperator;
+import com.bingbaihanji.bdec.model.UnaryOperator;
 import com.bingbaihanji.bdec.type.JavaType;
 import com.bingbaihanji.bdec.type.TypeKind;
 
@@ -923,10 +923,12 @@ public final class IfTranslator {
         for (BasicBlock b : branchBlocks) {
             branchBlockIds.add(b.id());
         }
-        ops.setCurrentBranchBlocks(branchBlockIds);
-        // 为此分支体压入新的变量声明作用域
-        ops.pushDeclaredScope();
+        boolean scopePushed = false;
         try {
+            ops.setCurrentBranchBlocks(branchBlockIds);
+            // 为此分支体压入新的变量声明作用域
+            ops.pushDeclaredScope();
+            scopePushed = true;
             List<Statement> bodyStmts = new ArrayList<>();
             // 每条语句对应的组索引,供分支体内的 try 区域包装使用
             List<Integer> bodyGroupIdx = new ArrayList<>();
@@ -1008,8 +1010,13 @@ public final class IfTranslator {
             }
             return new BlockStatement(flat);
         } finally {
-            ops.setCurrentBranchBlocks(prevBranchBlocks);
-            ops.popDeclaredScope(); // 弹出分支作用域
+            try {
+                ops.setCurrentBranchBlocks(prevBranchBlocks);
+            } finally {
+                if (scopePushed) {
+                    ops.popDeclaredScope();
+                }
+            }
         }
     }
 

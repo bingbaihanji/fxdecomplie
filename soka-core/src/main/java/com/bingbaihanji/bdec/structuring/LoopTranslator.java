@@ -1,10 +1,8 @@
 package com.bingbaihanji.bdec.structuring;
 
 import com.bingbaihanji.bdec.ast.expr.BinExpr;
-import com.bingbaihanji.bdec.ast.expr.BinaryOperator;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.UnExpr;
-import com.bingbaihanji.bdec.ast.expr.UnaryOperator;
 import com.bingbaihanji.bdec.ast.expr.VarExpr;
 import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
 import com.bingbaihanji.bdec.ast.stmt.IfStatement;
@@ -17,6 +15,8 @@ import com.bingbaihanji.bdec.cfg.PostDominatorTree;
 import com.bingbaihanji.bdec.ir.IrInstruction;
 import com.bingbaihanji.bdec.ir.IrOpcode;
 import com.bingbaihanji.bdec.ir.LinearIr;
+import com.bingbaihanji.bdec.model.BinaryOperator;
+import com.bingbaihanji.bdec.model.UnaryOperator;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -33,7 +33,7 @@ import java.util.Set;
  * <p>包含:未折叠循环体的结构化翻译({@link #translateLoopBodyStructured}
  * 按体内出边分类构建 continue/break),do-while/while 包装
  * ({@link #wrapLoopStatement} 含条件引用声明提升)等.
- * 依赖归约状态的能力(组翻译,条件提取,后置自增挂起值)
+ * 依赖归约状态的能力(组翻译,条件提取)
  * 通过 {@link ReducerOps} 回调 {@link BlockReducer}.</p>
  */
 public final class LoopTranslator {
@@ -129,7 +129,7 @@ public final class LoopTranslator {
                 }
                 consumed.add(g);
                 Statement stmt = translateLoopBodyGroup(ops, g, latches, header, body, exitTargets,
-                        allGroups, ir, consumed, graph);
+                        allGroups, ir, consumed, graph, stop);
                 if (stmt != null) {
                     stmts.add(stmt);
                     stmtGroupIdx.add(gi);
@@ -263,7 +263,7 @@ public final class LoopTranslator {
                 }
                 consumed.add(g);
                 Statement stmt = translateLoopBodyGroup(ops, g, latches, header, body, exitTargets,
-                        allGroups, ir, consumed, graph);
+                        allGroups, ir, consumed, graph, null);
                 if (stmt != null) {
                     stmts.add(stmt);
                     stmtGroupIdx.add(gi);
@@ -282,11 +282,6 @@ public final class LoopTranslator {
         if (stmts.isEmpty()) {
             return new BlockStatement(List.of());
         }
-        if (ops.pendingPostInc() != null) {
-            stmts.add(ops.pendingPostInc());
-            ops.setPendingPostInc(null);
-        }
-
         if (stmts.size() == 1) {
             return stmts.getFirst();
         }
@@ -303,7 +298,7 @@ public final class LoopTranslator {
                                             ControlFlowGraph graph) {
         return translateLoopBodyGroup(ops, g,
                 latch != null ? Set.of(latch) : Set.of(), null,
-                body, exitTargets, allGroups, ir, consumed, graph);
+                body, exitTargets, allGroups, ir, consumed, graph, null);
     }
 
     // D8 将计数器复位置于条件头之前, 部分回边跳过复位. 外层只能多出一个常量赋值块,
@@ -334,7 +329,7 @@ public final class LoopTranslator {
                                             Set<BasicBlock> exitTargets,
                                             List<BlockGroup> allGroups, LinearIr ir,
                                             Set<BlockGroup> consumed,
-                                            ControlFlowGraph graph) {
+                                            ControlFlowGraph graph, BasicBlock stopAt) {
         BasicBlock last = g.last();
         // 嵌套循环:组是另一个循环的头——递归结构化内层循环体
         for (BasicBlock gb : g.blocks()) {
@@ -455,6 +450,14 @@ public final class LoopTranslator {
         // 仍属于循环之后, 不能由 translateLoopRegion 提前消费.
         if (header != null && tExit != fExit && cond != null) {
             var exit = tExit ? trueTarget : falseTarget;
+            // javac 可为多个 break 各发一条 goto, 汇入同一段循环后代码. 即使尾部含 return,
+            // 也不能误判为分支内的提前返回, 更不能让已消费的出口产生空 if.
+            if (last != header && sharesHeaderExit(header, exit, body, graph)) {
+                var stop = new com.bingbaihanji.bdec.ast.stmt.BreakStatement();
+                result.add(StatementUtils.branch(new IfStatement(tExit ? cond : AstCleanup.negateCond(cond),
+                        stop, null), ir, last));
+                return StatementUtils.blockOf(result);
+            }
             // 带前置赋值的循环头自身也会在这里翻译, 两个守卫都必须保留公共后续.
             if (!body.contains(exit) && graph.outgoingOf(header).stream().anyMatch(e -> e.target() == exit
                     && (e.kind() == EdgeKind.TRUE_BRANCH || e.kind() == EdgeKind.FALSE_BRANCH))
@@ -554,7 +557,8 @@ public final class LoopTranslator {
                         StatementUtils.blockOf(falseRegion), null), ir, last));
             }
             // 非空回边的更新属于所有分支, 由循环体主遍历统一处理.
-            if (!back.contains(trueTarget)) {
+            // 内层短路测试和外层测试可能跳往同一个汇合块, 不能在内层提前消费它.
+            if (trueTarget != stopAt && !back.contains(trueTarget)) {
                 result.addAll(translateLoopRegion(ops, trueTarget, latches, header, body, exitTargets,
                         allGroups, ir, consumed, graph));
             }
@@ -735,6 +739,31 @@ public final class LoopTranslator {
             }
         }
         return any;
+    }
+
+    // 只合并不执行任何业务指令的跳板, 不越过异常边或环.
+    private static boolean sharesHeaderExit(BasicBlock header, BasicBlock exit, Set<BasicBlock> body,
+                                            ControlFlowGraph graph) {
+        var target = skipExitJumps(exit, graph);
+        if (target == null || body.contains(target)) {
+            return false;
+        }
+        return graph.outgoingOf(header).stream()
+                .filter(e -> e.kind() == EdgeKind.TRUE_BRANCH || e.kind() == EdgeKind.FALSE_BRANCH)
+                .anyMatch(e -> skipExitJumps(e.target(), graph) == target);
+    }
+
+    // 解析单后继纯跳转链, 遇到环返回未知.
+    private static BasicBlock skipExitJumps(BasicBlock block, ControlFlowGraph graph) {
+        var seen = new HashSet<BasicBlock>();
+        while (LoopAnalyzer.isPureGotoBlock(block) && graph.outgoingOf(block).size() == 1) {
+            var edge = graph.outgoingOf(block).getFirst();
+            if (edge.kind() == EdgeKind.EXCEPTION || !seen.add(block)) {
+                return null;
+            }
+            block = edge.target();
+        }
+        return block;
     }
 
     /** 从 t 出发的路径是否最终通向方法 RETURN(而非普通循环 break). */

@@ -3,6 +3,7 @@ package com.bingbaihanji.bdec.ir;
 import com.bingbaihanji.bdec.DecompileContext;
 import com.bingbaihanji.bdec.bytecode.model.ClassFileModel;
 import com.bingbaihanji.bdec.type.JavaType;
+import com.bingbaihanji.bdec.type.TypeConstraints;
 import com.bingbaihanji.bdec.type.TypeKind;
 import com.bingbaihanji.bdec.type.TypeResolver;
 
@@ -71,12 +72,23 @@ final class PhiTypes {
 
     // 输入是所有到达定义的下界, 消费者是声明的上界. 不能由遍历顺序决定选取哪个接口.
     JavaType solve(Collection<JavaType> inputs, Set<JavaType> expected) {
-        var types = new LinkedHashSet<>(inputs);
-        if (types.isEmpty()) {
+        var evidence = new TypeConstraints();
+        for (var input : inputs) {
+            evidence.requireExact(input);
+            if (evidence.state() == TypeConstraints.State.CONFLICT) {
+                break;
+            }
+        }
+        if (evidence.state() == TypeConstraints.State.UNKNOWN) {
             return OBJECT;
         }
-        if (types.size() == 1) {
-            return types.getFirst();
+        if (evidence.state() == TypeConstraints.State.EXACT) {
+            return evidence.exactType();
+        }
+        // 精确类型冲突时只允许从全部前驱求公共类型, 不能用消费者类型补齐缺失的定义.
+        var types = new LinkedHashSet<>(inputs);
+        if (types.contains(null)) {
+            return null;
         }
         if (types.stream().allMatch(t -> t.kind() == TypeKind.ARRAY)) {
             var components = types.stream().map(PhiTypes::component).toList();
@@ -121,7 +133,7 @@ final class PhiTypes {
 
     // 判断是否为引用计算类型.
     static boolean reference(JavaType type) {
-        return type.kind() == TypeKind.CLASS || type.kind() == TypeKind.ARRAY || type.kind() == TypeKind.TYPE_VARIABLE;
+        return TypeConstraints.isReference(type);
     }
 
     // 优先最近公共父类, 仅当接口上界唯一时选接口, 无法证明时保留 Object.

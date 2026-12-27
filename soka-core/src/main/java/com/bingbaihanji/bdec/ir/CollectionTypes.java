@@ -3,6 +3,7 @@ package com.bingbaihanji.bdec.ir;
 import com.bingbaihanji.bdec.bytecode.parser.SignatureParser;
 import com.bingbaihanji.bdec.semantic.SemanticTag;
 import com.bingbaihanji.bdec.type.JavaType;
+import com.bingbaihanji.bdec.type.TypeConstraints;
 import com.bingbaihanji.bdec.type.TypeKind;
 
 import java.util.Arrays;
@@ -10,7 +11,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.function.UnaryOperator;
 
@@ -23,12 +23,14 @@ final class CollectionTypes {
     private static final Set<String> READ_ONLY = Set.of("size", "isEmpty", "contains", "containsKey",
             "containsValue", "clear", "toArray", "hashCode", "toString", "equals");
 
-    private final JavaType[] arguments;
+    // 每个不变实参必须独立得到唯一类型, 不能用公共父类消解冲突.
+    private final TypeConstraints[] arguments;
     private boolean valid = true;
 
     // 单参数集合与键值映射分别建立独立约束槽.
     private CollectionTypes(int count) {
-        arguments = new JavaType[count];
+        arguments = new TypeConstraints[count];
+        Arrays.setAll(arguments, index -> new TypeConstraints());
     }
 
     // 只对同一族的标准实现建立候选. 副本, 未知工厂, 用户子类及有来源集合的构造器不参与猜测.
@@ -38,7 +40,7 @@ final class CollectionTypes {
         for (var entry : webs.entrySet()) {
             var key = entry.getKey();
             var type = types.get(key);
-            if (type == null || type.kind() != TypeKind.CLASS || !type.typeArguments().isEmpty()
+            if (!TypeConstraints.isPlainClass(type)
                     || named.contains(key) || type.internalName() == null
                     || !type.internalName().startsWith("java/util/")) {
                 continue;
@@ -57,7 +59,7 @@ final class CollectionTypes {
             var operands = i.operands();
             if (i.opcode() == IrOpcode.INVOKE && "<init>".equals(i.nameHint()) && operands.size() > 1
                     && operands.getFirst() instanceof InstructionRef ref
-                    && operands.stream().skip(1).anyMatch(v -> PhiTypes.reference(v.type()))) {
+                    && operands.stream().skip(1).anyMatch(v -> TypeConstraints.isReference(v.type()))) {
                 unsafe.add(ref.instruction().id());
             }
             for (int n = 0; n < operands.size(); n++) {
@@ -78,10 +80,11 @@ final class CollectionTypes {
                     return;
                 }
             }
-            if (candidate.valid && Arrays.stream(candidate.arguments).allMatch(Objects::nonNull)) {
+            if (candidate.valid && Arrays.stream(candidate.arguments)
+                    .allMatch(slot -> slot.state() == TypeConstraints.State.EXACT)) {
                 var raw = types.get(key);
                 types.put(key, new JavaType(TypeKind.CLASS, raw.internalName(), raw.descriptor(),
-                        List.of(candidate.arguments), 0));
+                        Arrays.stream(candidate.arguments).map(TypeConstraints::exactType).toList(), 0));
             }
         });
     }
@@ -147,7 +150,12 @@ final class CollectionTypes {
         }
         if (i.opcode() == IrOpcode.RETURN && returned.size() == arguments.length) {
             for (int n = 0; n < arguments.length; n++) {
-                constrainReturn(n, returned.get(n));
+                var type = returned.get(n);
+                if (!TypeConstraints.isConcreteClass(type)) {
+                    valid = false;
+                    return;
+                }
+                arguments[n].requireExact(type);
             }
             return;
         }
@@ -174,28 +182,12 @@ final class CollectionTypes {
         }
     }
 
-    /** 返回签名是嵌套实参的证据. 写入和读回仍需独立校验, 不从单次写入猜测嵌套类型. */
-    private void constrainReturn(int index, JavaType type) {
-        if (!concrete(type) || arguments[index] != null && !arguments[index].equals(type)) {
-            valid = false;
-        } else {
-            arguments[index] = type;
-        }
-    }
-
-    /** 任一层含通配符或未绑定类型变量时保留擦除类型. */
-    private static boolean concrete(JavaType type) {
-        return type != null && type.kind() == TypeKind.CLASS
-                && type.typeArguments().stream().allMatch(CollectionTypes::concrete);
-    }
-
-    // 不引入原字节码没有保证的类型变量, 通配符或隐式数值转换.
+    // 写入和读回只接受普通类类型, 不从单次操作猜测嵌套实参或隐式数值转换.
     private void constrain(int index, JavaType type) {
-        if (type == null || type.kind() != TypeKind.CLASS || !type.typeArguments().isEmpty()
-                || arguments[index] != null && !arguments[index].equals(type)) {
+        if (!TypeConstraints.isPlainClass(type)) {
             valid = false;
         } else {
-            arguments[index] = type;
+            arguments[index].requireExact(type);
         }
     }
 }
