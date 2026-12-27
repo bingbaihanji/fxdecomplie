@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.ir;
 
+import com.bingbaihanji.bdec.bytecode.model.LocalVariableEntry;
 import com.bingbaihanji.bdec.cfg.BasicBlock;
 import com.bingbaihanji.bdec.cfg.ControlFlowGraph;
 import com.bingbaihanji.bdec.cfg.EdgeKind;
@@ -26,6 +27,7 @@ final class LocalSsa {
         final Set<LiveIn> users = new LinkedHashSet<>();
         final List<IrInstruction> reads = new ArrayList<>();
         int incoming;
+        int lastUse = -1;
     }
 
     private final LinearIr ir;
@@ -35,8 +37,9 @@ final class LocalSsa {
     private final ArrayDeque<Port> pending = new ArrayDeque<>();
     private final Map<Port, List<IrInstruction>> writes = new HashMap<>();
     private final Map<Variable, IrInstruction> stores = new LinkedHashMap<>();
+    private final Map<Variable, Integer> liveEnds = new HashMap<>();
     private final Map<Integer, Variable> parameters = new HashMap<>();
-    private final Map<Variable, JavaType> expected = new LinkedHashMap<>();
+    private final Map<Variable, Set<JavaType>> expected = new LinkedHashMap<>();
     private final Map<Variable, Variable> parent = new HashMap<>();
 
     // 每个方法单独分析, 不向下一次反编译传递控制流和类型缓存.
@@ -147,10 +150,11 @@ final class LocalSsa {
         if (source.block() == graph.entryBlock()) {
             var parameter = parameters.get(source.slot());
             if (parameter != null) {
-                link(target, source, parameter);
+                link(target, source, parameter, -1);
             }
         } else if (!exceptional) {
-            link(target, source, defs.isEmpty() ? null : destination(defs.getLast()));
+            link(target, source, defs.isEmpty() ? null : destination(defs.getLast()),
+                    2 * source.block().endOffset() + 1);
         } else {
             int cursor = 0;
             int previous = -1;
@@ -161,9 +165,12 @@ final class LocalSsa {
                 while (cursor < defs.size() && defs.get(cursor).sourceOffset() < instruction.offset()) {
                     cursor++;
                 }
+                var definition = cursor == 0 ? null : destination(defs.get(cursor - 1));
                 if (previous != cursor) {
-                    link(target, source, cursor == 0 ? null : destination(defs.get(cursor - 1)));
+                    link(target, source, definition, 2 * instruction.offset());
                     previous = cursor;
+                } else {
+                    extend(source, definition, 2 * instruction.offset());
                 }
             }
         }
@@ -177,17 +184,42 @@ final class LocalSsa {
     }
 
     // 本块没有覆盖时继续向前寻找定义.
-    private void link(LiveIn target, Port source, Variable definition) {
+    private void link(LiveIn target, Port source, Variable definition, int end) {
         if (definition != null && (definition.slot() != source.slot()
                 || definition.type().slotCount() != source.width())) {
             return;
         }
+        extend(source, definition, end);
         target.incoming++;
         if (definition == null) {
             demand(source).users.add(target);
         } else {
             target.definitions.add(definition);
         }
+    }
+
+    // 异常边只延伸至最后一个实际抛出点的读半步, 不能跨过后续写入.
+    private void extend(Port source, Variable definition, int end) {
+        if (definition == null) {
+            var input = demand(source);
+            input.lastUse = Math.max(input.lastUse, end);
+        } else if (stores.containsKey(definition)) {
+            liveEnds.merge(definition, end, Math::max);
+        }
+    }
+
+    // 补齐跨块读取和只透传值的无读写块.
+    private LocalLifetimes lifetimes() {
+        var result = new LocalLifetimes(ir, stores, this::root);
+        liveEnds.forEach((v, end) -> result.include(v, stores.get(v).blockId(), end));
+        live.forEach((key, node) -> {
+            if (node.lastUse >= 0) {
+                for (var v : node.definitions) {
+                    result.include(v, key.block().id(), node.lastUse);
+                }
+            }
+        });
+        return result;
     }
 
     // 单调传播至稳定, 不依赖基本块遍历顺序或固定迭代次数.
@@ -235,7 +267,7 @@ final class LocalSsa {
         }
         for (var use : types.uses()) {
             var definition = replacements.getOrDefault(use.read(), use.read());
-            expected.putIfAbsent(root(definition), use.expected());
+            expected.computeIfAbsent(root(definition), k -> new LinkedHashSet<>()).add(use.expected());
         }
         if (!replacements.isEmpty()) {
             ir.instructions().forEach(i -> i.bindReads(replacements));
@@ -279,6 +311,16 @@ final class LocalSsa {
                 if (PhiTypes.isNull(rhs)) {
                     continue;
                 }
+                // 栈 PHI 早于消费点生成, 擦除为 Object 后仍须用原始各臂参与局部约束求解.
+                if (rhs instanceof InstructionRef ref && ref.instruction().opcode() == IrOpcode.PHI
+                        && PhiTypes.reference(v.type())) {
+                    for (var arm : ref.instruction().operands()) {
+                        if (!PhiTypes.isNull(arm)) {
+                            values.add(arm.type());
+                        }
+                    }
+                    continue;
+                }
                 if (rhs instanceof Variable source && source.slot() >= 0 && PhiTypes.reference(source.type())) {
                     var from = root(source);
                     if (!from.equals(key)) {
@@ -304,7 +346,7 @@ final class LocalSsa {
         while (!queue.isEmpty()) {
             var to = queue.removeFirst();
             for (var from : origins.getOrDefault(to, Set.of())) {
-                if (expected.putIfAbsent(from, expected.get(to)) == null) {
+                if (expected.computeIfAbsent(from, k -> new LinkedHashSet<>()).addAll(expected.get(to))) {
                     queue.add(from);
                 }
             }
@@ -315,24 +357,35 @@ final class LocalSsa {
     // 合流时统一 Java 声明名和类型, 保留原始 SSA 版本及每个具体赋值的类型.
     private Map<Variable, JavaType> coalesce(Map<Variable, List<Variable>> webs) {
         Map<Variable, JavaType> result = new HashMap<>();
-        Set<Variable> named = new LinkedHashSet<>();
+        Map<Variable, Set<LocalVariableEntry>> scopes = new HashMap<>();
         if (!ir.method().localVarEntries().isEmpty()) {
             stores.forEach((v, store) -> {
-                if (VariableFactory.lookupVarEntry(ir.method(), v.slot(), store.sourceOffset()) != null) {
-                    named.add(root(v));
+                var entry = VariableFactory.lookupVarEntry(ir.method(), v.slot(), store.sourceOffset());
+                if (entry != null) {
+                    scopes.computeIfAbsent(root(v), k -> new LinkedHashSet<>()).add(entry);
                 }
             });
         }
-        Map<String, JavaType> names = new HashMap<>();
+        var named = scopes.keySet();
+        LocalLifetimes intervals = null;
+        Map<String, Variable> previousByName = new HashMap<>();
+        Set<String> reserved = new LinkedHashSet<>();
+        webs.keySet().forEach(v -> reserved.add(v.name()));
         var sources = inputTypes(named);
-        for (var web : webs.values()) {
-            var first = web.getFirst();
+        for (var first : webs.keySet()) {
             var inputs = sources.get(first);
-            var type = inputs.isEmpty() ? first.type() : types.merge(inputs, expected.get(first));
+            var type = inputs.isEmpty() ? first.type() : types.solve(inputs, expected.getOrDefault(first, Set.of()));
+            if (type != null) {
+                result.put(first, type);
+            }
+        }
+        CollectionTypes.refine(ir, webs, stores, named, result, this::root);
+        for (var web : webs.values()) {
+            var first = root(web.getFirst());
+            var type = result.get(first);
             if (type == null) {
                 continue;
             }
-            result.put(root(first), type);
             if ("this".equals(first.name())) {
                 continue;
             }
@@ -343,15 +396,29 @@ final class LocalSsa {
                 continue;
             }
             String name = first.name();
-            var previous = names.putIfAbsent(name, type);
-            if (previous != null && !previous.descriptor().equals(type.descriptor())) {
-                int suffix = first.version();
-                do {
-                    name = first.name() + "_" + suffix++;
-                } while (names.putIfAbsent(name, type) != null);
-            }
-            // LVT 中相邻词法块允许复用名称, 归约为同一 Java 块后不能沿用不兼容的声明.
             boolean debug = named.contains(first);
+            var previous = previousByName.put(name, first);
+            if (previous != null) {
+                if (intervals == null) {
+                    intervals = lifetimes();
+                }
+                boolean conflict = !type.equals(result.get(previous)) || intervals.interferes(previous, first);
+                // 同名同槽也可能属于不同词法作用域, 如两段独立 try (R r = ...).
+                var priorScopes = scopes.getOrDefault(previous, Set.of());
+                // 不同槽上的同名模式绑定可位于互斥 case 中, 不应重命名为合成变量.
+                boolean reuse = debug || !priorScopes.isEmpty()
+                        ? debug && !priorScopes.isEmpty() && (first.slot() != previous.slot()
+                        || scopes.get(first).stream().anyMatch(priorScopes::contains))
+                        : intervals.updates(first, previous);
+                if (conflict || !reuse) {
+                    int suffix = first.version();
+                    do {
+                        name = first.name() + "_" + suffix++;
+                    } while (!reserved.add(name));
+                } else {
+                    name = previous.name();
+                }
+            }
             if (debug && name.equals(first.name())) {
                 continue;
             }

@@ -350,6 +350,7 @@ public final class ExprTranslator {
                 // 三元分支的 0/1 字面量须转布尔(否则 boolean = cond ? 0 : 1 编译失败).
                 if (target instanceof Variable tv) {
                     JavaType lt = tv.genericType() != null ? tv.genericType() : tv.type();
+                    rhs = ExprCleanup.markTargetDiamond(rhs, lt);
                     if (lt != null && (lt.kind() == TypeKind.BOOLEAN
                                 || lt.kind() == TypeKind.INT && ops.isVarInBooleanContext(tv))) {
                         rhs = ExprCleanup.coerceBooleanLiterals(rhs);

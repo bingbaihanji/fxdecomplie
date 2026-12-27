@@ -1329,7 +1329,7 @@ public class SourceCleanup implements RewriteRule {
             if (!changed) {
                 return t;
             }
-            return Statement.inheritSourceOffset(t, new TryStatement(
+            return Statement.inheritSourceOffset(t, t.rebuild(
                     tryBody, catches, fin, t.resources()));
         }
         return s;
@@ -1402,7 +1402,7 @@ public class SourceCleanup implements RewriteRule {
             if (!changed) {
                 return s;
             }
-            return Statement.inheritSourceOffset(s, new TryStatement(
+            return Statement.inheritSourceOffset(s, s.rebuild(
                     tryBody, newCatches, fin, newResources));
         }
     }

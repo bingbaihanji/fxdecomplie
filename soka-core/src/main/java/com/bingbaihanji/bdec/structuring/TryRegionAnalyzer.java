@@ -8,6 +8,7 @@ import com.bingbaihanji.bdec.ir.IrOpcode;
 import com.bingbaihanji.bdec.ir.LinearIr;
 import com.bingbaihanji.bdec.ir.Value;
 import com.bingbaihanji.bdec.ir.Variable;
+import com.bingbaihanji.bdec.semantic.SemanticTag;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -274,6 +275,56 @@ public final class TryRegionAnalyzer {
         return isCatchAll(info) && !handlerInsns.isEmpty()
                 && handlerRethrowsCatchVar(handlerInsns)
                 && !StatementUtils.containsNewInstruction(handlerInsns);
+    }
+
+    // javac 资源处理器必须重抛主异常, 并把 close 的次异常精确添加到该主异常.
+    static String suppressedResource(TryCatchInfo info, LinearIr ir, List<IrInstruction> handler) {
+        if (!"java/lang/Throwable".equals(info.catchType())) {
+            return null;
+        }
+        var primary = findCatchVar(ir.instructionsOf(info.handlerBlock()));
+        if (primary == null) {
+            return null;
+        }
+        IrInstruction close = null;
+        IrInstruction suppress = null;
+        boolean rethrow = false;
+        for (var i : handler) {
+            var args = i.operands();
+            if (i.opcode() == IrOpcode.THROW) {
+                if (args.isEmpty() || !isThrowOfVar(args.getFirst(), primary)) {
+                    return null;
+                }
+                rethrow = true;
+            } else if (i.opcode() == IrOpcode.INVOKE) {
+                if (i.hasTag(SemanticTag.DECLARING_CLASS) || i.hasTag(SemanticTag.INDY)) {
+                    return null;
+                }
+                if ("close".equals(i.nameHint()) && args.size() == 1 && close == null) {
+                    close = i;
+                } else if ("addSuppressed".equals(i.nameHint()) && args.size() == 2
+                        && primary.equals(args.getFirst()) && suppress == null) {
+                    suppress = i;
+                } else {
+                    return null;
+                }
+            }
+        }
+        if (!rethrow || suppress == null || close == null || !(close.operands().getFirst() instanceof Variable v)) {
+            return null;
+        }
+        for (var range : ir.controlFlowGraph().exceptionRanges()) {
+            if (range.tryBlock().id() == close.blockId() && range.handlerBlock().id() == suppress.blockId()
+                    && range.startPc() <= close.sourceOffset() && close.sourceOffset() < range.endPc()
+                    && "java/lang/Throwable".equals(range.catchType())) {
+                var secondary = findCatchVar(ir.instructionsOf(range.handlerBlock()));
+                if (secondary != null && !primary.equals(secondary)
+                        && secondary.equals(suppress.operands().getLast())) {
+                    return v.name();
+                }
+            }
+        }
+        return null;
     }
 
     /**

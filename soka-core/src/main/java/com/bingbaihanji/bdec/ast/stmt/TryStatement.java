@@ -28,6 +28,9 @@ public final class TryStatement extends Statement {
     /** try-with-resources 资源声明列表(可为空) */
     private final List<Resource> resources;
 
+    // 仅记录经异常表验证的资源名, 不能由普通 finally 中的 close 调用推断.
+    private final String suppressedResource;
+
     /**
      * 构造一个 try 语句(无资源).
      *
@@ -49,6 +52,13 @@ public final class TryStatement extends Statement {
      */
     public TryStatement(Statement tryBody, List<CatchClause> catchClauses, Statement finallyBody,
                         List<Resource> resources) {
+        this(tryBody, catchClauses, finallyBody, resources, null);
+    }
+
+    /** 保留合成处理器的异常抑制证据, 供结构重写验证. */
+    public TryStatement(Statement tryBody, List<CatchClause> catchClauses, Statement finallyBody,
+                        List<Resource> resources, String suppressedResource) {
+        this.suppressedResource = suppressedResource;
         this.tryBody = tryBody;
         this.catchClauses = catchClauses != null ? List.copyOf(catchClauses) : List.of();
         this.finallyBody = finallyBody;
@@ -57,10 +67,13 @@ public final class TryStatement extends Statement {
 
     /** 重建 try 时保留仍在输出的 finally 处理器入口. */
     public TryStatement rebuild(Statement body, List<CatchClause> catches, Statement cleanup, List<Resource> items) {
-        var result = new TryStatement(body, catches, cleanup, items);
+        var result = new TryStatement(body, catches, cleanup, items, cleanup == null ? null : suppressedResource);
         // 仅保留仍然存在的 finally 入口, 不将它移到资源声明行.
         return cleanup == null ? result : derived(result);
     }
+
+    /** 返回受抑制异常处理器保护的资源名. */
+    public String suppressedResource() {return suppressedResource;}
 
     /** 返回 try 正文. */
     public Statement tryBody() {return tryBody;}

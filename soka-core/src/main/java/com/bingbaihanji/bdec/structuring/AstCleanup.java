@@ -491,7 +491,7 @@ final class AstCleanup {
             if (!changed) {
                 return s;
             }
-            return Statement.inheritSourceOffset(t, new TryStatement(
+            return Statement.inheritSourceOffset(t, t.rebuild(
                     tb != null ? tb : new BlockStatement(List.of()), cc, fin, t.resources()));
         }
         if (s instanceof SynchronizedStatement sy) {
@@ -622,7 +622,7 @@ final class AstCleanup {
                 // 整体移除避免留下空 try 与重复 catch.
                 return null;
             }
-            return Statement.inheritSourceOffset(t, new TryStatement(
+            return Statement.inheritSourceOffset(t, t.rebuild(
                     tb != null ? tb : new BlockStatement(List.of()), cc, fin, t.resources()));
         }
         if (s instanceof SynchronizedStatement sy) {

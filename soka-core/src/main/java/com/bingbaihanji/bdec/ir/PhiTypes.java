@@ -66,6 +66,11 @@ final class PhiTypes {
 
     // 所有前驱同时求交, 避免先合并两臂后丢失第三臂需要的公共接口.
     JavaType merge(Collection<JavaType> inputs, JavaType expected) {
+        return solve(inputs, expected == null ? Set.of() : Set.of(expected));
+    }
+
+    // 输入是所有到达定义的下界, 消费者是声明的上界. 不能由遍历顺序决定选取哪个接口.
+    JavaType solve(Collection<JavaType> inputs, Set<JavaType> expected) {
         var types = new LinkedHashSet<>(inputs);
         if (types.isEmpty()) {
             return OBJECT;
@@ -76,8 +81,13 @@ final class PhiTypes {
         if (types.stream().allMatch(t -> t.kind() == TypeKind.ARRAY)) {
             var components = types.stream().map(PhiTypes::component).toList();
             if (components.stream().allMatch(PhiTypes::reference)) {
-                var element = merge(components, expected != null && expected.kind() == TypeKind.ARRAY
-                        ? component(expected) : null);
+                Set<JavaType> bounds = new LinkedHashSet<>();
+                for (var bound : expected) {
+                    if (bound.kind() == TypeKind.ARRAY) {
+                        bounds.add(component(bound));
+                    }
+                }
+                var element = solve(components, bounds);
                 return element.kind() == TypeKind.ARRAY
                         ? JavaType.array(JavaType.elementOf(element), element.arrayDimensions() + 1)
                         : JavaType.array(element, 1);
@@ -115,7 +125,7 @@ final class PhiTypes {
     }
 
     // 优先最近公共父类, 仅当接口上界唯一时选接口, 无法证明时保留 Object.
-    private JavaType commonReference(Set<JavaType> types, JavaType expected) {
+    private JavaType commonReference(Set<JavaType> types, Set<JavaType> expected) {
         Set<String> common = null;
         for (var type : types) {
             var supers = hierarchy(type.internalName());
@@ -129,18 +139,26 @@ final class PhiTypes {
             }
         }
         common.removeIf(name -> !cache.get(name).visible());
-        String required = expected != null && expected.kind() == TypeKind.CLASS
-                && common.contains(expected.internalName()) ? expected.internalName() : null;
+        // 只有确实属于全部输入的上界才能收窄. 先筛选同时满足所有使用位置的候选.
+        Set<String> required = new LinkedHashSet<>();
+        for (var bound : expected) {
+            if (bound.kind() == TypeKind.CLASS && common.contains(bound.internalName())) {
+                required.add(bound.internalName());
+            }
+        }
+        if (!required.isEmpty()) {
+            common.removeIf(name -> !hierarchy(name).containsAll(required));
+        }
         String current = types.iterator().next().internalName();
         for (int i = 0; current != null && i <= cache.size(); i++) {
-            if (common.contains(current) && (required == null || hierarchy(current).contains(required))) {
+            if (common.contains(current)) {
                 return JavaType.classType(current);
             }
             var parents = cache.get(current);
             current = parents == null ? null : parents.base();
         }
-        if (required != null) {
-            return JavaType.classType(required);
+        if (required.size() == 1) {
+            return JavaType.classType(required.iterator().next());
         }
         var minimal = new LinkedHashSet<>(common);
         for (String name : common) {

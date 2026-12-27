@@ -721,7 +721,7 @@ public final class BlockReducer implements ReducerOps {
             for (var cc : t.catchClauses()) {
                 catches.add(cc.withBody(flattenNestedBlocks(cc.body())));
             }
-            return Statement.inheritSourceOffset(t, new com.bingbaihanji.bdec.ast.stmt.TryStatement(
+            return Statement.inheritSourceOffset(t, t.rebuild(
                     flattenNestedBlocks(t.tryBody()), catches,
                     t.finallyBody() != null ? flattenNestedBlocks(t.finallyBody()) : null,
                     t.resources()));

@@ -377,6 +377,14 @@ public final class TryTranslator {
             return List.of();
         }
         List<Statement> hoisted = new ArrayList<>();
+        // 嵌套资源的合成 close 处理器虽在物理保护区外, 却在资源的词法作用域内.
+        for (int i = 1; i < tryBodyStmts.size(); i++) {
+            if (tryBodyStmts.get(i) instanceof TryStatement nested
+                    && tryBodyStmts.get(i - 1) instanceof VariableDeclaration declaration
+                    && declaration.name().equals(nested.suppressedResource())) {
+                candidates.remove(declaration.name());
+            }
+        }
         demoteTryDeclarations(tryBodyStmts, candidates, hoisted);
         return hoisted;
     }
@@ -714,7 +722,8 @@ public final class TryTranslator {
             }
             tryBody = AstCleanup.stripSyntheticVoidReturns(tryBody);
 
-            var result = new TryStatement(tryBody, List.of(), finallyBody);
+            var result = new TryStatement(tryBody, List.of(), finallyBody, List.of(),
+                    TryRegionAnalyzer.suppressedResource(info, ir, handlerInsns));
             result.setOrigins(handlerOrigins(info, ir));
             return result;
         }

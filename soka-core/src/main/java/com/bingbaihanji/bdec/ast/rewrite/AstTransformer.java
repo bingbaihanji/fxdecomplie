@@ -271,7 +271,7 @@ public abstract class AstTransformer implements AstVisitor<AstNode, Void> {
             }
             newResources.add(new TryStatement.Resource(r.type(), r.varName(), init));
         }
-        return changed ? new TryStatement(tryBody, newCatches, finBody, newResources) : s;
+        return changed ? s.rebuild(tryBody, newCatches, finBody, newResources) : s;
     }
 
     protected Statement transformReturn(ReturnStatement s) {
