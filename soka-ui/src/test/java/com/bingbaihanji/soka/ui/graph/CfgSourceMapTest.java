@@ -52,6 +52,31 @@ class CfgSourceMapTest {
     }
 
     @Test
+    void nativeSwitchMapsSharedTargetsButNotPayloadOrPadding() throws Exception {
+        try (var in = getClass().getResourceAsStream("/dex/Tiny.dex")) {
+            byte[] bytes = in.readAllBytes();
+            for (String name : List.of("dense", "sparse")) {
+                boolean packed = name.equals("dense");
+                var flow = CfgAnalyzer.dexMethod(bytes, "Tiny", name, "(I)I");
+                var preview = BdecDecompiler.preview(bytes, "Tiny", name, flow).orElseThrow();
+                var targets = flow.transfers().get(0);
+                assertEquals(targets.size() + 1, CfgAnalyzer.analyzeDex("Tiny", name, flow).blocks().size());
+                assertEquals(packed ? 43 : 40, flow.instructions().getLast().dexOffset());
+                assertEquals(flow.instructions().size(), preview.rows().stream().distinct().count());
+                assertTrue(preview.lines().get(preview.rows().getFirst()).strip().startsWith("switch"));
+                var fallback = targets.stream().filter(MethodFlow.Target::fallback).findFirst().orElseThrow();
+                assertEquals(packed ? List.of(5) : List.of(), fallback.cases());
+                var keys = packed ? List.of(1, 2) : List.of(-450, 800);
+                var shared = targets.stream().filter(t -> t.cases().equals(keys)).findFirst().orElseThrow();
+                int row = preview.rows().get(shared.index());
+                assertEquals("case " + keys.getFirst() + ":", preview.lines().get(row - 2).strip());
+                assertEquals("case " + keys.getLast() + ":", preview.lines().get(row - 1).strip());
+                assertTrue(preview.lines().get(row).strip().endsWith(packed ? "= 4;" : "= 77;"));
+            }
+        }
+    }
+
+    @Test
     void staleAndAmbiguousOffsetsAreIgnored() {
         for (var flow : List.of(new MethodFlow("()V", List.of(), Map.of(), List.of()),
                 new MethodFlow("(I)V", FLOW.instructions(), FLOW.transfers(), List.of()),

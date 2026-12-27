@@ -28,7 +28,7 @@ public final class DexFrontend {
         }
     }
 
-    /** 按内部名和完整方法签名解码. 只支持整数参数和整数返回的直线或单前向条件方法, 不支持时拒绝整个方法. */
+    /** 按内部名和完整方法签名解码. 只支持整数参数和整数返回的直线、单前向条件或受限 switch 方法, 不支持时拒绝整个方法. */
     public static Optional<Preview> decompile(byte[] dex, String owner, String key) {
         if (key == null || key.length() > 65535 || !key.endsWith(")I") || Thread.currentThread().isInterrupted()) {
             return Optional.empty();
@@ -58,8 +58,8 @@ public final class DexFrontend {
     }
 
     // 精确映射只来自有来源的原始指令, 合成分支赋值不计入.
-    private static Optional<Preview> emit(int flags, String name, String[] names, DexRegisterIr.Program program) {
-        var steps = program.steps();
+    static Optional<Preview> emit(int flags, String name, String[] names, DexRegisterIr.Program program) {
+        var offsets = program.offsets();
         var types = new JavaType[names.length];
         Arrays.fill(types, JavaType.INT);
         var method = new MethodDeclaration(flags, name, JavaType.INT, names, types, DexMethodAst.body(program));
@@ -68,8 +68,7 @@ public final class DexFrontend {
         emitter.emit(method);
         var lines = new HashMap<Integer, Integer>();
         emitter.lineMapping().forEach((line, offset) -> lines.put(offset, line));
-        if (lines.size() != steps.size()
-                || steps.stream().anyMatch(s -> !lines.containsKey(s.instruction().sourceOffset()))) {
+        if (lines.size() != offsets.size() || !lines.keySet().containsAll(offsets)) {
             return Optional.empty();
         }
         return Optional.of(new Preview(writer.toString(), lines));

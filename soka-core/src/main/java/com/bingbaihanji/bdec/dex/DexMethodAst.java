@@ -7,10 +7,12 @@ import com.bingbaihanji.bdec.ast.expr.LitExpr;
 import com.bingbaihanji.bdec.ast.expr.UnExpr;
 import com.bingbaihanji.bdec.ast.expr.VarExpr;
 import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
+import com.bingbaihanji.bdec.ast.stmt.BreakStatement;
 import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
 import com.bingbaihanji.bdec.ast.stmt.IfStatement;
 import com.bingbaihanji.bdec.ast.stmt.ReturnStatement;
 import com.bingbaihanji.bdec.ast.stmt.Statement;
+import com.bingbaihanji.bdec.ast.stmt.SwitchStatement;
 import com.bingbaihanji.bdec.ast.stmt.VariableDeclaration;
 import com.bingbaihanji.bdec.ir.ConstantValue;
 import com.bingbaihanji.bdec.ir.IrOpcode;
@@ -28,6 +30,13 @@ final class DexMethodAst {
     }
 
     static BlockStatement body(DexRegisterIr.Program program) {
+        return switch (program) {
+            case DexRegisterIr.Sequence sequence -> sequenceBody(sequence);
+            case DexSwitchIr selection -> switchBody(selection);
+        };
+    }
+
+    private static BlockStatement sequenceBody(DexRegisterIr.Sequence program) {
         var steps = program.steps();
         int condition = program.condition();
         if (condition < 0) {
@@ -50,6 +59,47 @@ final class DexMethodAst {
         body.add(branch);
         if (!program.earlyReturn()) {
             body.addAll(tail);
+        }
+        return new BlockStatement(body);
+    }
+
+    // 多个键共享目标时只在最后一个标签下发射一次正文. default 也可以与显式键共享目标.
+    private static BlockStatement switchBody(DexSwitchIr selection) {
+        var body = statements(selection.prefix());
+        var cases = new ArrayList<SwitchStatement.CaseGroup>();
+        if (selection.join() >= 0) {
+            body.add(new VariableDeclaration(JavaType.INT, "joined", null));
+        }
+        for (var arm : selection.arms()) {
+            var actions = statements(arm.steps());
+            if (arm.jump() || arm.exit() == selection.join()) {
+                actions.add(new ExpressionStatement(new AssignExpr(new VarExpr("joined"), expression(arm.value()))));
+                if (arm.jump()) {
+                    var stop = new BreakStatement();
+                    stop.setSourceOffset(arm.exit());
+                    actions.add(stop);
+                }
+            } else {
+                var ret = new ReturnStatement(expression(arm.value()));
+                ret.setSourceOffset(arm.exit());
+                actions.add(ret);
+            }
+            for (int i = 0; i < arm.keys().size(); i++) {
+                var label = new LitExpr(arm.keys().get(i), JavaType.INT);
+                boolean last = !arm.fallback() && i == arm.keys().size() - 1;
+                cases.add(new SwitchStatement.CaseGroup(List.of(label), last ? actions : List.of(), false));
+            }
+            if (arm.fallback()) {
+                cases.add(new SwitchStatement.CaseGroup(List.of(), actions, true));
+            }
+        }
+        var statement = new SwitchStatement(expression(selection.selector()), cases);
+        statement.setSourceOffset(selection.pc());
+        body.add(statement);
+        if (selection.join() >= 0) {
+            var ret = new ReturnStatement(new VarExpr("joined"));
+            ret.setSourceOffset(selection.join());
+            body.add(ret);
         }
         return new BlockStatement(body);
     }

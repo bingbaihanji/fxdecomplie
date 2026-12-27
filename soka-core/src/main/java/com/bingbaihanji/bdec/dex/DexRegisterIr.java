@@ -12,7 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
-/** 逐指令建立寄存器版本. 仅接受直线或单个前向条件, 不猜测未建模的控制流. */
+/** 逐指令建立寄存器版本. 仅接受直线、单个前向条件或受限 switch, 不猜测未建模的控制流. */
 final class DexRegisterIr {
     private DexRegisterIr() {
         throw new AssertionError();
@@ -24,8 +24,18 @@ final class DexRegisterIr {
     /** 两条边都有整数定义时建立 PHI, 不引入虚构的指令偏移. */
     record Phi(Variable result, Variable taken, Variable fallthrough) { }
 
+    /** 所有程序只列出实际可执行指令, 不包含数据表、对齐填充和合成复制. */
+    sealed interface Program permits Sequence, DexSwitchIr {
+        List<Integer> offsets();
+    }
+
     /** 指令顺序为前缀、条件、顺序臂、目标块. 没有分支时两个索引均为 -1. */
-    record Program(List<Step> steps, int condition, int target, boolean earlyReturn, List<Phi> phis) { }
+    record Sequence(List<Step> steps, int condition, int target, boolean earlyReturn, List<Phi> phis) implements Program {
+        @Override
+        public List<Integer> offsets() {
+            return steps.stream().map(s -> s.instruction().sourceOffset()).toList();
+        }
+    }
 
     // 参数位于寄存器文件末端. 实例方法的 this 不是整数, 保持未定义.
     static Optional<Program> decode(DexCode code, String[] parameters) {
@@ -59,6 +69,9 @@ final class DexRegisterIr {
             }
             int op = words[pc] & 255;
             int id = steps.size();
+            if ((op == 0x2b || op == 0x2c) && condition < 0) {
+                return DexSwitchIr.decode(words, pc, values, steps);
+            }
             if (DexCondition.supports(op)) {
                 var branch = DexCondition.read(words, pc, values.length).orElse(null);
                 if (condition >= 0 || branch == null) {
@@ -83,7 +96,8 @@ final class DexRegisterIr {
                 }
                 steps.add(new Step(IrInstruction.returnInsn(id, values[reg], pc, block), null, null));
                 if (end == words.length) {
-                    return Optional.of(new Program(List.copyOf(steps), condition, target, earlyReturn, List.copyOf(phis)));
+                    return Optional.of(new Sequence(List.copyOf(steps), condition, target, earlyReturn,
+                            List.copyOf(phis)));
                 }
                 earlyReturn = true;
                 pc++;

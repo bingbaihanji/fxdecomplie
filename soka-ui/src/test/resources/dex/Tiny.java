@@ -15,4 +15,41 @@ public class Tiny {
     public static int safe(int a, int b) { if (b != 0) a /= b; return ~a; }
     public static int guard(int a, int b) { if (a == b) return 1; return a / b; }
     public static int loop(int a) { while (a > 1) a--; return a; }
+    public static int dense(int a) {
+        switch (a) {
+            case 1: case 2: return 4;
+            case 3: return 9;
+            case 4: return 5;
+            case 6: return -2;
+            case 7: return 35;
+            case 8: return 40;
+            case 9: return 45;
+            case 10: return 50;
+            case 11: return 55;
+            case 12: return 60;
+            case 13: return 65;
+            case 14: return 70;
+            case 15: return 75;
+            case 16: return 80;
+            default: return 3;
+        }
+    }
+    public static int sparse(int a) {
+        switch (a) {
+            case -450: case 800: return 77;
+            case 912: return 9;
+            case 7200: return -3;
+            case 2500: return 15;
+            case 3000: return 18;
+            case 3500: return 21;
+            case 4000: return 24;
+            case 4500: return 27;
+            case 5000: return 30;
+            case 5500: return 33;
+            case 6000: return 36;
+            case 6500: return 39;
+            case 7000: return 42;
+            default: return 42;
+        }
+    }
 }
