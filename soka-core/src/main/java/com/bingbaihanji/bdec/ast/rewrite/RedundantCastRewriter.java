@@ -173,7 +173,9 @@ public class RedundantCastRewriter implements RewriteRule {
         protected Expression transformCast(CastExpr e) {
             Expression op = e.operand();
             JavaType opType = operandType(op);
+            // 擦除返回值为 Object 并不代表 Java 表达式仍为 Object. 移除该转换可能改变重载选择.
             if (opType != null && e.targetType() != null
+                    && !"java/lang/Object".equals(e.targetType().internalName())
                     && opType.kind() == TypeKind.CLASS
                     && e.targetType().kind() == TypeKind.CLASS
                     && opType.internalName() != null

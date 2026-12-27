@@ -922,10 +922,6 @@ public final class BlockReducer implements ReducerOps {
         return consumed;
     }
 
-    /**
-     * 预扫描多次引用的 NEW_ARRAY 并为它们分配临时变量名,
-     * 同时返回临时变量声明语句列表.
-     */
     /** 方法级统计被多次引用的 NEW_ARRAY(跨组/跨分支),按指令出现顺序分配 tmpN. */
     private static Map<Integer, String> computeMultiRefArrayVars(LinearIr ir) {
         Map<Integer, Integer> counts = new LinkedHashMap<>();
@@ -947,21 +943,15 @@ public final class BlockReducer implements ReducerOps {
         return names;
     }
 
-    private List<Statement> setupMultiRefArrayVars(List<IrInstruction> allInsns) {
-        currentMultiRefArrayVar = methodMultiRefArrayVars;
-        List<Statement> decls = new ArrayList<>();
-        if (methodMultiRefArrayVars.isEmpty()) {
-            return decls;
+    /** 只预分配名称. 数组分配可能抛出异常, 必须在原指令位置执行, 不能提升到组首. */
+    private void emitArrayDeclaration(IrInstruction insn, LinearIr ir, List<Statement> statements) {
+        String name = currentMultiRefArrayVar.get(insn.id());
+        if (name != null) {
+            var declaration = new com.bingbaihanji.bdec.ast.stmt.VariableDeclaration(
+                    insn.resultType(), name, exprTranslator.translateExpr(insn));
+            declaration.setSourceOffset(insn.sourceOffset());
+            statements.add(StatementUtils.trace(declaration, ir, insn.sourceOffset()));
         }
-        for (IrInstruction insn : allInsns) {
-            String name = methodMultiRefArrayVars.get(insn.id());
-            if (name != null && insn.opcode() == IrOpcode.NEW_ARRAY) {
-                decls.add(new com.bingbaihanji.bdec.ast.stmt.VariableDeclaration(
-                        insn.resultType(), name,
-                        (Expression) exprTranslator.translateExpr(insn)));
-            }
-        }
-        return decls;
     }
 
     /** 检查变量名是否已在当前作用域(或任何父作用域)中声明,
@@ -1114,8 +1104,11 @@ public final class BlockReducer implements ReducerOps {
         currentStoresToSkip = Set.copyOf(storesToSkip);
         try {
             List<Statement> stmts = new ArrayList<>();
-            stmts.addAll(setupMultiRefArrayVars(allInsns));
+            currentMultiRefArrayVar = methodMultiRefArrayVars;
             for (IrInstruction insn : allInsns) {
+                if (insn.opcode() == IrOpcode.NEW_ARRAY) {
+                    emitArrayDeclaration(insn, ir, stmts);
+                }
                 if (deferredStores.containsKey(insn.id())) {
                     emitDeferred(insn, ir, stmts);
                     continue;
@@ -1318,11 +1311,14 @@ public final class BlockReducer implements ReducerOps {
             }
         }
 
-        // 预扫描:为多次引用的 NEW_ARRAY 创建临时变量并生成声明语句.
+        // 跨组使用同一组数组临时变量名.
         Map<Integer, String> prevMultiRefArray = currentMultiRefArrayVar;
         List<Statement> stmts = new ArrayList<>();
-        stmts.addAll(setupMultiRefArrayVars(allInsns));
+        currentMultiRefArrayVar = methodMultiRefArrayVars;
         for (IrInstruction insn : allInsns) {
+            if (insn.opcode() == IrOpcode.NEW_ARRAY) {
+                emitArrayDeclaration(insn, ir, stmts);
+            }
             if (deferredStores.containsKey(insn.id())) {
                 emitDeferred(insn, ir, stmts);
                 continue;

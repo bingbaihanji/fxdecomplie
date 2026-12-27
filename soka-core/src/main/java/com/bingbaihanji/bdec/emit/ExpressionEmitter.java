@@ -784,6 +784,10 @@ public class ExpressionEmitter implements AstVisitor<Void, Void> {
      * @param n new 表达式节点
      */
     private void emitNew(NewExpr n) {
+        if (n.enclosingInstance() != null) {
+            emitWithParens(n.enclosingInstance(), 15);
+            w.write(".");
+        }
         JavaType type = n.instantiatedType();
         var anns = n.typeAnnotations();
         if (anns.isEmpty()) {

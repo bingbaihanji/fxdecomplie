@@ -5,14 +5,15 @@ import com.bingbaihanji.bdec.ast.AstNode;
 import com.bingbaihanji.bdec.ast.CompilationUnit;
 import com.bingbaihanji.bdec.ast.TypeDeclaration;
 import com.bingbaihanji.bdec.ast.expr.AssignExpr;
-import com.bingbaihanji.bdec.ast.expr.CastExpr;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.FieldAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.InvocationExpr;
 import com.bingbaihanji.bdec.ast.expr.NewExpr;
 import com.bingbaihanji.bdec.ast.expr.VarExpr;
 import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
+import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
 import com.bingbaihanji.bdec.ast.stmt.FieldDeclaration;
+import com.bingbaihanji.bdec.ast.stmt.ReturnStatement;
 import com.bingbaihanji.bdec.ast.stmt.IfStatement;
 import com.bingbaihanji.bdec.ast.stmt.LoopStatement;
 import com.bingbaihanji.bdec.ast.stmt.MethodDeclaration;
@@ -26,8 +27,12 @@ import com.bingbaihanji.bdec.util.ClassNames;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+
+import static com.bingbaihanji.bdec.ast.rewrite.InnerClassRewriter.captureField;
 
 /**
  * 匿名类内联重写器——将反编译为独立嵌套类的匿名类(如 {@code X$1})
@@ -253,54 +258,55 @@ public class AnonymousClassRewriter implements RewriteRule {
         return stmts.size() == 1 ? stmts.getFirst() : new BlockStatement(stmts);
     }
 
-    /** 匿名类构造器是否含外围 this 合成参数(首个参数名为 this$X). */
-    private boolean hasThisParam(TypeDeclaration anon) {
-        for (AstNode m : anon.children()) {
-            // DEX 转换后构造参数可能只有 param0, 合成字段仍然保留外围类型.
-            if (m instanceof FieldDeclaration fd && fd.name().startsWith("this$")) {
-                return true;
-            }
-            if (m instanceof MethodDeclaration md && anon.simpleName().equals(md.name())) {
-                String[] names = md.parameterNames();
-                if (names != null && names.length > 0 && names[0] != null
-                        && names[0].startsWith("this$")) {
-                    return true;
+    /** 参数下标来自构造器内的字段赋值, 与字段表顺序及父类构造器参数个数无关. */
+    private record Captures(Map<String, Integer> slots, List<Statement> initializers, boolean outer,
+                            Map<String, String> parameterFields) {
+        /** javac 无调试信息且不保存外围实例时, 由未转发的首参及其类型共同识别. */
+        static Captures resolve(TypeDeclaration anon, int arity, String owner) {
+            Map<String, Integer> slots = new HashMap<>();
+            List<Statement> initializers = new ArrayList<>();
+            Set<String> fields = new HashSet<>();
+            for (var member : anon.children()) {
+                if (member instanceof FieldDeclaration fd
+                        && (captureField(anon, fd, "val$") || captureField(anon, fd, "this$"))) {
+                    fields.add(fd.name());
                 }
             }
-        }
-        return false;
-    }
-
-    /** 匿名类的捕获局部变量字段(val$X),按声明顺序. */
-    private List<FieldDeclaration> valFields(TypeDeclaration anon) {
-        List<FieldDeclaration> fields = new ArrayList<>();
-        for (AstNode m : anon.children()) {
-            if (m instanceof FieldDeclaration fd && fd.name().startsWith("val$")) {
-                fields.add(fd);
-            }
-        }
-        // DEX 字段表按名称排序, 与捕获顺序无关. 按构造器实际赋值的参数索引匹配.
-        if (fields.size() > 1) {
+            boolean outer = false;
+            Map<String, String> parameterFields = new HashMap<>();
             for (var member : anon.children()) {
                 if (!(member instanceof MethodDeclaration md) || !anon.simpleName().equals(md.name())
-                        || !(md.body() instanceof BlockStatement body)) {
+                        || !(md.body() instanceof BlockStatement body) || md.parameterNames().length != arity) {
                     continue;
                 }
-                var positions = new HashMap<String, Integer>();
                 var names = java.util.Arrays.asList(md.parameterNames());
-                for (var statement : body.statements()) {
-                    if (statement instanceof com.bingbaihanji.bdec.ast.stmt.ExpressionStatement es
-                            && es.expression() instanceof AssignExpr assign && assign.target() instanceof FieldAccessExpr f
-                            && assign.value() instanceof VarExpr v && names.contains(v.name())) {
-                        positions.put(f.fieldName(), names.indexOf(v.name()));
+                int forwarded = -1;
+                for (var st : body.statements()) {
+                    if (st instanceof ExpressionStatement es && es.expression() instanceof InvocationExpr inv
+                            && "super".equals(inv.methodName())) {
+                        forwarded = inv.arguments().size();
+                        continue;
+                    }
+                    if (st instanceof ExpressionStatement es && es.expression() instanceof AssignExpr a
+                            && a.target() instanceof FieldAccessExpr f && a.value() instanceof VarExpr v
+                            && names.contains(v.name()) && fields.contains(f.fieldName())) {
+                        slots.put(f.fieldName(), names.indexOf(v.name()));
+                        parameterFields.put(v.name(), f.fieldName());
+                        continue;
+                    }
+                    if (!(st instanceof ReturnStatement ret && ret.value() == null)) {
+                        initializers.add(st);
                     }
                 }
-                if (fields.stream().allMatch(f -> positions.containsKey(f.name()))) {
-                    fields.sort(java.util.Comparator.comparingInt(f -> positions.get(f.name())));
+                if (!names.isEmpty() && !slots.containsValue(0) && forwarded >= 0
+                        && forwarded + slots.size() + 1 == arity) {
+                    String first = md.parameterTypes()[0].internalName();
+                    outer = first != null && (first.equals(owner) || first.endsWith("/" + owner)
+                            || first.endsWith("$" + owner) || names.getFirst().startsWith("this$"));
                 }
             }
+            return new Captures(Map.copyOf(slots), List.copyOf(initializers), outer, Map.copyOf(parameterFields));
         }
-        return fields;
     }
 
     /** 匿名类的父类型(接口或父类). */
@@ -324,66 +330,45 @@ public class AnonymousClassRewriter implements RewriteRule {
         return internal.substring(internal.lastIndexOf('/') + 1);
     }
 
-    /** 类体内 this$0.field → field,this$0.method() → method(),val$x → x,
-     *  裸 this$0/(T) this$0 → Enclosing.this 的引用重写器. */
+    /** 只处理已识别的捕获字段. 外围实例保留限定符, 避免与匿名类自身的成员混淆. */
     private static final class OuterRefRewriter extends AstTransformer {
-
         private final String enclosingName;
+        private final Set<String> captured;
+        private final Map<String, String> parameterFields;
 
-        OuterRefRewriter(String enclosingName) {
+        OuterRefRewriter(String enclosingName, Set<String> captured, Map<String, String> parameterFields) {
+            this.parameterFields = parameterFields;
             this.enclosingName = enclosingName;
+            this.captured = captured;
         }
 
         @Override
         protected Expression transformVarExpr(VarExpr e) {
-            if (e.name().startsWith("val$")) {
-                return new VarExpr(stripVal(e.name()));
+            String field = parameterFields.getOrDefault(e.name(), e.name());
+            if (!captured.contains(field)) {
+                return e;
             }
-            // 裸 this$0(作为值传递/返回)→ 外层实例引用
-            if (e.name().startsWith("this$") && !enclosingName.isEmpty()) {
-                return new VarExpr(enclosingName + ".this");
+            if (field.startsWith("val$")) {
+                return new VarExpr(stripVal(field));
             }
-            return e;
+            return enclosingName.isEmpty() ? e : new VarExpr(enclosingName + ".this");
         }
 
         @Override
         protected Expression transformFieldAccess(FieldAccessExpr e) {
-            // this$0.field → field(隐式外围字段访问)
-            if (e.target() instanceof VarExpr tv && tv.name().startsWith("this$")) {
+            if (captured.contains(e.fieldName()) && (e.target() == null
+                    || e.target() instanceof VarExpr v && "this".equals(v.name()))) {
+                return transformVarExpr(new VarExpr(e.fieldName()));
+            }
+            if (e.target() instanceof VarExpr tv && captured.contains(tv.name()) && tv.name().startsWith("this$")) {
                 if (e.fieldName().startsWith("this$") && !enclosingName.isEmpty()) {
                     return new VarExpr(enclosingName + ".this");
                 }
                 if (e.fieldName().startsWith("val$")) {
                     return new VarExpr(stripVal(e.fieldName()));
                 }
-                return new FieldAccessExpr(null, e.fieldName());
-            }
-            // val$x(显式 this.val$x 或隐式) → x(原局部变量)
-            if (e.fieldName() != null && e.fieldName().startsWith("val$")) {
-                return new VarExpr(stripVal(e.fieldName()));
             }
             return super.transformFieldAccess(e);
-        }
-
-        @Override
-        protected Expression transformInvocation(InvocationExpr e) {
-            // this$0.method(...) → method(...)(隐式外围方法调用);
-            // 实参仍需递归重写(如捕获变量 val$x → x).
-            if (e.target() instanceof VarExpr tv && tv.name().startsWith("this$")) {
-                return new InvocationExpr(null, e.methodName(),
-                        transformExprList(e.arguments()), e.returnType());
-            }
-            return super.transformInvocation(e);
-        }
-
-        @Override
-        protected Expression transformCast(CastExpr e) {
-            // (T) this$0 → 外层实例引用(非静态匿名类 this$0 即外层 ArrayMap)
-            if (e.operand() instanceof VarExpr tv && tv.name().startsWith("this$")
-                    && !enclosingName.isEmpty()) {
-                return new VarExpr(enclosingName + ".this");
-            }
-            return super.transformCast(e);
         }
     }
 
@@ -441,33 +426,29 @@ public class AnonymousClassRewriter implements RewriteRule {
 
         /** 构建匿名类实例化:父类型 + 去合成参数的实参 + 清理合成字段后的类体. */
         private NewExpr buildAnonymousNew(NewExpr ne, TypeDeclaration anon) {
-            // 合成构造参数(外围 this 在前,捕获局部变量随后)按构造器参数名计数,
-            // 而非按字段计数——外围 this 参数即使未被使用(无对应字段)仍会作为
-            // 首个实参传入,仅按字段计数会漏剥.
-            boolean hasThis = hasThisParam(anon);
-            List<FieldDeclaration> valFields = valFields(anon);
-            int syntheticCount = (hasThis ? 1 : 0) + valFields.size();
-
             List<Expression> rawArgs = ne.constructorArgs();
-            // 捕获局部变量值经复制传播可能已折叠为常量,外层声明被死代码消除,
-            // 此处重建声明;值若仍是原局部变量引用(VarExpr)则外层声明仍在,无需重建.
-            for (int i = 0; i < valFields.size(); i++) {
-                int argIdx = (hasThis ? 1 : 0) + i;
-                if (argIdx >= rawArgs.size()) {
-                    break;
-                }
-                Expression value = rawArgs.get(argIdx);
-                String localName = stripVal(valFields.get(i).name());
-                if (!(value instanceof VarExpr v && localName.equals(v.name()))) {
-                    pendingDecls.add(new VariableDeclaration(
-                            valFields.get(i).type(), localName, value,
-                            valFields.get(i).typeAnnotations()));
+            var captures = Captures.resolve(anon, rawArgs.size(), currentEnclosingName);
+            List<Expression> args = new ArrayList<>();
+            // javac 通常先传显式父类实参, 再传捕获值. DEX 字段表则可能按名称排序.
+            for (int i = 0; i < rawArgs.size(); i++) {
+                if (!(i == 0 && captures.outer()) && !captures.slots().containsValue(i)) {
+                    args.add(transformExpr(rawArgs.get(i)));
                 }
             }
-
-            // 剥离合成构造实参(外围 this + 捕获局部变量)
-            List<Expression> args = new ArrayList<>(rawArgs.subList(
-                    Math.min(syntheticCount, rawArgs.size()), rawArgs.size()));
+            for (var member : anon.children()) {
+                if (!(member instanceof FieldDeclaration fd) || !fd.name().startsWith("val$")) {
+                    continue;
+                }
+                Integer slot = captures.slots().get(fd.name());
+                if (slot == null) {
+                    continue;
+                }
+                Expression value = rawArgs.get(slot);
+                String name = stripVal(fd.name());
+                if (!(value instanceof VarExpr v && name.equals(v.name()))) {
+                    pendingDecls.add(new VariableDeclaration(fd.type(), name, value, fd.typeAnnotations()));
+                }
+            }
 
             // 类体:方法与字段声明(排除构造器与合成字段),并重写外围/捕获引用
             // 只递归内联当前匿名类内部声明的匿名类, 自引用和相互引用不参与展开.
@@ -477,7 +458,7 @@ public class AnonymousClassRewriter implements RewriteRule {
                     nested.put(key, type);
                 }
             });
-            OuterRefRewriter ref = new OuterRefRewriter(currentEnclosingName);
+            OuterRefRewriter ref = new OuterRefRewriter(currentEnclosingName, captures.slots().keySet(), Map.of());
             List<AstNode> body = new ArrayList<>();
             for (AstNode m : anon.children()) {
                 if (m instanceof MethodDeclaration md && md.name() != null
@@ -489,10 +470,15 @@ public class AnonymousClassRewriter implements RewriteRule {
                     }
                     body.add(withBody(md, newBody));
                 } else if (m instanceof FieldDeclaration fd
-                        && !fd.name().startsWith("this$")
-                        && !fd.name().startsWith("val$")) {
-                    body.add(fd);
+                        && !captures.slots().containsKey(fd.name())) {
+                    body.add(fd.initializer() == null ? fd : withInitializer(fd, ref.transformExpr(fd.initializer())));
                 }
+            }
+            // 匿名类没有显式构造器. 保留委托和合成赋值以外的实例初始化语句.
+            if (!captures.initializers().isEmpty()) {
+                var initRefs = new OuterRefRewriter(currentEnclosingName, captures.slots().keySet(),
+                        captures.parameterFields());
+                body.add(initRefs.transformMethodBody(new BlockStatement(captures.initializers())));
             }
             return new NewExpr(anonBaseType(anon), List.of(), args, body, List.of(),
                     ne.typeAnnotations());

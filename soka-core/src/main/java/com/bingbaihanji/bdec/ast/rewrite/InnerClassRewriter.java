@@ -15,6 +15,7 @@ import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
 import com.bingbaihanji.bdec.ast.stmt.FieldDeclaration;
 import com.bingbaihanji.bdec.ast.stmt.MethodDeclaration;
 import com.bingbaihanji.bdec.ast.stmt.Statement;
+import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
 import com.bingbaihanji.bdec.type.JavaType;
 
 import java.util.ArrayList;
@@ -36,7 +37,7 @@ import java.util.Map;
  * <ol>
  *   <li>移除 {@code this$X} 合成字段声明;</li>
  *   <li>清理构造函数:去掉 {@code this$X} 参数与 {@code this.this$X = this$X} 赋值;</li>
- *   <li>方法体内 {@code this$0.field} 重写为直接字段访问 {@code field}
+ *   <li>方法体内 {@code this$0.field} 重写为限定访问 {@code Outer.this.field}
  *       (Java 11+ 基于 nestmate 的私有访问,无需合成 access$ 方法);</li>
  *   <li>外层类实例化处 {@code new Inner(this, ...)} 去掉外围 {@code this} 参数.</li>
  * </ol>
@@ -52,94 +53,116 @@ public class InnerClassRewriter implements RewriteRule {
 
     @Override
     public CompilationUnit rewrite(CompilationUnit unit, DecompileContext context) {
-        // 收集每个嵌套类的外围 this 合成参数个数(0 或 1),用于实例化处去参
-        Map<String, Integer> outerThisCount = new HashMap<>();
-        for (TypeDeclaration td : unit.types()) {
-            collectOuterThisCount(td, outerThisCount);
+        String prefix = unit.packageName() == null || unit.packageName().isEmpty()
+                ? "" : unit.packageName().replace('.', '/') + "/";
+        Map<String, String> owners = new HashMap<>();
+        for (var type : unit.types()) {
+            collectOwners(type, prefix + type.simpleName(), owners);
         }
-        if (outerThisCount.isEmpty()) {
+        if (owners.isEmpty()) {
             return unit;
         }
         List<TypeDeclaration> types = new ArrayList<>();
-        for (TypeDeclaration td : unit.types()) {
-            types.add(rewriteType(td, outerThisCount));
+        for (var type : unit.types()) {
+            types.add(rewriteType(type, prefix + type.simpleName(), owners));
         }
-        return new CompilationUnit(unit.packageName(), unit.imports(), types,
-                unit.innerClassNames());
+        return new CompilationUnit(unit.packageName(), unit.imports(), types, unit.innerClassNames());
     }
 
-    /** 递归收集各嵌套类型的外围 this 合成参数个数(含 this$X 字段记 1,否则 0). */
-    private void collectOuterThisCount(TypeDeclaration td, Map<String, Integer> counts) {
-        for (AstNode m : td.children()) {
-            if (m instanceof TypeDeclaration nested) {
-                int count = findThisField(nested) != null ? 1 : 0;
-                if (count > 0) {
-                    counts.put(nested.simpleName(), count);
+    /** 按二进制名区分不同外围类下的同名成员. javac 可以省略未读的外围字段, 但保留首参. */
+    private void collectOwners(TypeDeclaration td, String internal, Map<String, String> owners) {
+        for (var member : td.children()) {
+            if (!(member instanceof TypeDeclaration nested)) {
+                continue;
+            }
+            String key = internal + "$" + nested.simpleName();
+            if ((nested.accessFlags() & AccessFlags.ACC_STATIC) == 0) {
+                for (var child : nested.children()) {
+                    if (child instanceof MethodDeclaration md && nested.simpleName().equals(md.name())
+                            && md.parameterTypes().length > 0 && internal.equals(md.parameterTypes()[0].internalName())) {
+                        owners.put(key, td.simpleName());
+                        break;
+                    }
                 }
-                collectOuterThisCount(nested, counts);
             }
+            collectOwners(nested, key, owners);
         }
     }
 
-    /** 查找嵌套类的 this$X 合成字段名,无则返回 null. */
-    private String findThisField(TypeDeclaration td) {
-        for (AstNode m : td.children()) {
-            if (m instanceof FieldDeclaration fd && fd.name().startsWith("this$")) {
-                return fd.name();
+    /** DEX 转换可能丢失 ACC_SYNTHETIC. 此时还须证明 final 字段在 super 前直接保存了同型参数. */
+    static boolean captureField(TypeDeclaration type, FieldDeclaration field, String prefix) {
+        if (field.isStatic() || !field.name().startsWith(prefix)) {
+            return false;
+        }
+        if ((field.accessFlags() & AccessFlags.ACC_SYNTHETIC) != 0) {
+            return true;
+        }
+        if (!field.isFinal() || field.initializer() != null) {
+            return false;
+        }
+        for (var member : type.children()) {
+            if (!(member instanceof MethodDeclaration md) || !type.simpleName().equals(md.name())
+                    || !(md.body() instanceof BlockStatement body)) {
+                continue;
+            }
+            boolean saved = false;
+            for (var st : body.statements()) {
+                if (!(st instanceof ExpressionStatement es)) {
+                    break;
+                }
+                if (es.expression() instanceof InvocationExpr call && "super".equals(call.methodName())) {
+                    if (saved) {
+                        return true;
+                    }
+                    break;
+                }
+                if (es.expression() instanceof AssignExpr a && a.target() instanceof FieldAccessExpr f
+                        && field.name().equals(f.fieldName()) && a.value() instanceof VarExpr v) {
+                    int index = Arrays.asList(md.parameterNames()).indexOf(v.name());
+                    saved = index >= 0 && (!"this$".equals(prefix) || index == 0)
+                            && field.type().descriptor().equals(md.parameterTypes()[index].descriptor());
+                }
             }
         }
-        // 内部类不引用外层时,合成 this$X 字段被 SourceCleanup 当未使用删掉,
-        // 但构造器仍带 this$X 合成参数——据此识别并清理(参数与实例化处去参
-        // 都依赖此判定).
-        for (AstNode m : td.children()) {
-            if (m instanceof MethodDeclaration md && td.simpleName().equals(md.name())
-                    && md.parameterNames().length > 0
-                    && md.parameterNames()[0].startsWith("this$")) {
-                return md.parameterNames()[0];
-            }
-        }
-        return null;
+        return false;
     }
 
-    /** 递归处理类型:先清理嵌套类型自身并重写其外围类的实例化处,再清理自身. */
-    private TypeDeclaration rewriteType(TypeDeclaration td, Map<String, Integer> counts) {
+    /** 递归处理成员声明和实例化点. */
+    private TypeDeclaration rewriteType(TypeDeclaration td, String internal, Map<String, String> owners) {
         List<AstNode> members = new ArrayList<>();
+        String owner = owners.get(internal);
+        String thisField = null;
+        var stripper = new OuterThisArgStripper(owners);
         for (AstNode m : td.children()) {
             if (m instanceof TypeDeclaration nested) {
-                members.add(rewriteType(nested, counts));
+                members.add(rewriteType(nested, internal + "$" + nested.simpleName(), owners));
+            } else if (owner != null && m instanceof FieldDeclaration fd && captureField(td, fd, "this$")) {
+                thisField = fd.name();
             } else if (m instanceof MethodDeclaration md && md.body() != null) {
-                members.add(withBody(md, new OuterThisArgStripper(counts)
-                        .transformMethodBody(md.body())));
+                members.add(withBody(md, stripper.transformMethodBody(md.body())));
             } else if (m instanceof FieldDeclaration fd && fd.initializer() != null) {
-                members.add(withInitializer(fd, new OuterThisArgStripper(counts)
-                        .transformExpr(fd.initializer())));
+                members.add(withInitializer(fd, stripper.transformExpr(fd.initializer())));
             } else {
                 members.add(m);
             }
         }
         td = withMembers(td, members);
-
-        String thisField = findThisField(td);
-        if (thisField != null) {
-            td = cleanOuterThis(td, thisField);
-        }
-        return td;
+        return owner == null ? td : cleanOuterThis(td, thisField, owner);
     }
 
-    /** 清理嵌套类自身:移除 this$X 字段,清理构造器,重写 this$0.field 引用. */
-    private TypeDeclaration cleanOuterThis(TypeDeclaration td, String thisField) {
+    /** 保留 Outer.this 限定符, 避免字段, 局部变量及同名方法遮蔽. */
+    private TypeDeclaration cleanOuterThis(TypeDeclaration td, String thisField, String owner) {
         List<AstNode> members = new ArrayList<>();
+        var refs = new OuterThisRefRewriter(thisField, null, owner);
         for (AstNode m : td.children()) {
-            if (m instanceof FieldDeclaration fd && thisField.equals(fd.name())) {
-                continue; // 移除合成字段
-            }
             if (m instanceof MethodDeclaration md && md.body() != null) {
-                if (td.simpleName().equals(md.name())) {
-                    members.add(cleanConstructor(md, thisField));
+                if (td.simpleName().equals(md.name()) && md.parameterNames().length > 0) {
+                    members.add(cleanConstructor(md, thisField, owner));
                 } else {
-                    members.add(withBody(md, new OuterThisRefRewriter(thisField)
-                            .transformMethodBody(md.body())));
+                    members.add(withBody(md, refs.transformMethodBody(md.body())));
                 }
+            } else if (m instanceof FieldDeclaration fd && fd.initializer() != null) {
+                members.add(withInitializer(fd, refs.transformExpr(fd.initializer())));
             } else {
                 members.add(m);
             }
@@ -147,123 +170,91 @@ public class InnerClassRewriter implements RewriteRule {
         return withMembers(td, members);
     }
 
-    /** 清理构造器:去掉 this$X 参数与 this.this$X = this$X 赋值. */
-    private MethodDeclaration cleanConstructor(MethodDeclaration md, String thisField) {
+    /** 仅移除首参到合成字段的赋值以及传给同类构造器的外围首参. */
+    private MethodDeclaration cleanConstructor(MethodDeclaration md, String thisField, String owner) {
         String[] names = md.parameterNames();
         JavaType[] types = md.parameterTypes();
-        String[] paramAnns = md.parameterAnnotations();
-        // 外围 this 是首个合成参数
-        int syntheticCount = Math.min(1, names.length);
-        String[] newNames = Arrays.copyOfRange(names, syntheticCount, names.length);
-        JavaType[] newTypes = Arrays.copyOfRange(types, syntheticCount, types.length);
-        String[] newAnns = paramAnns != null
-                ? Arrays.copyOfRange(paramAnns, syntheticCount, paramAnns.length) : null;
-
+        String[] anns = md.parameterAnnotations();
+        var typeAnns = md.typeAnnotations().onParameters();
         Statement body = md.body();
         if (body instanceof BlockStatement bs) {
             List<Statement> stmts = new ArrayList<>();
             for (Statement s : bs.statements()) {
-                if (isThisFieldAssignment(s, thisField)) {
+                if (s instanceof ExpressionStatement es && es.expression() instanceof AssignExpr a
+                        && a.target() instanceof FieldAccessExpr fa && fa.fieldName().equals(thisField)
+                        && a.value() instanceof VarExpr v && names[0].equals(v.name())) {
                     continue;
                 }
                 stmts.add(s);
             }
             body = new BlockStatement(stmts);
         }
-        // 构造器体内的 this$X.field 引用同样重写(如 this.expectedModCount = this$0.modCount),
-        // 此前只重写非构造方法体,构造器残留 this$0 引用而字段已被移除 → 无法编译.
-        if (body != null) {
-            body = new OuterThisRefRewriter(thisField).transformMethodBody(body);
-        }
-        return withParamsAndBody(md, newNames, newTypes, newAnns, body);
+        body = new OuterThisRefRewriter(thisField, names[0], owner).transformMethodBody(body);
+        return withParamsAndBody(md, Arrays.copyOfRange(names, 1, names.length),
+                Arrays.copyOfRange(types, 1, types.length),
+                anns != null && anns.length == names.length ? Arrays.copyOfRange(anns, 1, anns.length) : anns,
+                typeAnns.size() == names.length ? typeAnns.subList(1, typeAnns.size()) : typeAnns, body);
     }
 
-    /** 是否为 this.this$X = this$X 合成赋值语句. */
-    private boolean isThisFieldAssignment(Statement s, String thisField) {
-        if (!(s instanceof ExpressionStatement es)
-                || !(es.expression() instanceof AssignExpr a)
-                || !(a.target() instanceof FieldAccessExpr fa)) {
-            return false;
-        }
-        return thisField.equals(fa.fieldName());
-    }
-
-    /** 方法体内 this$0.field → field 的直接字段访问重写器. */
+    /** 处理外围实例作为值, 调用目标及构造器委托实参的情形. */
     private static final class OuterThisRefRewriter extends AstTransformer {
+        private final String field;
+        private final String parameter;
+        private final String owner;
 
-        private final String thisField;
+        OuterThisRefRewriter(String field, String parameter, String owner) {
+            this.field = field;
+            this.parameter = parameter;
+            this.owner = owner;
+        }
 
-        OuterThisRefRewriter(String thisField) {
-            this.thisField = thisField;
+        @Override
+        protected Expression transformVarExpr(VarExpr e) {
+            return e.name().equals(field) || e.name().equals(parameter) ? new VarExpr(owner + ".this") : e;
         }
 
         @Override
         protected Expression transformFieldAccess(FieldAccessExpr e) {
-            if (e.target() instanceof VarExpr tv && thisField.equals(tv.name())) {
-                // 外围字段直接访问:this$0.secret → secret(隐式 Outer.this.secret)
-                return new FieldAccessExpr(null, e.fieldName());
+            if (e.fieldName().equals(field) && (e.target() == null
+                    || e.target() instanceof VarExpr v && "this".equals(v.name()))) {
+                return new VarExpr(owner + ".this");
             }
             return super.transformFieldAccess(e);
         }
 
         @Override
         protected Expression transformInvocation(InvocationExpr e) {
-            if (e.target() instanceof VarExpr tv && thisField.equals(tv.name())) {
-                // 外围方法调用:this$0.method(...) → method(...)(隐式 Outer.this.method)
-                return new InvocationExpr(null, e.methodName(),
-                        transformExprList(e.arguments()), e.returnType());
+            var args = e.arguments();
+            if ("this".equals(e.methodName()) && !args.isEmpty()
+                    && args.getFirst() instanceof VarExpr v && v.name().equals(parameter)) {
+                return new InvocationExpr(e.target(), e.methodName(),
+                        transformExprList(args.subList(1, args.size())), e.returnType());
             }
             return super.transformInvocation(e);
         }
     }
 
-    /** 外层类实例化处 new Inner(this, ...) → new Inner(...) 去外围 this 参数. */
+    /** 仅对已识别的成员类实例化去掉外围参数. */
     private static final class OuterThisArgStripper extends AstTransformer {
+        private final Map<String, String> owners;
 
-        private final Map<String, Integer> counts;
-
-        OuterThisArgStripper(Map<String, Integer> counts) {
-            this.counts = counts;
+        OuterThisArgStripper(Map<String, String> owners) {
+            this.owners = owners;
         }
 
         @Override
         protected Expression transformNew(NewExpr e) {
-            if (!e.anonymousBody().isEmpty() || e.instantiatedType() == null
-                    || e.instantiatedType().internalName() == null) {
-                return super.transformNew(e);
-            }
-            Integer count = matchCount(e.instantiatedType().internalName());
-            if (count != null && count > 0 && e.constructorArgs().size() >= count) {
-                List<Expression> args = new ArrayList<>(e.constructorArgs().subList(
-                        count, e.constructorArgs().size()));
-                return new NewExpr(e.instantiatedType(), e.dimensions(),
-                        transformExprList(args), e.anonymousBody(),
-                        e.arrayInitializer(), e.typeAnnotations());
+            if (e.anonymousBody().isEmpty() && e.instantiatedType() != null
+                    && owners.containsKey(e.instantiatedType().internalName()) && !e.constructorArgs().isEmpty()) {
+                var args = e.constructorArgs();
+                Expression receiver = transformExpr(args.getFirst());
+                if (receiver instanceof VarExpr v && "this".equals(v.name())) {
+                    receiver = null;
+                }
+                return new NewExpr(e.instantiatedType(), e.dimensions(), transformExprList(args.subList(1, args.size())),
+                        e.anonymousBody(), e.arrayInitializer(), e.typeAnnotations(), e.diamond(), receiver);
             }
             return super.transformNew(e);
-        }
-
-        private Integer matchCount(String internal) {
-            for (Map.Entry<String, Integer> en : counts.entrySet()) {
-                String key = en.getKey();
-                if (internal.equals(key)) {
-                    return en.getValue();
-                }
-                // 支持 member(Outer$Inner)与 local(Outer$1LocalClass)命名:
-                // 取最后 $ 段并去掉局部类的数字前缀(如 "1LocalClass" → "LocalClass").
-                int dollar = internal.lastIndexOf('$');
-                if (dollar >= 0) {
-                    String last = internal.substring(dollar + 1);
-                    int i = 0;
-                    while (i < last.length() && Character.isDigit(last.charAt(i))) {
-                        i++;
-                    }
-                    if (last.substring(i).equals(key)) {
-                        return en.getValue();
-                    }
-                }
-            }
-            return null;
         }
     }
 }

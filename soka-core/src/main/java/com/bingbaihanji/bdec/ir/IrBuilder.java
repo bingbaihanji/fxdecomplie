@@ -1,6 +1,7 @@
 package com.bingbaihanji.bdec.ir;
 
 import com.bingbaihanji.bdec.DecompileContext;
+import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
 import com.bingbaihanji.bdec.bytecode.model.SyntheticAccess;
 import com.bingbaihanji.bdec.bytecode.model.ClassFileModel;
 import com.bingbaihanji.bdec.bytecode.model.Instruction;
@@ -1700,6 +1701,10 @@ public final class IrBuilder {
                 || a instanceof Variable && JavaType.INT.equals(a.type()))) {
             inv.addAnnotation(SemanticAnnotation.of(SemanticTag.NUMERIC_ARGS, "types", paramTypes));
         }
+        if (selfClass != null && selfClass.internalName().equals(declaringClass)
+                && paramTypes != null && methodDesc != null && methodDesc.contains("Ljava/lang/Object;")) {
+            preserveObjectOverload(inv, methodName, methodDesc, paramTypes);
+        }
         if (pendingGenericParams != null) {
             inv.setGenericParamTypes(pendingGenericParams);
         }
@@ -1729,6 +1734,33 @@ public final class IrBuilder {
         if (returnType.kind() != TypeKind.VOID) {
             inv.setResultValue(new InstructionRef(inv, returnType));
             stack.push(new InstructionRef(inv, returnType));
+        }
+    }
+
+    /** 推断出的 {@code List<String>.get} 等可能令 javac 改选更窄的重载. 仅保护有确切描述符的普通方法. */
+    private void preserveObjectOverload(IrInstruction call, String name, String descriptor, JavaType[] params) {
+        boolean found = false;
+        Set<Integer> positions = new HashSet<>();
+        for (var method : selfClass.methods()) {
+            if (!method.name().equals(name) || (method.accessFlags() & AccessFlags.ACC_BRIDGE) != 0) {
+                continue;
+            }
+            if (descriptor.equals(method.descriptor())) {
+                found = method.signature() == null || method.signature().isEmpty();
+                continue;
+            }
+            var other = TypeResolver.parseMethodParameterTypes(method.descriptor());
+            if (other.length != params.length) {
+                continue;
+            }
+            for (int i = 0; i < params.length; i++) {
+                if ("java/lang/Object".equals(params[i].internalName()) && !params[i].equals(other[i])) {
+                    positions.add(i);
+                }
+            }
+        }
+        if (found && !positions.isEmpty()) {
+            call.addAnnotation(SemanticAnnotation.of(SemanticTag.OBJECT_OVERLOAD_ARGS, "positions", Set.copyOf(positions)));
         }
     }
 

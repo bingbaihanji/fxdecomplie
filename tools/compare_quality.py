@@ -28,7 +28,7 @@ def p0_diagnostics(directory, names):
     root = (directory / 'src').resolve()
     issues = Counter()
     pattern = re.compile(r'^source-cleanup\[compile-safety-net\] '
-                         r'(missing-return|undeclared-variable) \(method ([^)]+)\)')
+                         r'(missing-return|undeclared-variable|constructor-super-order) \(method ([^)]+)\)')
     for name in names:
         path = (root / (name + '.log')).resolve()
         if root not in path.parents:
@@ -76,7 +76,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('baseline', type=Path)
     parser.add_argument('candidate', type=Path)
-    parser.add_argument('--check-p0', action='store_true', help='同时检查逐方法新增的补返回或补声明诊断, 需要两份完整日志')
+    parser.add_argument('--check-p0', action='store_true', help='检查逐方法新增的补返回, 补声明或构造器重排诊断, 需要两份完整日志')
     args = parser.parse_args()
     try:
         logs = (args.baseline, args.candidate) if args.check_p0 else None

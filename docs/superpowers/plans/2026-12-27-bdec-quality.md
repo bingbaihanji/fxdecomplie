@@ -106,3 +106,26 @@ python tools/compare_quality.py "$work/before" "$work/after" --check-p0
 - `--check-p0` 另按类、方法名、类别比较两份 `src/**/*.log` 中的 `missing-return` 和 `undeclared-variable`. 新增时退出 1, 缺日志退出 2, 不加参数仍仅核对复编. 同名重载因缺少描述符只能合计. `python -B -m unittest discover -s tools` 3 项通过, 反向比较分别检出 2、7、3、3 条. 这不是所有诊断清零: 每组仍有 28 条 `constructor-super-order` 需另外核对, APK 各有 7 个 `-IA` 名称语法失败.
 - 四组最终 JAR 生成的 Java 文件与独立库隔离快照逐字节一致. 受控行为差分 75514 组一致, JavaFX 44 个场景通过. CFG 原 300/38 块样本无新增遗漏, 672 个指令/行关联通过反查. diting 抽样 304 块仍为 278 精确 + 9 结构 + 14 合成 + 3 未定位. 不运行 diting, 不把单类复编或兜底诊断计数当成实际 APK 的行为等价证明.
 - 后续: 优先核对构造器父类调用、捕获字段与参数求值顺序, 扩充复杂嵌套泛型、异常区间和不可约控制流反例. P1 三个无可靠 Java 来源的块仍保留 Smali 回退.
+
+### 2026-12-27 构造器与异常图 P0 复验 (bdec `8c68483` → `910fb2c`, Soka 对照 `4ac2e7d`)
+
+- [x] 对四组旧输出逐项跟踪委托调用前的 AST. 每组 27 处来自 `this$` / `val$` 捕获写入, 1 处为 `SpectrumView` 两个数组被错误提升到组首. 不是 112 个不同的构造器缺陷. 去除无条件重排, 保留 Java 25 前置语句. 多引用数组按 NEW_ARRAY 原位置声明, 有来源证据的连续初始化按从右到左折回实参. 对照 diting `SpectrumView.java:154` 的两组数组顺序, `SpectrumActivity.java:406` 的 `super(context)`.
+- [x] 成员类按二进制名和外围形参匹配, 保留 `Outer.this` 和 `other.new Inner(...)`, 去掉同类委托中的合成外围实参. 匿名类按构造器赋值槽分离捕获和父类参数, DEX 缺失合成标记时检查 final 字段和委托前的同型赋值. 恢复迭代器实例初始化块: `LogSpacedValues.java:171,212,214` 的 `start`, `start + offsets[0]` 以前即使丢失也能编译.
+- [x] 新建集合多前驱合流仅在具体返回签名支持时接受嵌套类型. 同类普通方法中, 当 Object 实参可能被推断成另一重载参数时保留转换, 排除桥接方法. 不承诺任意泛型继承, 跨类重载, 混淆后捕获或所有复杂构造器均可恢复.
+- [x] 原 CFG 上按入口和可达异常处理器分别做常规边 T1/T2 检查. 忽略死区, 不因单条异常边跳过检测. 多入口不可归约图仍是标签伪代码, 不重建异常边. Soka 适配器将其归为 `PARTIAL`, 避免当作完整源码缓存或提供精确 Java 定位. ASM 双入口带异常边反例先失败再通过. 普通 SSA 回退不标为缺失.
+- [x] 独立库暂存快照 381 项通过, 扩充四个已有测试文件. Soka 同步 15 个引擎文件, IDEA 构建和 `clean package` 484 项通过, Python 3 项通过. `--check-p0` 增加构造器重排诊断, 此计数只能发现规则重新触发, 不能代替行为验证.
+
+| 同批输入 | 单类复编 | 新增失败 | 三类 P0 诊断 (前 → 后) |
+|---|---:|---:|---:|
+| debug / release APK 转换 class (各) | 53/60 | 0 | 28 → 0 |
+| debug / release javac (各) | 52/52 | 0 | 28 → 0 |
+
+- 224 份独立库与最终 JAR 的 Java 输出逐字节一致. APK 各余 7 个 D8 `-IA` 占位符, 不改名或扣除. 未运行 diting, 不代表 APK 整包等价. 嵌套 finally、资源关闭与 suppressed、泛型/PHI、Android 桩、分支与循环的本地受控差分 75514 组一致. 另以有/无调试信息验证桥接、嵌套异常、显式外围实例及带副作用的实参.
+- 原 CFG 样本 300 / 38 块无遗漏, 指令/行关联从 672 增至 674, 逐项反查. `DocumentsContractApi19.exists` 的数组初始化已折入 query, 旧探针查找 tmp0 的两处断言按新源码复核: 该行反查覆盖 3 个块而不是 2 个. 最终 JAR JavaFX 16 + 18 + 10 = 44 项通过. diting 抽样 304 块仍为 278 精确 + 9 结构 + 14 合成 + 3 未定位, 继续保留 Smali 回退.
+
+### 架构审查与下一阶段优先级
+
+1. **保留流水线, 优先建立验证边界.** `BdecEngine` 每次反编译创建 `MethodPipeline`, 字节码解析 → CFG/IR → 语义与 SSA → 结构化 → AST 改写 → 发射的分工可用, 不建议重写. 先给改写加入方法描述符、定义支配使用、异常范围、可抛异常的表达式顺序、指令来源不丢失检查. 不满足前置条件就保留展开语句. `SourceCleanup` 2355 行, 逐步把补默认值与语义改写分离, 诊断按方法和规则输出结构化数据.
+2. **收窄共享可变状态.** `BlockReducer` 1889 行, `IfTranslator` 1778 行, `ReducerOps` 38 个方法, 含 pendingPostInc 等跨翻译器状态. 以方法为单位拆分表达式、作用域和控制流上下文. `IrBuilder` 2206 行, 考虑拆出描述符绑定和调用约束; `ir.ForLoopRecognizer` 直接依赖 AST, 宜移到结构化层. `GenericMethodResolver` 对 `ExprCleanup` 的 import 仅为文档链接, 不应计为运行时调用环. 静态签名缓存含未命中项, 后续加容量与命中率监测, 先压测再选策略.
+3. **统一源码与位置快照.** `BdecDecompiler.decompileType` 与 `sourceMap` 都走 `run`, 位置请求可重复反编译. 建议同一类、依赖代次、引擎版本与选项共享有界的源码/诊断/位置结果, 禁止复用不完整结果. 不缓存工作区对象或插件类加载器. 先量化重复执行次数及驻留内存, 再做改动.
+4. **插件优先扩展操作和结果, 不增加内置引擎.** 已有 `soka.decompiler`, `soka.apk.manifest` (含资源 XML), `soka.ui.settings`. `McpServerManager.toolSpecifications` 目前集中拼装工具. 建议增加可选只读分析 SPI, 返回带符号、描述符和位置的不可变结果, 由 UI 与 MCP 各自适配, 按插件生命周期取消任务和注销. 首选 R8 堆栈还原 (现有 `RenameMappingCodec` 会剥离行号), APK 资源反查、跨版本 ABI/方法差异、反编译质量面板. 这些均为建议, 本轮不更改 SPI.

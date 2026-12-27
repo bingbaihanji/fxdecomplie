@@ -59,4 +59,7 @@ public enum SemanticTag {
 
     /** IINC 执行时操作数栈仍持有同一槽的旧版本. */
     STACK_BEFORE_INCREMENT,
+
+    /** 调用同类重载时必须保留的 Object 形参位置. */
+    OBJECT_OVERLOAD_ARGS,
 }

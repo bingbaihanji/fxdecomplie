@@ -70,6 +70,16 @@ public class ControlFlowStructurer {
 
         ControlFlowGraph graph = ir.controlFlowGraph();
 
+        // 在原始图上检查. 折叠后的虚拟块既可能遮蔽多入口, 也不能用于逐指令回退.
+        if (!IrreducibleHandler.isReducible(graph)) {
+            if (ctx != null) {
+                ctx.reportWarning("irreducible cfg: " + ir.method().name() + ir.method().descriptor()
+                        + "; pseudo-code only" + (graph.exceptionRanges().isEmpty() ? "" : "; exception edges omitted"));
+            }
+            blockReducer = new BlockReducer(!ir.method().isStatic());
+            return new StructuredMethod(ir.method(), ir, flatIrreducibleFallback(ir, graph));
+        }
+
         // 1. 计算初始支配树与后支配树
         DominatorTree dom = DominatorTree.compute(graph);
         PostDominatorTree postDom = PostDominatorTree.compute(graph);
@@ -202,20 +212,9 @@ public class ControlFlowStructurer {
                     finalIfAnns, finalSwitchAnns, loopAnns);
         }
         blockReducer = new BlockReducer(!ir.method().isStatic());
-        BlockStatement body;
-        if (IrreducibleHandler.isReducible(graph)) {
-            body = blockReducer.reduce(graph, ir, loopAnns, finalIfAnns, finalSwitchAnns, finalTryCatch);
-            // 7. 后处理:合并共享同一处理器的相邻 try-finally 块
-            body = finallyRecognizer.merge(body, finalTryCatch);
-        } else {
-            // 不可归约 CFG:结构化为 if/loop 会丢失语义或产出错误结构.
-            // 以扁平 + 标签 + goto 输出(参照 Procyon),保证语义正确.
-            if (ctx != null) {
-                ctx.reportWarning("irreducible cfg: " + ir.method().name()
-                        + ir.method().descriptor());
-            }
-            body = flatIrreducibleFallback(ir, graph);
-        }
+        BlockStatement body = blockReducer.reduce(graph, ir, loopAnns, finalIfAnns, finalSwitchAnns, finalTryCatch);
+        // 7. 合并共享同一处理器的相邻 try-finally 块.
+        body = finallyRecognizer.merge(body, finalTryCatch);
 
         return new StructuredMethod(ir.method(), ir, body, loopAnns, ifAnns, switchAnns, finalTryCatch);
     }
@@ -224,7 +223,7 @@ public class ControlFlowStructurer {
      * 不可归约 CFG 的扁平回退:逐基本块发射 {@code label: <语句>; goto <下一块>}.
      *
      * <p>参照 Procyon 的 labeled-goto:结构化为 if/loop 会丢失语义或产出错误结构时,
-     * 以扁平 + 标签 + goto 输出,保证<b>语义正确</b>(虽不美观).块内语句经
+     * 用标签和 goto 描述正常边, 不代表可复编 Java, 不重构异常处理器. 块内语句经
      * {@link BlockReducer#translateGroup} 翻译(自动跳过 CONDITION);控制流按出边
      * 发射:CONDITION 块 → {@code if (cond) goto A; goto B;},RETURN/THROW 由
      * translateGroup 输出,其余 → {@code goto 目标}.</p>

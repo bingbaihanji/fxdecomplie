@@ -28,6 +28,11 @@ class QualityComparisonTest(unittest.TestCase):
         result = self.compare('--check-p0')
         self.assertEqual(1, result.returncode)
         self.assertIn('A.second: missing-return +1', result.stdout)
+        (self.after / 'src/A.log').write_text(
+            'source-cleanup[compile-safety-net] constructor-super-order (method A$Inner)\n', encoding='utf-8')
+        result = self.compare('--check-p0')
+        self.assertEqual(1, result.returncode)
+        self.assertIn('A.A$Inner: constructor-super-order +1', result.stdout)
 
     def test_count_duplicate_declarations_not_summary(self):
         line = 'source-cleanup[compile-safety-net] undeclared-variable (method read)\n'

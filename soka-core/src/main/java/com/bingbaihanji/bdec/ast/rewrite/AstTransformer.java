@@ -169,13 +169,14 @@ public abstract class AstTransformer implements AstVisitor<AstNode, Void> {
     }
 
     protected Expression transformNew(NewExpr e) {
+        Expression owner = e.enclosingInstance() == null ? null : transformExpr(e.enclosingInstance());
         List<Expression> args = transformExprList(e.constructorArgs());
         List<Expression> inits = transformExprList(e.arrayInitializer());
         List<Expression> dims = transformExprList(e.dimensions());
-        if (args != e.constructorArgs() || inits != e.arrayInitializer()
+        if (owner != e.enclosingInstance() || args != e.constructorArgs() || inits != e.arrayInitializer()
                 || dims != e.dimensions()) {
             return new NewExpr(e.instantiatedType(), dims, args,
-                    e.anonymousBody(), inits, e.typeAnnotations());
+                    e.anonymousBody(), inits, e.typeAnnotations(), e.diamond(), owner);
         }
         return e;
     }

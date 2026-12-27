@@ -4,7 +4,7 @@ import com.bingbaihanji.bdec.cfg.BasicBlock;
 import com.bingbaihanji.bdec.cfg.ControlFlowGraph;
 import com.bingbaihanji.bdec.cfg.EdgeKind;
 
-import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -31,71 +31,77 @@ public final class IrreducibleHandler {
      * @return 可归约返回 {@code true}
      */
     public static boolean isReducible(ControlFlowGraph graph) {
-        // 含异常边的图不判定为不可归约(参照 Vineflower:isStatementIrreducible
-        // 对含异常后继的语句直接返回 false)——异常处理器块无常规边,会被 T2
-        // 孤立为单独节点而误判不可归约,但结构化为 try-catch 是可行的.
-        for (BasicBlock b : graph.blocks()) {
-            for (var e : graph.outgoingOf(b)) {
-                if (e.kind() == EdgeKind.EXCEPTION) {
-                    return true;
+        // 异常跳转不是普通循环入口. 对可达处理器独立分析, 不能因存在任一异常边就跳过整个方法.
+        var roots = new ArrayDeque<BasicBlock>();
+        Set<BasicBlock> scheduled = new HashSet<>();
+        scheduled.add(graph.entryBlock());
+        roots.add(graph.entryBlock());
+        while (!roots.isEmpty()) {
+            var root = roots.removeFirst();
+            Map<BasicBlock, Set<BasicBlock>> preds = new HashMap<>();
+            Map<BasicBlock, Set<BasicBlock>> succs = new HashMap<>();
+            var pending = new ArrayDeque<BasicBlock>();
+            preds.put(root, new HashSet<>());
+            pending.add(root);
+            while (!pending.isEmpty()) {
+                var block = pending.removeFirst();
+                var targets = new HashSet<BasicBlock>();
+                succs.put(block, targets);
+                for (var edge : graph.outgoingOf(block)) {
+                    var target = edge.target();
+                    if (target == graph.exitBlock()) {
+                        continue;
+                    }
+                    if (edge.kind() == EdgeKind.EXCEPTION) {
+                        if (scheduled.add(target)) {
+                            roots.add(target);
+                        }
+                    } else if (target != block && target != root && targets.add(target)) {
+                        if (!preds.containsKey(target)) {
+                            preds.put(target, new HashSet<>());
+                            pending.add(target);
+                        }
+                        preds.get(target).add(block);
+                    }
                 }
             }
+            if (!reduce(preds, succs)) {
+                return false;
+            }
         }
-        Map<Integer, Set<Integer>> preds = new HashMap<>();
-        Map<Integer, Set<Integer>> succs = new HashMap<>();
-        for (BasicBlock b : graph.blocks()) {
-            if (b == graph.entryBlock() || b == graph.exitBlock()) {
+        return true;
+    }
+
+    /** T1 忽略自环和回到根的边. T2 合并单前驱并只重新检查受影响的后继. */
+    private static boolean reduce(Map<BasicBlock, Set<BasicBlock>> preds, Map<BasicBlock, Set<BasicBlock>> succs) {
+        var queue = new ArrayDeque<BasicBlock>();
+        preds.forEach((block, parents) -> {
+            if (parents.size() == 1) {
+                queue.add(block);
+            }
+        });
+        while (!queue.isEmpty()) {
+            var block = queue.removeFirst();
+            var parents = preds.remove(block);
+            if (parents == null) {
                 continue;
             }
-            preds.put(b.id(), new HashSet<>());
-            succs.put(b.id(), new HashSet<>());
-        }
-        for (BasicBlock b : graph.blocks()) {
-            for (var e : graph.outgoingOf(b)) {
-                if (e.kind() == EdgeKind.EXCEPTION) {
-                    continue;
+            var parent = parents.iterator().next();
+            var targets = succs.get(parent);
+            targets.remove(block);
+            for (var next : succs.remove(block)) {
+                var incoming = preds.get(next);
+                incoming.remove(block);
+                if (parent != next) {
+                    incoming.add(parent);
+                    targets.add(next);
                 }
-                BasicBlock t = e.target();
-                if (t == graph.entryBlock() || t == graph.exitBlock()
-                        || !preds.containsKey(t.id()) || !preds.containsKey(b.id())) {
-                    continue;
-                }
-                if (t.id() != b.id()) {
-                    preds.get(t.id()).add(b.id());
-                    succs.get(b.id()).add(t.id());
+                if (incoming.size() == 1) {
+                    queue.add(next);
                 }
             }
         }
-
-        Set<Integer> remaining = new HashSet<>(preds.keySet());
-        boolean changed;
-        do {
-            changed = false;
-            for (Integer n : new ArrayList<>(remaining)) {
-                if (!remaining.contains(n)) {
-                    continue;
-                }
-                if (preds.get(n).remove(n)) { // T1
-                    succs.get(n).remove(n);
-                    changed = true;
-                }
-                if (preds.get(n).size() == 1) { // T2
-                    Integer p = preds.get(n).iterator().next();
-                    remaining.remove(n);
-                    for (Integer s : succs.get(n)) {
-                        if (!remaining.contains(s)) {
-                            continue;
-                        }
-                        preds.get(s).remove(n);
-                        preds.get(s).add(p);
-                        succs.get(p).add(s);
-                    }
-                    changed = true;
-                    break;
-                }
-            }
-        } while (changed);
-        return remaining.size() <= 1;
+        return preds.size() == 1;
     }
 
     /**

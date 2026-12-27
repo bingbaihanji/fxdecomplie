@@ -147,7 +147,7 @@ final class CollectionTypes {
         }
         if (i.opcode() == IrOpcode.RETURN && returned.size() == arguments.length) {
             for (int n = 0; n < arguments.length; n++) {
-                constrain(n, returned.get(n));
+                constrainReturn(n, returned.get(n));
             }
             return;
         }
@@ -172,6 +172,21 @@ final class CollectionTypes {
         } else {
             valid = false;
         }
+    }
+
+    /** 返回签名是嵌套实参的证据. 写入和读回仍需独立校验, 不从单次写入猜测嵌套类型. */
+    private void constrainReturn(int index, JavaType type) {
+        if (!concrete(type) || arguments[index] != null && !arguments[index].equals(type)) {
+            valid = false;
+        } else {
+            arguments[index] = type;
+        }
+    }
+
+    /** 任一层含通配符或未绑定类型变量时保留擦除类型. */
+    private static boolean concrete(JavaType type) {
+        return type != null && type.kind() == TypeKind.CLASS
+                && type.typeArguments().stream().allMatch(CollectionTypes::concrete);
     }
 
     // 不引入原字节码没有保证的类型变量, 通配符或隐式数值转换.

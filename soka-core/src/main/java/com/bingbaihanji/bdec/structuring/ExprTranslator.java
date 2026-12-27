@@ -745,6 +745,11 @@ public final class ExprTranslator {
                         arg = ExprCleanup.applyGenericDeclCast(arg,
                                 insn.operands().get(i).type(), genParams.get(paramIdx));
                     }
+                    var overload = insn.getAnnotation(SemanticTag.OBJECT_OVERLOAD_ARGS);
+                    if (overload != null && overload.get("positions", null) instanceof java.util.Set<?> positions
+                            && positions.contains(paramIdx) && !(arg instanceof com.bingbaihanji.bdec.ast.expr.LambdaExpr)) {
+                        arg = new CastExpr(JavaType.classType("java/lang/Object"), arg);
+                    }
                     args.add(arg);
                 }
                 yield new InvocationExpr(target, mName, args, insn.resultType());

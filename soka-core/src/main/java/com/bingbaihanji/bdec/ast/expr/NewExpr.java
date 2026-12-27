@@ -44,6 +44,9 @@ public final class NewExpr extends Expression {
      */
     private final boolean diamond;
 
+    /** 限定成员实例创建的显式外围实例, 如 other.new Inner(). */
+    private final Expression enclosingInstance;
+
     /**
      * 构造对象/数组创建表达式.
      *
@@ -90,6 +93,15 @@ public final class NewExpr extends Expression {
                    Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
                            List<String>> typeAnnotations,
                    boolean diamond) {
+        this(instantiatedType, dimensions, constructorArgs, anonymousBody, arrayInitializer, typeAnnotations, diamond, null);
+    }
+
+    /** 保留显式外围实例及其表达式来源, 不将它当作普通构造实参. */
+    public NewExpr(JavaType instantiatedType, List<Expression> dimensions, List<Expression> constructorArgs,
+                   List<AstNode> anonymousBody, List<Expression> arrayInitializer,
+                   Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>, List<String>> typeAnnotations,
+                   boolean diamond, Expression enclosingInstance) {
+        this.enclosingInstance = enclosingInstance;
         this.instantiatedType = instantiatedType;
         this.dimensions = List.copyOf(dimensions);
         this.constructorArgs = List.copyOf(constructorArgs);
@@ -134,6 +146,9 @@ public final class NewExpr extends Expression {
     public Map<List<com.bingbaihanji.bdec.bytecode.model.TypePathElement>,
             List<String>> typeAnnotations() {return typeAnnotations;}
 
+    /** @return 显式外围实例, 隐式创建返回 null. */
+    public Expression enclosingInstance() {return enclosingInstance;}
+
     /** @return 是否以菱形 {@code <>} 发射(类型实参可推断) */
     public boolean diamond() {return diamond;}
 
@@ -143,7 +158,7 @@ public final class NewExpr extends Expression {
             return this;
         }
         return derived(new NewExpr(instantiatedType, dimensions, constructorArgs,
-                anonymousBody, arrayInitializer, typeAnnotations, true));
+                anonymousBody, arrayInitializer, typeAnnotations, true, enclosingInstance));
     }
 
     @Override
@@ -151,13 +166,17 @@ public final class NewExpr extends Expression {
 
     @Override
     public List<AstNode> children() {
-        if (!constructorArgs.isEmpty()) {
-            return List.copyOf(constructorArgs);
+        if (enclosingInstance == null && arrayInitializer.isEmpty()) {
+            return List.copyOf(constructorArgs.isEmpty() ? dimensions : constructorArgs);
         }
-        if (!dimensions.isEmpty()) {
-            return List.copyOf(dimensions);
+        List<AstNode> expressions = new java.util.ArrayList<>();
+        if (enclosingInstance != null) {
+            expressions.add(enclosingInstance);
         }
-        return List.of();
+        expressions.addAll(constructorArgs);
+        expressions.addAll(dimensions);
+        expressions.addAll(arrayInitializer);
+        return List.copyOf(expressions);
     }
 
     @Override

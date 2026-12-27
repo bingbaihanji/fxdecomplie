@@ -87,8 +87,8 @@ public final class BdecDecompiler implements Decompiler {
         // 桥接依赖解析: Soka context → bdec classByteLoader
         var bdecCtx = new com.bingbaihanji.bdec.DecompileContext(
                 config, name -> context.getClassBytes(name));
-        // 只把实际缺失的方法标为不完整. SSA 优化回退等普通警告不应触发整类回退.
-        return new BdecEngine(config, diagnostic -> {
+        // 报错的方法没有完整实现. SSA 优化回退等普通警告不应触发整类回退.
+        BdecResult result = new BdecEngine(config, diagnostic -> {
             if (diagnostic.level() == DiagnosticLevel.ERROR) {
                 String member = diagnostic.methodName() == null ? "" : "#" + diagnostic.methodName();
                 missing.add((diagnostic.className() + member).replaceAll("[\\r\\n]", " "));
@@ -98,6 +98,13 @@ public final class BdecDecompiler implements Decompiler {
                         diagnostic.methodName(), diagnostic.message());
             }
         }).decompile(typeName, classBytes, bdecCtx);
+        // 不可归约图经上下文报告, 不经过错误监听器. 保留伪代码供查看, 避免缓存或用于精确定位.
+        for (String warning : result.warnings()) {
+            if (warning.startsWith("irreducible cfg: ")) {
+                missing.add(warning.replaceAll("[\\r\\n]", " "));
+            }
+        }
+        return result;
     }
 
     /** 在外层类的最终文本中查询原始方法, 允许匿名类内联和同一条指令多次发射. */
