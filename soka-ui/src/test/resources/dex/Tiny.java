@@ -11,4 +11,8 @@ public class Tiny {
         try { return 1 / a; } catch (ArithmeticException x) { return 1; }
     }
     public int id(int a) { return a; }
+    public static int inc(int a, int b) { if (a < b) a += b; return a * 3; }
+    public static int safe(int a, int b) { if (b != 0) a /= b; return ~a; }
+    public static int guard(int a, int b) { if (a == b) return 1; return a / b; }
+    public static int loop(int a) { while (a > 1) a--; return a; }
 }

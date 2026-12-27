@@ -1,29 +1,15 @@
 package com.bingbaihanji.bdec.dex;
 
-import com.bingbaihanji.bdec.ast.expr.BinExpr;
-import com.bingbaihanji.bdec.ast.expr.Expression;
-import com.bingbaihanji.bdec.ast.expr.LitExpr;
-import com.bingbaihanji.bdec.ast.expr.VarExpr;
-import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
 import com.bingbaihanji.bdec.ast.stmt.MethodDeclaration;
-import com.bingbaihanji.bdec.ast.stmt.ReturnStatement;
-import com.bingbaihanji.bdec.ast.stmt.Statement;
-import com.bingbaihanji.bdec.ast.stmt.VariableDeclaration;
 import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
 import com.bingbaihanji.bdec.emit.ExpressionEmitter;
 import com.bingbaihanji.bdec.emit.IndentWriter;
 import com.bingbaihanji.bdec.emit.StatementEmitter;
-import com.bingbaihanji.bdec.ir.ConstantValue;
-import com.bingbaihanji.bdec.ir.IrOpcode;
-import com.bingbaihanji.bdec.ir.Value;
-import com.bingbaihanji.bdec.ir.Variable;
 import com.bingbaihanji.bdec.type.JavaType;
 
 import javax.lang.model.SourceVersion;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -42,7 +28,7 @@ public final class DexFrontend {
         }
     }
 
-    /** 按内部名和完整方法签名解码. 只支持整数参数和整数返回的直线方法, 不支持时拒绝整个方法. */
+    /** 按内部名和完整方法签名解码. 只支持整数参数和整数返回的直线或单前向条件方法, 不支持时拒绝整个方法. */
     public static Optional<Preview> decompile(byte[] dex, String owner, String key) {
         if (key == null || key.length() > 65535 || !key.endsWith(")I") || Thread.currentThread().isInterrupted()) {
             return Optional.empty();
@@ -67,28 +53,16 @@ public final class DexFrontend {
             }
             String[] names = new String[params.length()];
             Arrays.setAll(names, i -> "p" + i);
-            return DexRegisterIr.decode(code, names).flatMap(steps -> emit(flags, name, names, steps));
+            return DexRegisterIr.decode(code, names).flatMap(program -> emit(flags, name, names, program));
         });
     }
 
-    // 每条支持的指令独立发射一条语句, 不内联也不删除未消费的赋值.
-    private static Optional<Preview> emit(int flags, String name, String[] names, List<DexRegisterIr.Step> steps) {
-        var statements = new ArrayList<Statement>(steps.size());
-        for (var step : steps) {
-            var ir = step.instruction();
-            var args = ir.operands();
-            Expression value = expression(args.getFirst());
-            if (step.operator() != null) {
-                value = new BinExpr(step.operator(), value, expression(args.getLast()));
-            }
-            Statement statement = ir.opcode() == IrOpcode.RETURN ? new ReturnStatement(value)
-                    : new VariableDeclaration(JavaType.INT, ((Variable) ir.resultValue()).name(), value);
-            statement.setSourceOffset(ir.sourceOffset());
-            statements.add(statement);
-        }
+    // 精确映射只来自有来源的原始指令, 合成分支赋值不计入.
+    private static Optional<Preview> emit(int flags, String name, String[] names, DexRegisterIr.Program program) {
+        var steps = program.steps();
         var types = new JavaType[names.length];
         Arrays.fill(types, JavaType.INT);
-        var method = new MethodDeclaration(flags, name, JavaType.INT, names, types, new BlockStatement(statements));
+        var method = new MethodDeclaration(flags, name, JavaType.INT, names, types, DexMethodAst.body(program));
         var writer = new IndentWriter();
         var emitter = new StatementEmitter(writer, new ExpressionEmitter(writer), "");
         emitter.emit(method);
@@ -99,14 +73,5 @@ public final class DexFrontend {
             return Optional.empty();
         }
         return Optional.of(new Preview(writer.toString(), lines));
-    }
-
-    // 本前端只建立已定义的整数变量和 32 位常量, 不允许生成占位操作数.
-    private static Expression expression(Value value) {
-        return switch (value) {
-            case Variable variable -> new VarExpr(variable.name());
-            case ConstantValue constant -> new LitExpr(constant.value(), constant.type());
-            default -> throw new IllegalStateException("非整数 DEX 操作数");
-        };
     }
 }

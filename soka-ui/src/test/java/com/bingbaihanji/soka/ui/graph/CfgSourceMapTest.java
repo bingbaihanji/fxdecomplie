@@ -34,6 +34,18 @@ class CfgSourceMapTest {
             assertTrue(preview.lines().get(3).strip().startsWith("return "));
             var wrong = new MethodFlow(flow.descriptor(), flow.instructions().reversed(), Map.of(), List.of());
             assertTrue(BdecDecompiler.preview(bytes, "Tiny", "calc", wrong).isEmpty());
+            var branch = CfgAnalyzer.dexMethod(bytes, "Tiny", "test", "(I)I");
+            var fork = BdecDecompiler.preview(bytes, "Tiny", "test", branch).orElseThrow();
+            // 指令顺序和源码顺序不同. 两个返回块各自保留真实的行, 不按行号排序.
+            assertEquals(3, CfgAnalyzer.analyzeDex("Tiny", "test", branch).blocks().size());
+            assertTrue(fork.lines().get(fork.rows().get(0)).strip().startsWith("if"));
+            assertTrue(fork.rows().get(1) > fork.rows().get(3));
+            var merge = CfgAnalyzer.dexMethod(bytes, "Tiny", "safe", "(II)I");
+            var guarded = BdecDecompiler.preview(bytes, "Tiny", "safe", merge).orElseThrow();
+            assertTrue(guarded.lines().get(guarded.rows().get(1)).contains(" / "));
+            assertTrue(guarded.rows().stream().noneMatch(i -> guarded.lines().get(i).strip().startsWith("joined")));
+            var loop = CfgAnalyzer.dexMethod(bytes, "Tiny", "loop", "(I)I");
+            assertTrue(BdecDecompiler.preview(bytes, "Tiny", "loop", loop).isEmpty());
             var handler = CfgAnalyzer.dexMethod(bytes, "Tiny", "fail", "(I)I");
             assertTrue(BdecDecompiler.preview(bytes, "Tiny", "fail", handler).isEmpty());
         }
