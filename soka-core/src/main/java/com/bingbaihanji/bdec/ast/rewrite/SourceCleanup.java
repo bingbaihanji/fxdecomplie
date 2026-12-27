@@ -41,7 +41,6 @@ import java.util.Set;
  * </p>
  * <ol>
  *   <li>包装在 return 语句中的 void 方法调用 —— 拆分为独立调用加默认值返回</li>
- *   <li>throw 语句中未声明的异常变量 —— 自动声明为 Throwable 类型</li>
  *   <li>同一作用域内的重复变量声明 —— 转换为赋值语句</li>
  *   <li>未声明的局部变量 —— 使用安全的默认值自动声明,避免字段遮蔽</li>
  * </ol>
@@ -1019,14 +1018,6 @@ public class SourceCleanup implements RewriteRule {
                 return s;
             }
 
-            // 修复模式2:throw varN 且变量未声明 → 自动声明 Throwable 类型变量
-            case ThrowStatement ts when ts.expression() instanceof VarExpr ve && ve.name().startsWith("var") -> {
-                reportFallback(FallbackLevel.COMPILE_SAFETY_NET,
-                        "undeclared-throwable", ve.name());
-                return new BlockStatement(List.of(
-                        new VariableDeclaration(JavaType.classType("java/lang/Throwable"),
-                                ve.name(), null), s));
-            }
             case BlockStatement bs -> {
                 // 截断 return/throw 之后的死代码(记录模式去糖化后可能遗留)
                 List<Statement> stmts = SourceCleanupSupport.truncateAfterTerminator(bs.statements());

@@ -175,18 +175,8 @@ public final class ExprTranslator {
                     yield new ReturnStatement(retVal);
                 }
             }
-            case THROW -> {
-                Expression thrown = translateExpr(insn);
-                if (thrown instanceof VarExpr v && v.name().startsWith("var")
-                        && ops.tryDeclareVar("$exc$" + v.name())) {
-                    yield new com.bingbaihanji.bdec.ast.stmt.BlockStatement(List.of(
-                            new com.bingbaihanji.bdec.ast.stmt.VariableDeclaration(
-                                    JavaType.classType("java/lang/Throwable"),
-                                    v.name(), null),
-                            StatementUtils.trace(new ThrowStatement(thrown), ops.currentIr(), insn.sourceOffset())));
-                }
-                yield new ThrowStatement(thrown);
-            }
+            // 异常值由 catch 参数或实际 STORE 绑定, throw 本身不创建局部变量.
+            case THROW -> new ThrowStatement(translateExpr(insn));
             case STORE -> {
                 // 只剥离已配对的锁副本和释放处理器的异常槽, 不按 varN 名称删除业务变量.
                 if (insn.hasTag(SemanticTag.SYNCHRONIZED_BLOCK)) {
@@ -262,6 +252,11 @@ public final class ExprTranslator {
                 yield e != null ? new ExpressionStatement(e) : null;
             }
         };
+    }
+
+    // D8 生成的 $$ExternalSynthetic... 是顶层类名, 不能按嵌套类截断.
+    private static int nestedSeparator(String simple) {
+        return simple.contains("$$ExternalSynthetic") ? -1 : simple.lastIndexOf('$');
     }
 
     // 无调试表的异常路径会先把引用槽清零. 后续赋值均为同一引用类型时恢复该类型.
@@ -407,7 +402,7 @@ public final class ExprTranslator {
                                     ? dc.substring(lastSlash + 1) : dc;
                             // 内部类/内部枚举(如 EnumSwitchCheck$Color 的静态字段 RED):
                             // 源码中用其简单名引用(Color.RED),不能保留 $ 二进名.
-                            int lastDollar = simple.lastIndexOf('$');
+                            int lastDollar = nestedSeparator(simple);
                             obj = new VarExpr(lastDollar >= 0
                                     ? simple.substring(lastDollar + 1) : simple);
                         }
@@ -622,7 +617,7 @@ public final class ExprTranslator {
                                         : targetClass;
                                 // 嵌套类字节码名 Outer$Inner → 源码简单名 Inner
                                 //(AstBuilder 已为嵌套类型收集 import),避免保留 $ 二进名.
-                                int lastDollar = simple.lastIndexOf('$');
+                                int lastDollar = nestedSeparator(simple);
                                 mName = lastDollar >= 0
                                         ? simple.substring(lastDollar + 1) : simple;
                             }
@@ -647,7 +642,7 @@ public final class ExprTranslator {
                             int lastSlash = dc.lastIndexOf('/');
                             String simple = lastSlash >= 0
                                     ? dc.substring(lastSlash + 1) : dc;
-                            int lastDollar = simple.lastIndexOf('$');
+                            int lastDollar = nestedSeparator(simple);
                             target = new VarExpr(lastDollar >= 0
                                     ? simple.substring(lastDollar + 1) : simple);
                         }

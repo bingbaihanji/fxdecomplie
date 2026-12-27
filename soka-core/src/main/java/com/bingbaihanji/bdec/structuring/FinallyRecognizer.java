@@ -12,6 +12,7 @@ import com.bingbaihanji.bdec.ir.IrInstruction;
 import com.bingbaihanji.bdec.ir.IrOpcode;
 import com.bingbaihanji.bdec.ir.LinearIr;
 import com.bingbaihanji.bdec.ir.Variable;
+import com.bingbaihanji.bdec.type.TypeKind;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -144,7 +145,8 @@ public final class FinallyRecognizer {
                 continue;
             }
             var body = ir.instructionsOf(block).stream().filter(i -> i.opcode() != IrOpcode.LOAD).toList();
-            boolean jumpCopy = body.size() == 1 && sameCleanup(block, chain);
+            boolean jumpCopy = body.size() == 1 && (sameCleanup(block, chain)
+                    || TryRegionAnalyzer.isSharedJump(block, ir));
             boolean returnCopy = (body.size() == 2 || body.size() == 3 && body.get(1).opcode() == IrOpcode.CONST)
                     && body.getLast().opcode() == IrOpcode.RETURN;
             if (!jumpCopy && !returnCopy) {
@@ -220,26 +222,42 @@ public final class FinallyRecognizer {
         return reached;
     }
 
-    // 接受同一变量或进入保护区前明确的 saved = argument, 不能仅凭类型相同合并.
+    // 沿唯一正常前驱逆向替换局部复制, 到达同一槽才证明两个清理实参相等. 不跨越汇合点和异常边.
     private static boolean sameArgument(BasicBlock block, LinearIr ir, Variable saved, Variable argument) {
         if (saved.equals(argument)) {
             return true;
         }
-        for (var insn : ir.instructionsOf(block)) {
-            if (insn.opcode() == IrOpcode.STORE && insn.operands().getFirst() instanceof Variable v
-                    && (v.slot() == saved.slot() || v.slot() == argument.slot())) {
-                return false;
-            }
-        }
-        var incoming = ir.controlFlowGraph().incomingOf(block);
-        if (incoming.size() != 1 || incoming.getFirst().kind() != EdgeKind.FALL_THROUGH) {
+        // 不用整数槽的复制推导引用别名, 尤其不能越过 IINC.
+        if (saved.type().kind() != TypeKind.CLASS
+                || argument.type().kind() != TypeKind.CLASS) {
             return false;
         }
-        for (var insn : ir.instructionsOf(incoming.getFirst().source()).reversed()) {
-            if (insn.opcode() == IrOpcode.STORE && insn.operands().getFirst() instanceof Variable v
-                    && v.slot() == saved.slot()) {
-                return insn.operands().getLast().equals(argument);
+        int left = saved.slot();
+        int right = argument.slot();
+        Set<BasicBlock> seen = new HashSet<>();
+        while (seen.add(block)) {
+            for (var insn : ir.instructionsOf(block).reversed()) {
+                if (insn.opcode() != IrOpcode.STORE || !(insn.operands().getFirst() instanceof Variable v)
+                        || v.slot() != left && v.slot() != right) {
+                    continue;
+                }
+                if (!(insn.operands().getLast() instanceof Variable source) || source.slot() < 0) {
+                    return false;
+                }
+                if (v.slot() == left) {
+                    left = source.slot();
+                } else {
+                    right = source.slot();
+                }
+                if (left == right) {
+                    return true;
+                }
             }
+            var incoming = ir.controlFlowGraph().incomingOf(block);
+            if (incoming.size() != 1 || incoming.getFirst().kind() == EdgeKind.EXCEPTION) {
+                break;
+            }
+            block = incoming.getFirst().source();
         }
         return false;
     }

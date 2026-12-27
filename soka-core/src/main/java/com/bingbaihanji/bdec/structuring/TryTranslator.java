@@ -21,6 +21,7 @@ import com.bingbaihanji.bdec.type.JavaType;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -108,7 +109,10 @@ public final class TryTranslator {
             }
         }
 
+        mergedTcis.replaceAll(info -> TryRegionAnalyzer.includeLocalCopies(info, ir));
+
         // 对每个 try-catch 注解,找出所有基本块均在 try 范围内的连续组
+        Map<TryStatement, TryCatchInfo> wrapped = new IdentityHashMap<>();
         for (TryCatchInfo tci : mergedTcis) {
             if (SynchronizedTranslator.wrap(tci, ir, groups, out, outGroupIdx)) {
                 continue;
@@ -234,6 +238,22 @@ public final class TryTranslator {
                     continue;
                 }
 
+                // 同一保护区的 catch 必须按异常表顺序并列, 否则后面的 catch 会截获前一个处理器的重抛.
+                // 提升的声明可能在 try 前面, 只替换本轮已经包装过的 try, 不重新移动声明.
+                if (!isFinally && tryBodyStmts.getLast() instanceof TryStatement previous) {
+                    var prior = wrapped.get(previous);
+                    if (prior != null && prior.startPc() == tci.startPc() && prior.endPc() == tci.endPc()
+                            && prior.tryBlocks().equals(tci.tryBlocks())) {
+                        var sibling = buildTryCatch(ops, tci, previous.tryBody(), ir, exitBlocks);
+                        var clauses = new ArrayList<>(previous.catchClauses());
+                        clauses.addAll(sibling.catchClauses());
+                        var combined = previous.rebuild(previous.tryBody(), clauses, null, previous.resources());
+                        wrapped.put(combined, tci);
+                        out.set(lastStmt, combined);
+                        continue;
+                    }
+                }
+
                 // try 内首次声明、try 外仍被读取的变量(如
                 // CliArgs cli; try { cli = parse(); } catch ...; use(cli);)
                 // 必须在 try 前声明一次,并将 try 内声明降为赋值.
@@ -241,6 +261,10 @@ public final class TryTranslator {
                         hoistTryDeclarations(tci, exitBlocks, tryBodyStmts, ir);
                 Statement tryBody = StatementUtils.blockOf(tryBodyStmts);
                 TryStatement built = buildTryCatch(ops, tci, tryBody, ir, exitBlocks);
+
+                if (!isFinally) {
+                    wrapped.put(built, tci);
+                }
 
                 int firstGi = outGroupIdx.get(firstStmt);
                 int tryIdx = firstStmt + hoistedDecls.size();
@@ -516,12 +540,6 @@ public final class TryTranslator {
                 && catchVarName.equals(v.name())) {
             return null;
         }
-        // 合成重抛 THROW 翻译时可能附带 Throwable varN 声明(ExprTranslator
-        // THROW 兜底),一并移除,避免 finally 中出现同名未使用声明/重复声明.
-        if (s instanceof com.bingbaihanji.bdec.ast.stmt.VariableDeclaration vd
-                && catchVarName.equals(vd.name()) && catchVarName.startsWith("var")) {
-            return null;
-        }
         if (s instanceof BlockStatement bs) {
             List<Statement> out = new ArrayList<>();
             for (Statement c : bs.statements()) {
@@ -724,6 +742,7 @@ public final class TryTranslator {
             if (ops instanceof BlockReducer blockReducer) {
                 blockReducer.beginIsolatedHandlerScope(tryDeclaredNames);
                 try {
+                    ops.tryDeclareVar(catchVarName);
                     handlerBody = translateHandlerRegion(ops, info.handlerBlock(),
                             handlerRegion, ir);
                 } finally {

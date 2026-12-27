@@ -344,7 +344,11 @@ public final class IrBuilder {
             blockOutputs.put(block, exit);
         }
 
-        return new LinearIr(method, cfg, allInstructions, variables);
+        var ir = new LinearIr(method, cfg, allInstructions, variables);
+        if (method.localVarEntries().isEmpty()) {
+            VariableFactory.resolveNullableLocals(ir);
+        }
+        return ir;
     }
 
     /**

@@ -31,6 +31,59 @@ public final class TryRegionAnalyzer {
 
     private TryRegionAnalyzer() {}
 
+    // DEX 转换器在可能抛异常的指令之间插入保存槽复制. 只扩展由保护区独占的无异常直线块.
+    static TryCatchInfo includeLocalCopies(TryCatchInfo info, LinearIr ir) {
+        var graph = ir.controlFlowGraph();
+        Set<BasicBlock> region = new LinkedHashSet<>(info.tryBlocks());
+        var pending = new ArrayDeque<>(region);
+        while (!pending.isEmpty()) {
+            for (var edge : graph.outgoingOf(pending.remove())) {
+                var next = edge.target();
+                if (edge.kind() == EdgeKind.EXCEPTION || region.contains(next) || next == graph.exitBlock()
+                        || next == info.handlerBlock() || graph.outgoingOf(next).size() != 1
+                        || !isCopyBlock(next)) {
+                    continue;
+                }
+                // 只补保护区之间的空隙和共享清理调用前的保存槽, 不跨过正常的 try 后续代码.
+                var follow = graph.outgoingOf(next).getFirst().target();
+                if (!info.tryBlocks().contains(follow) && !isSharedJump(follow, ir)) {
+                    continue;
+                }
+                // 循环头可能另有一个纯 goto 回边, 其来源也必须在保护区内.
+                if (graph.incomingOf(next).stream().allMatch(e -> e.kind() != EdgeKind.EXCEPTION
+                        && (region.contains(e.source()) || isProtectedBackEdge(e.source(), next, graph, region)))) {
+                    region.add(next);
+                    pending.add(next);
+                }
+            }
+        }
+        return new TryCatchInfo(region, info.handlerBlock(), info.catchType(), info.startPc(), info.endPc());
+    }
+
+    // 只允许局部引用的装载和存储, 不把数组访问、调用、类型转换等移入保护区.
+    private static boolean isCopyBlock(BasicBlock block) {
+        var code = block.instructions();
+        if (code.isEmpty() || code.size() % 2 != 0) {
+            return false;
+        }
+        for (int i = 0; i < code.size(); i += 2) {
+            if (!code.get(i).mnemonic().startsWith("aload") || !code.get(i + 1).mnemonic().startsWith("astore")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 独立跳转块不能引入保护区外的入口.
+    private static boolean isProtectedBackEdge(BasicBlock from, BasicBlock to, ControlFlowGraph graph,
+                                                Set<BasicBlock> region) {
+        return from.startOffset() > to.startOffset() && from.instructions().size() == 1
+                && graph.outgoingOf(from).stream().anyMatch(e -> e.kind() == EdgeKind.GOTO)
+                && !graph.incomingOf(from).isEmpty()
+                && graph.incomingOf(from).stream().allMatch(e -> e.kind() != EdgeKind.EXCEPTION
+                        && region.contains(e.source()));
+    }
+
     /**
      * 判断处理器类型是否为 catch-all(javac 的 finally/资源清理处理器).
      *
@@ -194,7 +247,9 @@ public final class TryRegionAnalyzer {
         // 无调试表时若处理器引用了入口变量, 声明必须与 IR 中的实际引用同名.
         if (fallbackVar != null) {
             for (var insn : handlerInsns) {
-                if (insn.opcode() != IrOpcode.STORE && insn.operands().contains(fallbackVar)) {
+                // STORE 右侧同样可能是捕获参数, 不能把入口定义本身算作读取.
+                if (insn.opcode() == IrOpcode.STORE ? insn.operands().getLast().equals(fallbackVar)
+                        : insn.operands().contains(fallbackVar)) {
                     return fallbackVar.name();
                 }
             }
@@ -272,7 +327,7 @@ public final class TryRegionAnalyzer {
                 }
                 continue; // 返回块及其后不再拉入 try 体
             }
-            if (patterns.isEmpty() || !isFinallyCopyBlock(b, patterns, ir)) {
+            if (patterns.isEmpty() || isSharedJump(b, ir) || !isFinallyCopyBlock(b, patterns, ir)) {
                 continue; // 非 finally 副本的后续代码——停止追踪
             }
             pullIn.add(b);
@@ -418,6 +473,15 @@ public final class TryRegionAnalyzer {
         return insn.opcode() == IrOpcode.LOAD && !insn.operands().isEmpty()
                 && insn.operands().getFirst() instanceof Variable lv
                 && lv.slot() == var.slot() && lv.version() == var.version();
+    }
+
+    // 正常路径与 catch 共享的单调用跳转块必须由 FinallyRecognizer 校验调用目标和每条入边的实参.
+    static boolean isSharedJump(BasicBlock block, LinearIr ir) {
+        return ir.controlFlowGraph().incomingOf(block).size() > 1
+                && ir.controlFlowGraph().outgoingOf(block).stream().anyMatch(e -> e.kind() == EdgeKind.GOTO)
+                && ir.instructionsOf(block).stream().filter(i -> i.opcode() != IrOpcode.LOAD).count() == 1
+                && ir.instructionsOf(block).stream().anyMatch(i -> i.opcode() == IrOpcode.INVOKE
+                        && i.operands().size() == 1 && i.operands().getFirst() instanceof Variable);
     }
 
     /**
