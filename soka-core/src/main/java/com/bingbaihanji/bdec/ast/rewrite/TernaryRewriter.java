@@ -162,7 +162,8 @@ public class TernaryRewriter implements RewriteRule {
         // 当两个分支都是对同一变量的赋值时触发折叠
         if (thenExpr instanceof AssignExpr ta && elseExpr instanceof AssignExpr ea) {
             if (ta.target() instanceof VarExpr tv && ea.target() instanceof VarExpr ev) {
-                if (tv.name().equals(ev.name())) {
+                if (tv.name().equals(ev.name()) && ta.compoundOp() == ea.compoundOp()
+                        && !BoxingRewriter.boxedResult(ta.value()) && !BoxingRewriter.boxedResult(ea.value())) {
                     return new AssignExpr(ta.target(),
                             new CondExpr(cond, ta.value(), ea.value()),
                             ta.compoundOp()); // 保留复合赋值运算符
@@ -204,11 +205,9 @@ public class TernaryRewriter implements RewriteRule {
                 && elseStmt instanceof ReturnStatement er) {
             Expression thenVal = tr.value();
             Expression elseVal = er.value();
-            if (thenVal == null) {
-                thenVal = new VarExpr("/*void*/");
-            }
-            if (elseVal == null) {
-                elseVal = new VarExpr("/*void*/");
+            if (thenVal == null || elseVal == null
+                    || BoxingRewriter.boxedResult(thenVal) || BoxingRewriter.boxedResult(elseVal)) {
+                return null;
             }
 
             // 规范化:!x ? a : b → x ? b : a;a != b ? x : y → a == b ? y : x

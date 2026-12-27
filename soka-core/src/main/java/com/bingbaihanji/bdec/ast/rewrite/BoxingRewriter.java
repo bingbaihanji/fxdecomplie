@@ -200,6 +200,12 @@ public class BoxingRewriter implements RewriteRule {
         return true;
     }
 
+    // 条件表达式可能对不同包装类型执行隐式拆箱及数值提升, 改变实际返回对象.
+    static boolean boxedResult(Expression value) {
+        var type = value instanceof InvocationExpr call ? call.returnType() : value.inferredType();
+        return type != null && type.internalName() != null && WRAPPER_TYPES.contains(type.internalName());
+    }
+
     /** 检查是否为装箱方法调用(如 Integer.valueOf(x)),静态调用且恰好一个参数 */
     private boolean isBoxCall(InvocationExpr inv) {
         if (!"valueOf".equals(inv.methodName())) {

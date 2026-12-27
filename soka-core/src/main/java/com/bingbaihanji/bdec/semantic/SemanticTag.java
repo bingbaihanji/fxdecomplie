@@ -44,4 +44,10 @@ public enum SemanticTag {
 
     /** 方法调用的 boolean 参数下标列表(逗号分隔,字符串),供实参布尔字面量转换 */
     BOOLEAN_ARGS,
+
+    /** 由局部 SSA 证明与正常路径结果等值的异常保存槽副本. */
+    SAVED_COPY,
+
+    /** IINC 执行时操作数栈仍持有同一槽的旧版本. */
+    STACK_BEFORE_INCREMENT,
 }

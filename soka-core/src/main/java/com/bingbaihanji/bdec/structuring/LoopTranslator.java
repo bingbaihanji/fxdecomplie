@@ -707,7 +707,7 @@ public final class LoopTranslator {
         Set<BasicBlock> region = reachable(start, stop, body, graph);
         for (BasicBlock rb : region) {
             for (IrInstruction i : ir.instructionsOf(rb)) {
-                if (i.opcode() == IrOpcode.STORE
+                if (i.opcode() == IrOpcode.STORE || i.opcode() == IrOpcode.INC
                         || i.opcode() == IrOpcode.INVOKE
                         || i.opcode() == IrOpcode.NEW
                         || i.opcode() == IrOpcode.NEW_ARRAY

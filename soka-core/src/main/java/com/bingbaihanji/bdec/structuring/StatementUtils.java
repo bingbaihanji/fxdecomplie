@@ -117,6 +117,11 @@ final class StatementUtils {
             if (folded != es.expression()) {
                 return Statement.inheritSourceOffset(es, new ExpressionStatement(folded));
             }
+        } else if (s instanceof VariableDeclaration decl && decl.initializer() != null) {
+            Expression folded = foldPostIncInExpr(decl.initializer(), target, op);
+            if (folded != decl.initializer()) {
+                return decl.derived(new VariableDeclaration(decl.type(), decl.name(), folded, decl.typeAnnotations()));
+            }
         } else if (s instanceof com.bingbaihanji.bdec.ast.stmt.ReturnStatement rs
                 && rs.value() != null) {
             Expression folded = foldPostIncInExpr(rs.value(), target, op);
@@ -149,7 +154,7 @@ final class StatementUtils {
             List<Expression> newArgs = new ArrayList<>();
             boolean changed = false;
             for (Expression a : inv.arguments()) {
-                Expression fa = foldPostIncInExpr(a, target, op);
+                Expression fa = changed ? a : foldPostIncInExpr(a, target, op);
                 if (fa != a) {
                     changed = true;
                 }

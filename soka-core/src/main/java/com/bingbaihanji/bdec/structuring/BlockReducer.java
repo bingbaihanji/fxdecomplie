@@ -25,6 +25,7 @@ import com.bingbaihanji.bdec.ir.IrOpcode;
 import com.bingbaihanji.bdec.ir.LinearIr;
 import com.bingbaihanji.bdec.ir.Value;
 import com.bingbaihanji.bdec.ir.Variable;
+import com.bingbaihanji.bdec.semantic.SemanticTag;
 import com.bingbaihanji.bdec.type.JavaType;
 import com.bingbaihanji.bdec.type.TypeKind;
 
@@ -333,6 +334,12 @@ public final class BlockReducer implements ReducerOps {
                 && ir.method().returnType().kind() == TypeKind.BOOLEAN;
         this.currentIr = ir;
         currentSkipInsns = Set.of();
+        // 保存槽的 IR 仍供异常路径匹配使用, 但不再形成循环头或 catch 中的独立赋值.
+        for (var insn : ir.instructions()) {
+            if (insn.hasTag(SemanticTag.SAVED_COPY)) {
+                registerSkippedInstruction(insn.id());
+            }
+        }
         exprTranslator.indexConditionUpdates();
         this.currentSwitchAnns = switchAnns;
         this.currentLoopAnns = loopAnns;
@@ -1352,13 +1359,10 @@ public final class BlockReducer implements ReducerOps {
                 }
 
                 if (s != null) {
-                    // 后置自增折叠: println(v); v++; → println(v++),
-                    // 或 v++; println(v) → println(v++).
-                    // 字节码先 LOAD v 再 IINC,两者相邻且前一(或后一)
-                    // 语句引用了被自增的变量时,自增应折叠为后置表达式,
-                    // 否则输出的 println(v) 会读到自增后的值(语义偏差).
-                    if (s instanceof ExpressionStatement es
-                            && StatementUtils.isPostIncDec(es.expression())) {
+                    // IINC 之前没有留在栈上的旧值时, 后续 LOAD 读取的是新版本.
+                    // 不能按同名引用将独立的 j--; sum += j; 折成 sum += j--;.
+                    if (s instanceof ExpressionStatement es && StatementUtils.isPostIncDec(es.expression())
+                            && (insn.opcode() != IrOpcode.INC || insn.hasTag(SemanticTag.STACK_BEFORE_INCREMENT))) {
                         UnExpr inc = (UnExpr) es.expression();
                         // 局部变量/字段/数组元素的自增均可参与折叠,目标按
                         // 表达式结构匹配(如 this.nextIndex++ 折进

@@ -54,6 +54,15 @@ public class LinearIr {
      *  每个字节码偏移量可能对应多条IR指令,因此存储为列表. */
     private Map<Integer, List<IrInstruction>> offsetToInstructions;
 
+    // 局部合流元数据与栈表达式分开, 不向语句翻译器注入伪指令.
+    private List<SsaForm.LocalPhi> localPhis = List.of();
+
+    // 仅在一次方法构建结束时绑定.
+    void bindLocalPhis(List<SsaForm.LocalPhi> phis) {localPhis = List.copyOf(phis);}
+
+    // 返回已消解到 Java 声明的局部合流.
+    List<SsaForm.LocalPhi> localPhis() {return localPhis;}
+
     /** 是否已进行SSA优化 */
     private boolean ssaOptimized;
 

@@ -8,6 +8,7 @@ import com.bingbaihanji.bdec.type.JavaType;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 /**
  * IR指令.
@@ -30,7 +31,7 @@ public class IrInstruction {
     private final JavaType resultType;
 
     /** 操作数列表(不可变) */
-    private final List<Value> operands;
+    private List<Value> operands;
 
     /** 源字节码偏移量 */
     private final int sourceOffset;
@@ -317,6 +318,23 @@ public class IrInstruction {
 
     /** @return 操作数列表 */
     public List<Value> operands() {return operands;}
+
+    // 只在 IR 构建期间绑定读取, 保持 InstructionRef 的目标身份和对外只读列表不变.
+    void bindReads(Map<Variable, Variable> bindings) {
+        List<Value> updated = null;
+        for (int i = 0; i < operands.size(); i++) {
+            if (operands.get(i) instanceof Variable read && bindings.containsKey(read)) {
+                var target = bindings.get(read);
+                if (updated == null) {
+                    updated = new ArrayList<>(operands);
+                }
+                updated.set(i, target);
+            }
+        }
+        if (updated != null) {
+            operands = List.copyOf(updated);
+        }
+    }
 
     /** @return 源字节码偏移量 */
     public int sourceOffset() {return sourceOffset;}

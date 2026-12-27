@@ -55,6 +55,9 @@ public final class IrBuilder {
     /** 下一条指令的ID计数器 */
     private int nextInsnId = 0;
 
+    // 栈 PHI 和局部 PHI 共享同一方法内的层次信息.
+    private PhiTypes phiTypes;
+
     private MethodModel currentMethod = null;
 
     /** 来自类文件的引导方法列表,用于 invokedynamic 的解析. */
@@ -240,6 +243,7 @@ public final class IrBuilder {
                           ClassFileModel selfClass,
                           DecompileContext context) {
         this.selfClass = selfClass;
+        phiTypes = new PhiTypes(context, selfClass);
         this.decompileContext = context;
         this.currentBootstrapMethods = bootstrapMethods != null
                 ? bootstrapMethods : Collections.emptyList();
@@ -318,7 +322,7 @@ public final class IrBuilder {
         }
 
         for (BasicBlock block : blocks) {
-            FrameState entry = mergePredecessorStates(block, blockOutputs, cfg, allInstructions, variables);
+            FrameState entry = mergePredecessorStates(block, blockOutputs, cfg, allInstructions);
             if (entry == null) {
                 entry = initialFrame.copy();
             }
@@ -338,6 +342,7 @@ public final class IrBuilder {
                 JavaType exType = catchType != null
                         ? JavaType.classType(catchType)
                         : JavaType.classType("java/lang/Throwable");
+                entry.stack().clear();
                 entry.stack().push(new Variable(-1, 0, exType, false, -1));
             }
             FrameState exit = simulateBlock(block, entry, allInstructions, variables, cfg, method, constantPool);
@@ -345,9 +350,7 @@ public final class IrBuilder {
         }
 
         var ir = new LinearIr(method, cfg, allInstructions, variables);
-        if (method.localVarEntries().isEmpty()) {
-            VariableFactory.resolveNullableLocals(ir);
-        }
+        ir.bindLocalPhis(new LocalSsa(ir, phiTypes).analyze());
         return ir;
     }
 
@@ -517,31 +520,26 @@ public final class IrBuilder {
     /**
      * 合并一个基本块所有前驱的帧状态.
      *
-     * <p><b>变量槽位合并</b>:从所有前驱状态中选取每个槽位的最新版本,
-     * 确保通过任意路径的store操作在主路径中可见.</p>
-     *
-     * <p><b>操作数栈合并</b>:JVM验证保证在汇合点操作数栈为空
-     * (异常处理器例外,其栈上有且仅有一个元素——抛出的异常).
-     * 当多个前驱在栈上推送了相同深度的值时,创建stack-PHI节点.</p>
+     * <p>槽位合并只用于初次模拟. 栈上同深度的不同值形成栈 PHI,
+     * 处理器入口由调用方清空栈并压入异常对象.</p>
      *
      * @param block        目标基本块
      * @param outputs      各基本块执行后的帧状态映射
      * @param cfg          控制流图
      * @param instructions 正在构建的IR指令列表
-     * @param variables    变量列表
      * @return 合并后的帧状态,如果无前驱状态则返回 {@code null}
      */
     private FrameState mergePredecessorStates(BasicBlock block,
                                               Map<BasicBlock, FrameState> outputs,
                                               ControlFlowGraph cfg,
-                                              List<IrInstruction> instructions,
-                                              List<Variable> variables) {
+                                              List<IrInstruction> instructions) {
         List<BasicBlock> preds = cfg.predecessorsOf(block);
         if (preds.isEmpty()) {
             return null;
         }
         if (preds.size() == 1) {
-            return outputs.get(preds.get(0));
+            var state = outputs.get(preds.getFirst());
+            return state == null ? null : state.copy();
         }
 
         // 收集所有前驱状态
@@ -565,8 +563,7 @@ public final class IrBuilder {
             maxLocals = Math.max(maxLocals, s.locals().length);
         }
 
-        // 合并局部变量:对每个槽位选所有前驱中版本号最大的变量
-        // 这确保通过任意路径的store操作贡献其最新变量版本
+        // 仅为栈模拟选择临时代表. 全部块生成后由 LocalSsa 根据实际可达定义重新绑定读取.
         Value[] mergedLocals = new Value[maxLocals];
         for (int slot = 0; slot < maxLocals; slot++) {
             Variable best = null;
@@ -597,10 +594,7 @@ public final class IrBuilder {
         }
 
         Deque<Value> mergedStack;
-        if (hasExceptionEdge && !predStates.get(0).stack().isEmpty()) {
-            // 异常处理器:保留异常引用在栈上
-            mergedStack = new ArrayDeque<>(predStates.get(0).stack());
-        } else if (!hasExceptionEdge) {
+        if (!hasExceptionEdge) {
             // 多前驱普通汇合:检查所有前驱推送的值深度是否相同.
             // 若相同则创建stack-PHI节点.
             boolean allSameDepth = true;
@@ -641,7 +635,14 @@ public final class IrBuilder {
                         phiStack.addLast(first);
                         continue;
                     }
-                    JavaType phiType = first.type();
+                    var expected = depth == 1 && !block.instructions().isEmpty()
+                            && block.instructions().getFirst().opcode() == Opcode.ARETURN.code()
+                            ? currentMethod.returnType() : null;
+                    var phiType = phiTypes.merge(phiOps.stream().filter(v -> !PhiTypes.isNull(v))
+                            .map(Value::type).toList(), expected);
+                    if (phiType == null) {
+                        phiType = first.type();
+                    }
                     IrInstruction phi = new IrInstruction(nextId(), IrOpcode.PHI,
                             phiType, phiOps, -1, block.id());
                     instructions.add(phi);
@@ -653,7 +654,7 @@ public final class IrBuilder {
                 mergedStack = new ArrayDeque<>();
             }
         } else {
-            // 正常汇合点:根据JVM验证,栈必须为空
+            // 处理器不继承受保护块的操作数栈.
             mergedStack = new ArrayDeque<>();
         }
 
@@ -716,7 +717,7 @@ public final class IrBuilder {
                         handleStore(op, insn, stack, locals, variables, instructions, offset, blockId);
 
                 // 整型递增
-                case IINC -> handleIinc(insn, variables, instructions, offset, blockId, locals);
+                case IINC -> handleIinc(insn, variables, instructions, offset, blockId, locals, stack);
 
                 // 算术运算(int)
                 case IADD, ISUB, IMUL, IDIV, IREM, ISHL, ISHR, IUSHR, IAND, IOR, IXOR ->
@@ -734,8 +735,11 @@ public final class IrBuilder {
 
                 // 返回
                 case RETURN -> instructions.add(IrInstruction.returnInsn(nextId(), null, offset, blockId));
-                case IRETURN, LRETURN, FRETURN, DRETURN, ARETURN ->
-                        instructions.add(IrInstruction.returnInsn(nextId(), stack.pop(), offset, blockId));
+                case IRETURN, LRETURN, FRETURN, DRETURN, ARETURN -> {
+                    var value = stack.pop();
+                    phiTypes.expect(value, method.returnType());
+                    instructions.add(IrInstruction.returnInsn(nextId(), value, offset, blockId));
+                }
 
                 // 字段 —— 传入 insn+cp 用于名称解析
                 case GETSTATIC, GETFIELD -> handleFieldLoad(op, insn, stack, instructions, cp, offset, blockId);
@@ -1217,6 +1221,9 @@ public final class IrBuilder {
                 }
             }
         }
+        if (v instanceof Variable variable) {
+            v = variable.readSnapshot(type);
+        }
         emitLoad(v, instructions, offset, blockId);
         stack.push(v);
     }
@@ -1277,7 +1284,7 @@ public final class IrBuilder {
      */
     private void handleIinc(Instruction insn, List<Variable> variables,
                             List<IrInstruction> instructions, int offset, int blockId,
-                            Value[] locals) {
+                            Value[] locals, Deque<Value> stack) {
         int idx = varIndex(insn, Opcode.IINC);
         int incr = insn.rawOperands().size() > 1 ? insn.rawOperands().get(1) : 0;
         // IINC读写同一局部槽位:读取当前块入口 locals 中的值(而非按全局
@@ -1321,9 +1328,13 @@ public final class IrBuilder {
                 return; // 已合并进前一条,不新增
             }
         }
-        instructions.add(new IrInstruction(nextId(), IrOpcode.INC, JavaType.INT,
-                List.of(readVar, writeVar, new ConstantValue(incr, JavaType.INT)),
-                offset, blockId));
+        var update = new IrInstruction(nextId(), IrOpcode.INC, JavaType.INT,
+                List.of(readVar.readSnapshot(JavaType.INT), writeVar, new ConstantValue(incr, JavaType.INT)),
+                offset, blockId);
+        if (stack.contains(readVar)) {
+            update.addAnnotation(SemanticAnnotation.of(SemanticTag.STACK_BEFORE_INCREMENT));
+        }
+        instructions.add(update);
     }
 
     // ── 算术 ─────────────────────────────────────────────────────
@@ -1504,10 +1515,14 @@ public final class IrBuilder {
             receiver = stack.pop();
         }
 
+        if (receiver instanceof Variable && declaringClass != null && !declaringClass.startsWith("[")) {
+            phiTypes.expect(receiver, JavaType.classType(declaringClass));
+        }
         // 折叠boolean常量:当参数为boolean时,将0/1转为false/true.
         // 由于常量现在以CONST IR的形式发射,需沿InstructionRef链追溯.
         if (paramTypes != null) {
             for (int p = 0; p < paramTypes.length && p < args.size(); p++) {
+                phiTypes.expect(args.get(p), paramTypes[p]);
                 if (paramTypes[p].kind() == TypeKind.BOOLEAN) {
                     Value arg = args.get(p);
                     ConstantValue cv = unwrapConstant(arg);

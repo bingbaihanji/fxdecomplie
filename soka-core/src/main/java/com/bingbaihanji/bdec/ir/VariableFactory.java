@@ -4,17 +4,11 @@ import com.bingbaihanji.bdec.bytecode.model.LocalVariableEntry;
 import com.bingbaihanji.bdec.bytecode.model.MethodModel;
 import com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry;
 import com.bingbaihanji.bdec.bytecode.parser.SignatureParser;
-import com.bingbaihanji.bdec.cfg.BasicBlock;
-import com.bingbaihanji.bdec.cfg.ControlFlowGraph;
-import com.bingbaihanji.bdec.cfg.EdgeKind;
 import com.bingbaihanji.bdec.type.JavaType;
 import com.bingbaihanji.bdec.type.TypeKind;
 import com.bingbaihanji.bdec.type.TypeResolver;
 
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * 局部变量工厂——从 {@link IrBuilder} 中提取的变量版本化与 LVT/LVTT
@@ -30,20 +24,20 @@ final class VariableFactory {
     /**
      * 为STORE操作创建一个新版本的变量(槽位正在被写入).
      * 这防止槽位0('this')与存储到槽位0的临时变量相混淆.
-     * 同时将isParameter标志从版本0传播到所有新版本,防止BlockReducer
+     * 仅向匹配同一参数声明的新版本传播参数标志,防止BlockReducer
      * 为参数重赋值(如"int dest = 0"遮盖了参数"int[] dest")生成VariableDeclaration.
      */
     static Variable createWriteVar(List<Variable> variables, int slot, JavaType type,
                                    int offset, MethodModel method) {
         int maxVersion = 0;
-        boolean isParam = false;
+        String parameterName = null;
         for (Variable v : variables) {
             if (v.slot() == slot) {
                 maxVersion = Math.max(maxVersion, v.version());
-                // 将isParameter从版本0传播到所有新版本.
+                // 保留参数的原始名称, 防止同槽的其他局部量继承参数标志.
                 // 这防止BlockReducer为参数重赋值生成VariableDeclaration.
                 if (v.isParameter() && v.version() == 0) {
-                    isParam = true;
+                    parameterName = v.name();
                 }
             }
         }
@@ -57,7 +51,8 @@ final class VariableFactory {
         LocalVariableEntry typeEntry = lookupTypeEntry(method, slot, offset);
         JavaType declType = lookupDeclaredType(typeEntry, type);
         // 无调试表时参数名为 paramN, 覆写槽生成的是另一个 varN. 不能把新局部变量当作已声明的参数.
-        Variable v = new Variable(slot, maxVersion + 1, declType, isParam && lvtEntry != null, slot);
+        boolean parameter = lvtEntry != null && parameterName != null && parameterName.equals(lvtEntry.name());
+        Variable v = new Variable(slot, maxVersion + 1, declType, parameter, slot);
         // 向前传播局部变量表名称以便新版本保留原始参数名.
         // 但是跳过实例方法中的槽位0:'this'仅版本0有效;
         // 对槽位0的写入是一个重用该槽位的不同变量.
@@ -143,7 +138,7 @@ final class VariableFactory {
      * 最后回退到 startPc<=pc 的最近条目.返回的条目同时携带变量名与
      * 声明类型描述符,保证名称与类型来自同一条目,槽位复用时不串味.</p>
      */
-    private static LocalVariableEntry lookupVarEntry(MethodModel method, int slot, int pc) {
+    static LocalVariableEntry lookupVarEntry(MethodModel method, int slot, int pc) {
         for (LocalVariableEntry entry : method.localVarEntries()) {
             if (entry.slot() == slot && entry.covers(pc)) {
                 return entry;
@@ -255,105 +250,6 @@ final class VariableFactory {
             return true;
         }
         return false;
-    }
-
-    // 无调试表时, 显式 null 在局部 PHI 或异常保存槽中没有具体类型. 不让它连接两段无关生命周期.
-    static void resolveNullableLocals(LinearIr ir) {
-        if (ir.instructions().stream().noneMatch(VariableFactory::nullStore)) {
-            return;
-        }
-        var graph = ir.controlFlowGraph();
-        Map<Integer, BasicBlock> blocks = new HashMap<>();
-        graph.blocks().forEach(block -> blocks.put(block.id(), block));
-        Map<Integer, List<IrInstruction>> stores = new HashMap<>();
-        for (var insn : ir.instructions()) {
-            if (insn.opcode() == IrOpcode.STORE && insn.operands().getFirst() instanceof Variable v) {
-                stores.computeIfAbsent(v.slot(), ignored -> new ArrayList<>()).add(insn);
-            }
-        }
-        for (var writes : stores.values()) {
-            for (int i = 0; i < writes.size(); i++) {
-                if (!nullStore(writes.get(i))) {
-                    continue;
-                }
-                // 遍历顺序不决定 PHI 两臂的角色, 必须核对同一正常汇合点的两条入边.
-                var empty = blocks.get(writes.get(i).blockId());
-                int other = -1;
-                if (i > 0 && siblings(graph, empty, blocks.get(writes.get(i - 1).blockId()))) {
-                    other = i - 1;
-                } else if (i + 1 < writes.size() && siblings(graph, empty, blocks.get(writes.get(i + 1).blockId()))) {
-                    other = i + 1;
-                }
-                if (other >= 0) {
-                    bindNullable(writes, i, other, Math.max(i, other));
-                } else if (i > 0 && i + 1 < writes.size() && isSpill(graph, empty, writes.get(i + 1))) {
-                    // 异常保存槽的后续同型副本沿用新名, 遇到下一次复用立即停止.
-                    int end = i + 1;
-                    var type = writes.get(end).resultType();
-                    while (end + 1 < writes.size() && type.equals(writes.get(end + 1).resultType())
-                            && writes.get(end + 1).operands().getLast() instanceof Variable source
-                            && source.slot() >= 0) {
-                        end++;
-                    }
-                    bindNullable(writes, i, i + 1, end);
-                }
-            }
-        }
-    }
-
-    // 只修正声明类型和逻辑名, 保留每个 STORE 的独立 SSA 身份和来源.
-    private static void bindNullable(List<IrInstruction> writes, int nil, int typed, int end) {
-        int start = Math.min(nil, typed);
-        var type = writes.get(typed).resultType();
-        if ((type.kind() != TypeKind.CLASS && type.kind() != TypeKind.ARRAY)
-                || "java/lang/Object".equals(type.internalName())) {
-            return;
-        }
-        var first = (Variable) writes.get(start).operands().getFirst();
-        String name = first.name();
-        if (start > 0 && syntheticTypeConflict(writes.get(start - 1).resultType(), type)) {
-            name = "var" + first.slot() + "_" + first.version();
-        }
-        for (int j = start; j <= end; j++) {
-            var target = (Variable) writes.get(j).operands().getFirst();
-            target.setName(name);
-            if (j == nil) {
-                target.setGenericType(type);
-            }
-        }
-    }
-
-    // 只有真实的 null 常量才能参与空值类型推断, 普通 Object 不能窄化.
-    private static boolean nullStore(IrInstruction store) {
-        return store.opcode() == IrOpcode.STORE && store.operands().getLast() instanceof InstructionRef ref
-                && ref.instruction().opcode() == IrOpcode.CONST
-                && ref.instruction().operands().getFirst() instanceof ConstantValue cv && cv.value() == null;
-    }
-
-    // 排除异常汇合、回边和方法出口, 以免把互不相干的同槽写入当作条件赋值.
-    private static boolean siblings(ControlFlowGraph graph, BasicBlock left, BasicBlock right) {
-        if (left == null || right == null || left == right
-                || graph.outgoingOf(left).size() != 1 || graph.outgoingOf(right).size() != 1) {
-            return false;
-        }
-        var join = graph.outgoingOf(left).getFirst().target();
-        return join != graph.exitBlock() && graph.outgoingOf(right).getFirst().target() == join
-                && join.startOffset() > Math.max(left.startOffset(), right.startOffset())
-                && graph.incomingOf(join).size() == 2
-                && graph.incomingOf(join).stream().noneMatch(e -> e.kind() == EdgeKind.EXCEPTION);
-    }
-
-    // 清零块直接进入保护区, 仅在正常出口保存新引用. 不凭相邻版本猜测两个槽的生命周期.
-    private static boolean isSpill(ControlFlowGraph graph, BasicBlock init, IrInstruction copy) {
-        if (init == null || !(copy.operands().getLast() instanceof Variable source) || source.slot() < 0
-                || graph.outgoingOf(init).size() != 1
-                || graph.outgoingOf(init).getFirst().kind() != EdgeKind.FALL_THROUGH) {
-            return false;
-        }
-        var protectedBlock = graph.outgoingOf(init).getFirst().target();
-        var edges = graph.outgoingOf(protectedBlock);
-        return edges.stream().anyMatch(e -> e.kind() == EdgeKind.EXCEPTION)
-                && edges.stream().anyMatch(e -> e.kind() == EdgeKind.FALL_THROUGH && e.target().id() == copy.blockId());
     }
 
     /**

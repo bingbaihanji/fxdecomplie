@@ -22,7 +22,7 @@ public final class Variable implements Value {
     private final JavaType type;
 
     /** 是否为方法参数 */
-    private final boolean isParameter;
+    private boolean isParameter;
 
     /** 原始索引,用于生成默认名称 */
     private final int originalIndex;
@@ -52,6 +52,17 @@ public final class Variable implements Value {
         this.type = type;
         this.isParameter = isParameter;
         this.originalIndex = originalIndex;
+    }
+
+    // 将一次读及其栈上消费者与定义对象隔离, 回边收敛后按快照身份绑定到达定义.
+    Variable readSnapshot(JavaType loadType) {
+        // 异常边初次模拟可能选到覆盖该槽的其他宽度, 此时以实际 LOAD 的宽度为准.
+        var readType = loadType.slotCount() == type.slotCount() ? type : loadType;
+        var read = new Variable(slot, version, readType, isParameter, originalIndex);
+        read.name = name;
+        read.genericType = genericType;
+        read.typeAnnotations = typeAnnotations;
+        return read;
     }
 
     /** @return 局部变量槽位索引 */
@@ -89,6 +100,12 @@ public final class Variable implements Value {
 
     @Override
     public JavaType type() {return type;}
+
+    // 仅在参数的初始版本与后续定义到达同一读取时继承参数声明.
+    void bindParameter(Variable parameter) {
+        isParameter = true;
+        name = parameter.name();
+    }
 
     /** @return 是否为方法参数 */
     public boolean isParameter() {return isParameter;}

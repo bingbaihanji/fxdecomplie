@@ -3,6 +3,7 @@ package com.bingbaihanji.bdec.ir;
 import com.bingbaihanji.bdec.cfg.BasicBlock;
 import com.bingbaihanji.bdec.cfg.ControlFlowGraph;
 import com.bingbaihanji.bdec.cfg.DominatorTree;
+import com.bingbaihanji.bdec.type.JavaType;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -18,6 +19,20 @@ import java.util.Map;
  * </p>
  */
 public class SsaForm {
+
+    /** 活跃局部槽在汇合点的全部到达定义和合并后的声明类型. */
+    public record LocalPhi(int blockId, int slot, List<Variable> definitions, JavaType type) {
+        // 定义列表不与分析过程中的工作集共享.
+        public LocalPhi {
+            definitions = List.copyOf(definitions);
+        }
+    }
+
+    // PHI 标识由块和物理槽共同确定.
+    private final List<LocalPhi> localPhis;
+
+    /** 返回局部 PHI, 与操作数栈的 PHI 指令分开. */
+    public List<LocalPhi> localPhis() {return localPhis;}
 
     /** 关联的控制流图 */
     private final ControlFlowGraph cfg;
@@ -45,6 +60,13 @@ public class SsaForm {
     public SsaForm(ControlFlowGraph cfg, DominatorTree dominatorTree,
                    List<IrInstruction> instructions,
                    Map<Integer, Integer> varVersionCount) {
+        this(cfg, dominatorTree, instructions, varVersionCount, List.of());
+    }
+
+    // 同时保存活跃局部 PHI, 保留原四参数构造器兼容性.
+    SsaForm(ControlFlowGraph cfg, DominatorTree dominatorTree, List<IrInstruction> instructions,
+            Map<Integer, Integer> varVersionCount, List<LocalPhi> localPhis) {
+        this.localPhis = List.copyOf(localPhis);
         this.cfg = cfg;
         this.dominatorTree = dominatorTree;
         this.instructions = List.copyOf(instructions);
