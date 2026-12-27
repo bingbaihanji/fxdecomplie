@@ -7,7 +7,6 @@ import com.bingbaihanji.bdec.emit.IndentWriter;
 import com.bingbaihanji.bdec.emit.StatementEmitter;
 import com.bingbaihanji.bdec.type.JavaType;
 
-import javax.lang.model.SourceVersion;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
@@ -39,7 +38,7 @@ public final class DexFrontend {
         }
         String name = key.substring(0, split);
         String params = key.substring(split + 1, key.length() - 2);
-        if (!SourceVersion.isIdentifier(name) || SourceVersion.isKeyword(name)
+        if (!DexTypes.validName(name)
                 || !params.chars().allMatch(c -> c == 'I')) {
             return Optional.empty();
         }
@@ -63,7 +62,7 @@ public final class DexFrontend {
         var types = new JavaType[names.length];
         Arrays.fill(types, JavaType.INT);
         var body = DexMethodAst.body(program);
-        if (body.isEmpty()) {
+        if (body.isEmpty() || !DexEffectVerifier.matches(program, body.get())) {
             return Optional.empty();
         }
         var method = new MethodDeclaration(flags, name, JavaType.INT, names, types, body.get());
@@ -72,6 +71,18 @@ public final class DexFrontend {
         emitter.emit(method);
         var lines = new HashMap<Integer, Integer>();
         emitter.lineMapping().forEach((line, offset) -> lines.put(offset, line));
+        // 调用与结果写回共用一行, 不能为 move-result 虚构第二次求值.
+        var steps = switch (program) {
+            case DexRegisterIr.Sequence sequence -> sequence.steps().stream();
+            case DexFlowIr flow -> flow.steps();
+            case DexSwitchIr ignored -> java.util.stream.Stream.<DexRegisterIr.Step>empty();
+        };
+        for (var step : steps.filter(s -> s.resultPc() >= 0).toList()) {
+            Integer line = lines.get(step.instruction().sourceOffset());
+            if (line == null || lines.putIfAbsent(step.resultPc(), line) != null) {
+                return Optional.empty();
+            }
+        }
         if (lines.size() != offsets.size() || !lines.keySet().containsAll(offsets)) {
             return Optional.empty();
         }

@@ -41,6 +41,9 @@ final class DexFlowVerifier {
     private int entry(Statement statement, int next, int exit, int header) {
         int pc = statement.sourceOffset();
         if (statement instanceof BlockStatement block) {
+            if (pc >= 0 && block.statements().isEmpty()) {
+                return List.of(next).equals(expected.remove(pc)) ? pc : INVALID;
+            }
             for (var child : block.statements().reversed()) {
                 next = entry(child, next, exit, header);
                 if (next == INVALID) {

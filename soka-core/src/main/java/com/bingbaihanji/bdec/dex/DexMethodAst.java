@@ -5,6 +5,7 @@ import com.bingbaihanji.bdec.ast.expr.AssignExpr;
 import com.bingbaihanji.bdec.ast.expr.BinExpr;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.FieldAccessExpr;
+import com.bingbaihanji.bdec.ast.expr.InvocationExpr;
 import com.bingbaihanji.bdec.ast.expr.LitExpr;
 import com.bingbaihanji.bdec.ast.expr.UnExpr;
 import com.bingbaihanji.bdec.ast.expr.VarExpr;
@@ -115,6 +116,7 @@ final class DexMethodAst {
             var ir = step.instruction();
             Expression value = value(step);
             Statement statement = ir.opcode() == IrOpcode.RETURN ? new ReturnStatement(value)
+                    : ir.resultValue() == null ? new ExpressionStatement(value)
                     : new VariableDeclaration(ir.resultType(), ((Variable) ir.resultValue()).name(), value);
             statement.setSourceOffset(ir.sourceOffset());
             statements.add(statement);
@@ -124,9 +126,23 @@ final class DexMethodAst {
 
     // 每个操作数引用前端绑定的唯一版本, 不依赖 JVM opcode.
     static Expression value(DexRegisterIr.Step step) {
+        var call = step.call();
+        if (call != null) {
+            Expression target = call.receiver() == null ? new VarExpr(call.method().owner().replace('/', '.'))
+                    : expression(call.receiver());
+            var arguments = call.arguments().stream().map(DexMethodAst::expression).toList();
+            return new InvocationExpr(target, call.method().name(), arguments, call.resultType());
+        }
         var args = step.instruction().operands();
+        if (step.instruction().opcode() == IrOpcode.FIELD_LOAD && args.isEmpty()) {
+            return new FieldAccessExpr(null, step.instruction().nameHint());
+        }
         Expression value = expression(args.getFirst());
         switch (step.instruction().opcode()) {
+            case FIELD_STORE -> {
+                var target = new FieldAccessExpr(value, step.instruction().nameHint());
+                return new AssignExpr(target, expression(args.getLast()));
+            }
             case FIELD_LOAD -> { return new FieldAccessExpr(value, step.instruction().nameHint()); }
             case ARRAY_LENGTH -> { return new FieldAccessExpr(value, "length"); }
             case ARRAY_LOAD -> { return new ArrayAccessExpr(value, expression(args.getLast())); }

@@ -67,11 +67,60 @@ class CfgSourceMapTest {
                 assertTrue(preview.lines().get(row).contains(tokens.get(i)));
                 previous = row;
             }
-            for (String name : List.of("write", "readStatic", "floatLength")) {
+            for (String name : List.of("write", "floatLength")) {
                 var other = CfgAnalyzer.dexMethod(bytes, "Members", name, name.equals("write") ? "(I)I" : "()I");
-                assertTrue(BdecDecompiler.preview(bytes, "Members", name, other).isEmpty());
-                assertFalse(CfgAnalyzer.analyzeDex("Members", name, other).blocks().isEmpty());
+                var source = BdecDecompiler.preview(bytes, "Members", name, other).orElseThrow();
+                assertTrue(source.lines().get(source.rows().getFirst()).contains(
+                        name.equals("write") ? "this.count = p0" : "this.samples"));
             }
+            var unsupported = CfgAnalyzer.dexMethod(bytes, "Members", "readStatic", "()I");
+            assertTrue(BdecDecompiler.preview(bytes, "Members", "readStatic", unsupported).isEmpty());
+            assertFalse(CfgAnalyzer.analyzeDex("Members", "readStatic", unsupported).blocks().isEmpty());
+        }
+    }
+
+    @Test
+    void nativeCallPairsShareExactlyOneRowAndBlock() throws Exception {
+        try (var in = getClass().getResourceAsStream("/dex/Calls.dex")) {
+            byte[] bytes = in.readAllBytes();
+            var flow = CfgAnalyzer.dexMethod(bytes, "Calls", "orDefault", "()I");
+            var graph = CfgAnalyzer.analyzeDex("Calls", "orDefault", flow);
+            var preview = BdecDecompiler.preview(bytes, "Calls", "orDefault", flow).orElseThrow();
+            assertEquals(List.of(0, 2, 5, 6, 8, 10, 13, 14),
+                    flow.instructions().stream().map(MethodFlow.Instruction::dexOffset).toList());
+            assertEquals(6, preview.rows().stream().distinct().count());
+            for (int index : List.of(1, 5)) {
+                int row = preview.rows().get(index);
+                assertEquals(row, preview.rows().get(index + 1));
+                assertTrue(preview.lines().get(row).contains(index == 1 ? "parseInt(" : "this.twice("));
+                var matches = graph.blocks().values().stream().filter(block ->
+                        preview.rows().subList(block.start(), block.end()).contains(row)).toList();
+                assertEquals(1, matches.size());
+                assertTrue(matches.getFirst().start() <= index && matches.getFirst().end() > index + 1);
+            }
+            var split = new MethodFlow(flow.descriptor(), flow.instructions(),
+                    Map.of(3, MethodFlow.jump(3, 6, true)), List.of());
+            assertTrue(BdecDecompiler.preview(bytes, "Calls", "orDefault", split).isEmpty());
+        }
+    }
+
+    @Test
+    void nativeTransferPreservesEachWriteAndLoopCall() throws Exception {
+        try (var in = getClass().getResourceAsStream("/dex/Transfers.dex")) {
+            byte[] bytes = in.readAllBytes();
+            var shift = CfgAnalyzer.dexMethod(bytes, "Transfers", "shift", "(II)I");
+            var preview = BdecDecompiler.preview(bytes, "Transfers", "shift", shift).orElseThrow();
+            var writes = java.util.stream.IntStream.range(0, shift.instructions().size())
+                    .filter(i -> shift.instructions().get(i).opcode().equals("iput"))
+                    .mapToObj(preview.rows()::get).toList();
+            assertEquals(3, writes.stream().distinct().count());
+            assertTrue(preview.lines().get(writes.getFirst()).contains("this.page = "));
+            assertTrue(preview.lines().get(writes.get(1)).contains("this.row = "));
+            assertTrue(preview.lines().get(writes.getLast()).contains("this.row = "));
+            var scan = CfgAnalyzer.dexMethod(bytes, "Transfers", "scan", "(I)I");
+            var loop = BdecDecompiler.preview(bytes, "Transfers", "scan", scan).orElseThrow();
+            assertEquals(scan.instructions().size() - 1, loop.rows().stream().distinct().count());
+            assertEquals(1, loop.lines().stream().filter(line -> line.contains("Transfers.test(")).count());
         }
     }
 

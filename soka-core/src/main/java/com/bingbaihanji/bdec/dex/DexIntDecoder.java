@@ -107,6 +107,10 @@ final class DexIntDecoder {
         result.setName("v" + dest + "_" + (id + 1));
         instruction.setResultValue(result);
         values[dest] = result;
+        // 两槽共用一个定义对象. 单槽覆盖后剩余半边不再满足成对读取条件, 也不会重新变成 this.
+        if (instruction.resultType().slotCount() == 2) {
+            values[dest + 1] = result;
+        }
     }
 
     // 各格式宽度以 16 位代码单元计. 未支持的指令直接拒绝, 不猜测下一条地址.

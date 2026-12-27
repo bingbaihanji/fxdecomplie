@@ -11,6 +11,7 @@ import com.bingbaihanji.bdec.type.JavaType;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.stream.Stream;
 
 /** 逐指令建立寄存器版本. 简单方法直接构造, 复杂控制流由独立的建图与 SSA 分析处理. */
 final class DexRegisterIr {
@@ -19,7 +20,16 @@ final class DexRegisterIr {
     }
 
     /** 运算符独立于 JVM 的 originalOpcode. */
-    record Step(IrInstruction instruction, BinaryOperator operator, UnaryOperator unary) { }
+    record Step(IrInstruction instruction, BinaryOperator operator, UnaryOperator unary, DexInvokeDecoder.Call call) {
+        Step(IrInstruction instruction, BinaryOperator operator, UnaryOperator unary) {
+            this(instruction, operator, unary, null);
+        }
+
+        // 35c/3rc 固定占三个代码单元. 只有解码器验证过紧邻的 move-result 才有第二个来源.
+        int resultPc() {
+            return call != null && call.dest() >= 0 ? instruction.sourceOffset() + 3 : -1;
+        }
+    }
 
     /** 两条边都有整数定义时建立 PHI, 不引入虚构的指令偏移. */
     record Phi(Variable result, Variable taken, Variable fallthrough) { }
@@ -33,8 +43,14 @@ final class DexRegisterIr {
     record Sequence(List<Step> steps, int condition, int target, boolean earlyReturn, List<Phi> phis) implements Program {
         @Override
         public List<Integer> offsets() {
-            return steps.stream().map(s -> s.instruction().sourceOffset()).toList();
+            return offsetsWithResults(steps.stream().map(s -> s.instruction().sourceOffset()).toList(), steps.stream());
         }
+    }
+
+    // 图中调用和结果作为不可拆分节点, 发布前恢复每一条真实指令的偏移.
+    static List<Integer> offsetsWithResults(List<Integer> pcs, Stream<Step> steps) {
+        var results = steps.map(Step::resultPc).filter(pc -> pc >= 0).toList();
+        return results.isEmpty() ? pcs : Stream.concat(pcs.stream(), results.stream()).sorted().toList();
     }
 
     // 参数位于寄存器文件末端. 实例方法的 this 不是整数, 保持未定义.
@@ -48,7 +64,7 @@ final class DexRegisterIr {
         }
         short[] words = code.units();
         return simple(words, code, parameters, owner)
-                .or(() -> DexFlowIr.decode(words, code.registers(), parameters));
+                .or(() -> DexFlowIr.decode(words, code, parameters, owner));
     }
 
     private static Optional<Program> simple(short[] words, DexCode code, String[] parameters, String owner) {
@@ -115,6 +131,22 @@ final class DexRegisterIr {
                 }
                 earlyReturn = true;
                 pc++;
+            } else if (condition < 0 && DexInvokeDecoder.width(op) != 0) {
+                var step = invoke(code, owner, words, pc, id, block, values);
+                if (step == null) {
+                    return Optional.empty();
+                }
+                steps.add(step);
+                hasMembers = true;
+                pc += step.resultPc() < 0 ? 3 : 4;
+            } else if (condition < 0 && DexWideDecoder.width(op) != 0) {
+                var step = DexWideDecoder.decode(words, pc, id, values);
+                if (step == null) {
+                    return Optional.empty();
+                }
+                steps.add(step);
+                hasMembers = true;
+                pc += DexWideDecoder.width(op);
             } else {
                 int memberWidth = condition < 0 ? DexMemberDecoder.width(op) : 0;
                 int width = memberWidth > 0 ? memberWidth : DexIntDecoder.width(op);
@@ -123,7 +155,7 @@ final class DexRegisterIr {
                     return Optional.empty();
                 }
                 hasMembers |= memberWidth > 0;
-                var step = memberWidth > 0 ? DexMemberDecoder.decode(code, owner, words, pc, id, values)
+                var step = memberWidth > 0 ? DexMemberDecoder.decode(code, owner, words, pc, id, block, values)
                         : DexIntDecoder.decode(words, pc, id, block, values);
                 if (step == null) {
                     return Optional.empty();
@@ -133,6 +165,20 @@ final class DexRegisterIr {
             }
         }
         return Optional.empty();
+    }
+
+    // 先捕获所有实参的旧版本, 再写回结果. 无 move-result 的调用仍然保留为独立语句.
+    static Step invoke(DexCode code, String owner, short[] words, int pc, int id, int block, Variable[] values) {
+        var call = DexInvokeDecoder.decode(code, owner, words, pc, values);
+        if (call == null) {
+            return null;
+        }
+        var ir = IrInstruction.invoke(id, call.receiver(), new ArrayList<>(call.arguments()), call.resultType(),
+                pc, block, call.method().name());
+        if (call.dest() >= 0) {
+            DexIntDecoder.bind(values, call.dest(), id, ir);
+        }
+        return new Step(ir, null, null, call);
     }
 
     // 单边才有定义的寄存器在汇合后不可读, 后续可以重新写入. 不补零也不预测条件.

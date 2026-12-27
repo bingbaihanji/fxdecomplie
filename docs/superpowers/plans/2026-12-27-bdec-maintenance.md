@@ -72,7 +72,24 @@ M6.4a 实测 (2026-12-28): 独立 f225657, 417 项通过. 接受直线路径中�
 只读实测 diting 的 bingbaihanji/spectrum/ 包: debug 134 类 693 方法、release 135 类 700 方法, 每包纯整数签名 32 个, 原生可预览从 1 到 17, 增量为 14 个字段读取和 PeakQueue.indexAt、WaterfallModel.mappedEndColumn. 逐一对照源文件字段和数组下标表达式. 按源码字段类型补齐最小类声明后, 两包共 34 份片段通过 javac, 不代表真实类复编或执行. 剩余每包 15 个中 12 个含调用, 其余为 PeakQueue.capacity (float[] 长度)、WaterfallModel.mappingBinCount (数组判空)、nextTarget (分支和写字段).
 
 ## M6.4b 类型、成员和调用
-- [ ] A: 字段及方法引用、实例接收者、调用形式、move-result 紧邻性. B: 宽寄存器、浮点位模式、null/整数零、引用及数组约束. 主: 复核 diting 两包各 32 个纯整数签名, 对剩余 15 个拒绝方法按能力分组, 再验宽窄重叠与参数求值顺序. 不依据名字筛选成功案例.
+- [x] b1 (独立 4ff4a1b): A 按当前 code_item 读取 method_id、原型及本类分派标志; B 解码 35c/3rc. 主: 接入 IR、AST、真实 offset 配对, 复编验证丢弃结果和实参顺序. 独立 432 项通过, 两包均 27/32.
+- [x] b2 (独立 f31ac1a): A 前驱类型汇合及引用判空; B 宽参数和返回约束. 主: 宽常量、重叠 move-wide、图中调用与 move-result 视为不可拆分的求值单元. 独立 443 项通过, 两包均 29/32.
+- [x] b3 (独立 6d2ebce): A 只写已验证的非 final 本类 this 字段, 支持本类静态数组读; B 审查声明冲突和未知指令边界. 主: 统一描述符约束, 用 SSA 组验证回边类型, 对照 IR/AST 的调用、字段、数组及整数除余事件顺序和来源. 真实 nop 单独映射为空块. 独立 455 项通过, 包含 DEX 专项 73 项.
+
+M6.4b 验收 (2026-12-28): 仅统计 diting 的 bingbaihanji/spectrum/ 下 `(I*)I` 方法, debug 134 类/693 方法、release 135 类/700 方法. 两包原生预览从各 17/32 到 31/32. 不是整个 APK 的反编译成功率. 新增 14 个和剩余 1 个逐项对照:
+
+| 方法 | 源码及 DEX 检查 |
+| --- | --- |
+| Preferences.getAudioSource、getFftSizeLog、getPeakMarkerCount、getSampleRate、getTransformInterval、getDecimationCount | 按各自 APK 内资源表核对 12 个 key/default 参数, 非当前构建目录 R.txt (debug 的 transformInterval 有偏移). getDecimationCount 先调用 getFftSizeLog, 再读配置、min、max. |
+| SpectrumTrace.peakQueueCapacity、SpectrumView.getMarkerBin、PeakQueue.capacity | 引用接收者分别调用 capacity 和 markerBin; priorities 是 float[], 只取长度. |
+| SettingsFragments.Audio.getNativeSampleRate、getEffectiveSampleRate | getValue、parseInt、音频参数 16/2, 仅零值路径调用私有回退方法. |
+| WaterfallModel.mappingBinCount、nextTarget | 数组快照判空后才读长度; 行号为零切换位图并重置行号, 非零只减行号. 区分两包寄存器复用和 debug nop. |
+| AudioUtility.probeEncodingSupported | 静态 SAMPLE_RATES 数组, 每轮一次探测, 成功提前返回, 无成功时按曾否被拒绝返回 -1/0. |
+| AudioUtility.probeSampleRate | 两包均有 7 条保护区间/处理器关联, 含 catch-all、两种异常、AudioRecord 构造、释放与重抛. 留给 M6.5, 保留整类转换和 Smali, 不发布部分原生预览. |
+
+只读源文件, 把每包 31 个片段换入 11 份原源码副本并用对应 Android 依赖 javac -proc:none 均通过. 不执行真实 APK. 受控 Calls/Transfers 样本复编执行覆盖抛错前后写入、早退、循环调用次数和多轮状态. 原生 debug 52 块/169 个指令位置, release 50 块/164 个指令位置, 每包含 18 对共享源码行和 3 次 iput, 所有已发布位置反查到唯一原块. GUI 实测 Calls.orDefault 的 CFG、共享调用行反查及 Smali. 既有整类回归 300/38 块无遗漏 (精确 283/36, 结构 17/2), 674 对反查. IDEA、Soka Maven 490 项、Python 3 项通过. 与上版及独立库 224 份 JVM 源码一致, P0 无新增, 已有 7 个占位类不变.
+
+限制: 入口仍是纯整数签名. 调用仅支持 static、virtual、interface 和已证明的本类私有 direct, 外部声明依赖 DEX 编码, 不做跨 DEX 链接证明. 直线内支持 J/D/F 调用约束, 不把未证明的整数常量直接解释为浮点或 null. 分支和循环不接收宽槽或浮点结果, 不推测引用公共父类. 不替换整类引擎或改动插件 SPI.
 
 ## M6.5 异常与同步
 - [ ] A: 有序处理器范围、move-exception、异常前寄存器状态. B: monitor 配对、共享释放、嵌套 finally 和 TWR. 主: 回放异常、重抛、被抑制异常与释放次数, 未证明的路径保留原转换和 Smali.

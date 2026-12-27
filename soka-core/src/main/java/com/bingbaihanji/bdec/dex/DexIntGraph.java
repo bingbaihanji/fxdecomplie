@@ -7,7 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-/** 按地址排列的整数控制流图. 图和块的 offsets 均为指令首个代码单元的绝对下标. */
+/** 按地址排列的寄存器控制流图. offsets 记录求值单元的起点, 调用结果不能单独入块. */
 record DexIntGraph(List<Block> blocks, List<Integer> offsets) {
     // 限制前驱集合的规模和归约开销.
     static final int MAX_REGISTERS = 256;
@@ -72,7 +72,17 @@ record DexIntGraph(List<Block> blocks, List<Integer> offsets) {
                 targets = List.of();
                 hasReturn = true;
             } else {
-                width = DexIntDecoder.width(op);
+                // invoke 和紧邻的结果指令形成不可拆分的求值单元. 跳入结果指令的边无法连到块首.
+                width = DexInvokeDecoder.width(op);
+                if (width != 0) {
+                    int next = pc + width < words.length ? words[pc + width] & 255 : -1;
+                    if (next >= 0x0a && next <= 0x0c) {
+                        width++;
+                    }
+                } else {
+                    // 仅完整的 0000 才是 nop, 不能把 payload 的伪操作码算作普通指令.
+                    width = words[pc] == 0 ? 1 : Math.max(DexIntDecoder.width(op), DexMemberDecoder.width(op));
+                }
                 // 数据指令必须完整, 且其后必须还有一条可执行指令.
                 if (width == 0 || width >= words.length - pc) {
                     return Optional.empty();

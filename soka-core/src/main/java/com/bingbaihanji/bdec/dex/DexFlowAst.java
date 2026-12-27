@@ -43,9 +43,7 @@ final class DexFlowAst {
     static Optional<BlockStatement> build(DexFlowIr flow) {
         var ast = new DexFlowAst(flow.blocks());
         var body = new ArrayList<Statement>();
-        for (String name : flow.locals()) {
-            body.add(new VariableDeclaration(JavaType.INT, name, null));
-        }
+        flow.locals().forEach((name, type) -> body.add(new VariableDeclaration(type, name, null)));
         if (!ast.region(0, flow.blocks().size(), new Scope(-1, -1), body, 0)) {
             return Optional.empty();
         }
@@ -170,16 +168,34 @@ final class DexFlowAst {
     }
 
     private static void appendData(DexFlowIr.Block block, List<Statement> out) {
+        int nextNop = 0;
+        var nops = block.noOps();
         for (var step : block.steps()) {
             var ir = step.instruction();
+            while (nextNop < nops.size() && nops.get(nextNop) < ir.sourceOffset()) {
+                appendNop(out, nops.get(nextNop++));
+            }
             if (ir.opcode() == IrOpcode.CONDITION) {
                 continue;
             }
             Expression value = DexMethodAst.value(step);
+            if (ir.resultValue() instanceof Variable result) {
+                value = new AssignExpr(new VarExpr(result.name()), value);
+            }
             Statement statement = ir.opcode() == IrOpcode.RETURN ? new ReturnStatement(value)
-                    : new ExpressionStatement(new AssignExpr(new VarExpr(((Variable) ir.resultValue()).name()), value));
+                    : new ExpressionStatement(value);
             statement.setSourceOffset(ir.sourceOffset());
             out.add(statement);
         }
+        while (nextNop < nops.size()) {
+            appendNop(out, nops.get(nextNop++));
+        }
+    }
+
+    // 真实 nop 用空语句块保留独立位置, 不把来源挂到相邻的计算或字段写入上.
+    private static void appendNop(List<Statement> out, int pc) {
+        var empty = new BlockStatement(List.of());
+        empty.setSourceOffset(pc);
+        out.add(empty);
     }
 }

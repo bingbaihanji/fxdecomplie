@@ -17,6 +17,7 @@ import org.slf4j.LoggerFactory;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -56,7 +57,9 @@ public final class BdecDecompiler implements Decompiler {
                     return Optional.empty();
                 }
                 var lines = fragment.source().lines().toList();
-                var rows = new ArrayList<Integer>();
+                var rows = new ArrayList<Integer>(flow.instructions().size());
+                var seen = new BitSet(lines.size());
+                var paired = new BitSet(flow.instructions().size());
                 int previous = -1;
                 for (var instruction : flow.instructions()) {
                     int offset = instruction.dexOffset();
@@ -64,8 +67,25 @@ public final class BdecDecompiler implements Decompiler {
                     if (offset <= previous || row < 0 || row >= lines.size()) {
                         return Optional.empty();
                     }
+                    // 多个偏移共享源码行仅限同一基本块内紧邻的 invoke / move-result 对.
+                    int index = rows.size();
+                    if (seen.get(row)) {
+                        if (!instruction.opcode().startsWith("move-result") || rows.getLast() != row
+                                || offset - previous != 3 || flow.transfers().containsKey(index - 1)
+                                || !flow.instructions().get(index - 1).opcode().startsWith("invoke-")) {
+                            return Optional.empty();
+                        }
+                        paired.set(index);
+                    } else if (instruction.opcode().startsWith("move-result")) {
+                        return Optional.empty();
+                    }
+                    seen.set(row);
                     previous = offset;
                     rows.add(row);
+                }
+                if (!paired.isEmpty() && flow.transfers().values().stream().flatMap(List::stream)
+                        .anyMatch(target -> paired.get(target.index()))) {
+                    return Optional.empty();
                 }
                 return Optional.of(new MethodPreview(lines, rows));
             });
