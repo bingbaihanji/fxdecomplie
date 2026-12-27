@@ -76,17 +76,15 @@ final class AstCleanup {
         return simplifyCondition(new UnExpr(UnaryOperator.NOT, cond));
     }
 
-    /** 检查 case 体在字节码中是否以 goto 跳出 switch(对应源码中的 break).
-     *  <p>case 体内任一块存在指向 switch 外(非 case 体,非出口块)的 GOTO 边,
-     *  说明源码中该 case 以 break 结束.若为 FALL_THROUGH 落入下一个 case
-     *  或自然流出 switch 末尾,则无需 break.</p> */
+    /** GOTO 或直落到 switch 汇合点时需要 break, 进入另一 case 或模式重启块时除外. */
     static boolean caseEndsWithBreak(Set<BasicBlock> caseBlocks,
                                      Set<BasicBlock> allCaseBlocks,
                                      ControlFlowGraph graph,
                                      BasicBlock restartBlock) {
         for (BasicBlock b : caseBlocks) {
             for (var e : graph.outgoingOf(b)) {
-                if (e.kind() == EdgeKind.GOTO
+                // 物理布局的最后一个 case 可以直落到汇合点, 仍然是 switch 出口而非贯穿.
+                if ((e.kind() == EdgeKind.GOTO || e.kind() == EdgeKind.FALL_THROUGH)
                         && !allCaseBlocks.contains(e.target())
                         && e.target() != graph.exitBlock()
                         && e.target() != restartBlock) {

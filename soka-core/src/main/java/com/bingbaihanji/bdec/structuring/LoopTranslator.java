@@ -160,12 +160,12 @@ public final class LoopTranslator {
      * 循环头块在条件之前是否含实际语句——对应 while(true) 首个 if 之前的
      * 循环体语句(头块即循环入口,末尾 CONDITION 是循环体内的退出判断).
      */
-    static boolean headerContainsBodyStatements(BlockGroup headerGroup, LinearIr ir) {
+    static boolean headerContainsBodyStatements(ReducerOps ops, BlockGroup headerGroup, LinearIr ir) {
         for (IrInstruction insn : headerGroup.allIrInstructions(ir)) {
             if (insn.opcode() == IrOpcode.CONDITION) {
                 return false;
             }
-            if (StatementUtils.isStatementRoot(insn)) {
+            if (StatementUtils.isStatementRoot(insn) && !ops.isSkippedInstruction(insn.id())) {
                 return true;
             }
         }
@@ -239,7 +239,7 @@ public final class LoopTranslator {
                 // 是循环体内的 if 退出判断而非循环条件)——该头块也属于循环体.
                 // 外层 reduce 已将头组标记 consumed,此处需放行该组.
                 boolean headerHasBody = g.first() == header
-                        && headerContainsBodyStatements(g, ir);
+                        && headerContainsBodyStatements(ops, g, ir);
                 if (consumed.contains(g) && !headerHasBody) {
                     continue;
                 }

@@ -374,6 +374,9 @@ public class CodeContentDeck extends VBox {
             panel.setOnContentCreated(() -> {
                 panel.setOnContentCreated(null);
                 if (getActivePanel() == panel) {
+                    // 首次加载回调先于下一帧布局. 选区需要已创建的视口才能滚动到远处的块.
+                    contentArea.applyCss();
+                    contentArea.layout();
                     panel.selectInstructions(method, start, end);
                 }
             });

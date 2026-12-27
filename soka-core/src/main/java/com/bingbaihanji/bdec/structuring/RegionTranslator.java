@@ -152,7 +152,7 @@ final class RegionTranslator {
                 Statement loopBody = LoopTranslator.translateLoopBodyStructured(ops, regionLoop,
                         loopGroups, ir, loopConsumed, graph, null);
                 if (loopBody != null && !StatementUtils.isEmptyBlock(loopBody)) {
-                    boolean infiniteHeader = LoopTranslator.headerContainsBodyStatements(
+                    boolean infiniteHeader = LoopTranslator.headerContainsBodyStatements(ops,
                             new BlockGroup(cur), ir);
                     Expression loopCond = infiniteHeader
                             ? new LitExpr(true, JavaType.BOOLEAN)

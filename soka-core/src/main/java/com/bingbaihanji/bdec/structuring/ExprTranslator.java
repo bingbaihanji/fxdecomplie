@@ -18,6 +18,7 @@ import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
 import com.bingbaihanji.bdec.ast.stmt.ReturnStatement;
 import com.bingbaihanji.bdec.ast.stmt.Statement;
 import com.bingbaihanji.bdec.ast.stmt.ThrowStatement;
+import com.bingbaihanji.bdec.bytecode.model.Instruction;
 import com.bingbaihanji.bdec.ir.ConstantValue;
 import com.bingbaihanji.bdec.ir.InstructionRef;
 import com.bingbaihanji.bdec.ir.IrInstruction;
@@ -29,7 +30,9 @@ import com.bingbaihanji.bdec.type.JavaType;
 import com.bingbaihanji.bdec.type.TypeKind;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 指令 → AST 表达式/语句翻译器(从 BlockReducer 拆分).
@@ -45,8 +48,87 @@ public final class ExprTranslator {
     /** 归约器回调(BlockReducer 实现). */
     private final ReducerOps ops;
 
+    // 以条件指令和操作数序号为键, 不按变量名匹配其他语句中的读操作.
+    private final Map<Integer, Map<Integer, Update>> conditionUpdates = new HashMap<>();
+
+    /** 条件中一次对局部变量的读写及其原始 IINC 地址. */
+    private record Update(Variable variable, UnaryOperator operator, int offset) { }
+
+    // 绑定当前方法的归约上下文.
     public ExprTranslator(ReducerOps ops) {
         this.ops = ops;
+    }
+
+    // 在归约前匹配条件的直接操作数. LOAD 旧版本后更新是后置, 更新后 LOAD 新版本是前置.
+    void indexConditionUpdates() {
+        conditionUpdates.clear();
+        var ir = ops.currentIr();
+        for (var block : ir.controlFlowGraph().blocks()) {
+            if (!block.endsWithConditionalJump()) {
+                continue;
+            }
+            var code = ir.instructionsOf(block);
+            if (code.isEmpty() || code.getLast().opcode() != IrOpcode.CONDITION) {
+                continue;
+            }
+            var test = code.getLast();
+            var raw = block.instructions();
+            int cursor = raw.size() - 2;
+            for (int i = code.size() - 2; i >= 0; i--) {
+                var inc = code.get(i);
+                // 右操作数可能含数组长度, 取字段或算术表达式. 不跨越独立语句搬移副作用.
+                if (!StatementUtils.isStatementRoot(inc)) {
+                    continue;
+                }
+                if (inc.opcode() != IrOpcode.INC || inc.operands().size() != 3
+                        || !(inc.operands().get(0) instanceof Variable before)
+                        || !(inc.operands().get(1) instanceof Variable after) || before.slot() != after.slot()
+                        || !(inc.operands().get(2) instanceof ConstantValue delta)
+                        || !(delta.value() instanceof Integer step) || step != 1 && step != -1) {
+                    break;
+                }
+                // SSA 清理后 LOAD 可能不在 IR 中, 同时核对原始指令位置和条件实际读取的变量版本.
+                while (cursor >= 0 && raw.get(cursor).offset() > inc.sourceOffset()) {
+                    cursor--;
+                }
+                if (cursor < 0 || raw.get(cursor).offset() != inc.sourceOffset()) {
+                    break;
+                }
+                boolean post = cursor > 0 && loads(raw.get(cursor - 1), before) && test.operands().contains(before);
+                if (!post && !loads(raw.get(cursor + 1), after)) {
+                    break;
+                }
+                var value = post ? before : after;
+                int operand = test.operands().indexOf(value);
+                if (operand < 0 || operand != test.operands().lastIndexOf(value)) {
+                    break;
+                }
+                var operator = post ? (step == 1 ? UnaryOperator.POST_INC : UnaryOperator.POST_DEC)
+                        : (step == 1 ? UnaryOperator.PRE_INC : UnaryOperator.PRE_DEC);
+                var updates = conditionUpdates.computeIfAbsent(test.id(), _ -> new HashMap<>());
+                if (updates.putIfAbsent(operand, new Update(before, operator, inc.sourceOffset())) != null) {
+                    break;
+                }
+                ops.registerSkippedInstruction(inc.id());
+            }
+        }
+    }
+
+    // 同槽不同版本代表读写顺序不同, 不能互换.
+    private static boolean loads(Instruction instruction, Variable value) {
+        return instruction.mnemonic().startsWith("iload") && instruction.varIndex() == value.slot();
+    }
+
+    // 把自增减指令的来源交给实际执行更新的条件表达式, 包括循环退出前的最后一次测试.
+    private Expression conditionOperand(IrInstruction condition, int index) {
+        var updates = conditionUpdates.get(condition.id());
+        var update = updates == null ? null : updates.get(index);
+        if (update == null) {
+            return ops.valueToExpr(condition.operands().get(index));
+        }
+        var result = new UnExpr(update.operator(), ops.varToExpr(update.variable()));
+        result.setOrigins(StatementUtils.origins(ops.currentIr(), update.offset()));
+        return result;
     }
 
     /**
@@ -484,8 +566,8 @@ public final class ExprTranslator {
                     }
 
                     // 常规条件(无 COMPARE 合并)
-                    Expression left = ops.valueToExpr(leftOp);
-                    Expression right = ops.valueToExpr(rightOp);
+                    Expression left = conditionOperand(insn, 0);
+                    Expression right = conditionOperand(insn, 1);
                     yield new BinExpr(cmpOp != null ? cmpOp : BinaryOperator.EQ, left, right);
                 }
                 yield new VarExpr("/* condition */");

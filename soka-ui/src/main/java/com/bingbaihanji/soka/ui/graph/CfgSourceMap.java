@@ -6,6 +6,7 @@ import com.bingbaihanji.soka.service.navigation.JavaFlowSource;
 import com.bingbaihanji.soka.service.navigation.JavaFlowSource.Kind;
 import com.bingbaihanji.soka.ui.graph.CfgAnalyzer.Range;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumMap;
@@ -24,7 +25,7 @@ public final class CfgSourceMap {
     // 一个 Java 行可以覆盖多个基本块, 一个基本块也可包含多个语句.
     private final Map<Range, Map<Integer, Line>> rows = new LinkedHashMap<>();
     private final Range[] blocks;
-    // 声明行仅用于反查入口, 不是可执行语句.
+    // 声明行用于反查入口, 仅在空构造器中作为首选定位.
     private int declaration = -1;
 
     /** 将块范围展开为指令索引, 反向点击不需要再次访问 DEX. */
@@ -83,11 +84,18 @@ public final class CfgSourceMap {
 
     /** 补充没有地址信息的语句. 不把 DEX 调试行直接作为编辑器行号. */
     public void addStructure(MethodFlow flow, JavaFlowSource source) {
-        if (source.target() == null || source.target().local() == null || blocks.length == 0) {
+        if (blocks.length == 0 || flow.instructions().size() != blocks.length) {
+            return;
+        }
+        var target = source.target();
+        if (target == null || target.local() == null) {
+            // Android 依赖缺失时 javac 可能无法解析描述符, 已验证的引擎位置仍可作为跳转目标.
+            linkTransfers(flow, null);
             return;
         }
         var points = source.points();
-        declaration = source.target().local().line() - 1;
+        declaration = target.local().line() - 1;
+        var implicitExit = linkImplicitExit(flow, source);
         if (rows.size() == 1) {
             points.forEach(point -> add(blocks[0], point.row()));
             return;
@@ -124,6 +132,77 @@ public final class CfgSourceMap {
             }
         });
         completeBlocks(flow, points);
+        linkTransfers(flow, implicitExit);
+    }
+
+    // 仅补充已匹配方法的空构造器或末尾隐式返回. 显式 return 与异常出口不能借用方法结束行.
+    private Range linkImplicitExit(MethodFlow flow, JavaFlowSource source) {
+        var code = flow.instructions();
+        var exit = blocks[blocks.length - 1];
+        if (!"return-void".equals(code.getLast().opcode()) || !rows.get(exit).isEmpty()) {
+            return null;
+        }
+        var target = source.target();
+        if (rows.size() == 1 && source.points().isEmpty() && target.symbol() != null
+                && "<init>".equals(target.symbol().name()) && code.size() == 2
+                && code.getFirst().opcode().startsWith("invoke-direct")) {
+            add(exit, declaration);
+            return exit;
+        }
+        if (exit.start() != blocks.length - 1 || target.local().endLine() < target.local().line()) {
+            return null;
+        }
+        long returns = code.stream().filter(i -> "return-void".equals(i.opcode())).count();
+        var explicit = source.points().stream().filter(p -> p.kind() == Kind.RETURN).toList();
+        if (returns != explicit.size() + 1 || explicit.stream().anyMatch(p -> atRow(p.row()).isEmpty())) {
+            return null;
+        }
+        add(exit, target.local().endLine() - 1);
+        return exit;
+    }
+
+    // 只沿唯一正常后继回传目标位置. 从精确行或已确认的隐式出口反向遍历, 无锚点的环不会入队.
+    private void linkTransfers(MethodFlow flow, Range implicitExit) {
+        var handlers = new HashSet<Integer>();
+        flow.handlers().forEach(h -> handlers.add(h.handler()));
+        var incoming = new HashMap<Range, List<Range>>();
+        var queue = new ArrayDeque<Range>();
+        for (Range block : rows.keySet()) {
+            if (handlers.contains(block.start())) {
+                continue;
+            }
+            if (block.equals(implicitExit) || first(block).filter(Line::exact).isPresent()) {
+                queue.add(block);
+                continue;
+            }
+            if (!rows.get(block).isEmpty()) {
+                continue;
+            }
+            int last = block.end() - 1;
+            if (flow.instructions().subList(block.start(), last).stream().anyMatch(i -> !"nop".equals(i.opcode()))) {
+                continue;
+            }
+            String op = flow.instructions().get(last).opcode();
+            var targets = flow.transfers().get(last);
+            int next;
+            if (op.startsWith("goto") && targets != null && targets.size() == 1) {
+                next = targets.getFirst().index();
+            } else if ("nop".equals(op) && targets == null) {
+                next = block.end();
+            } else {
+                continue;
+            }
+            if (next >= 0 && next < blocks.length && blocks[next].start() == next) {
+                incoming.computeIfAbsent(blocks[next], _ -> new ArrayList<>()).add(block);
+            }
+        }
+        while (!queue.isEmpty()) {
+            var target = queue.removeFirst();
+            for (var block : incoming.getOrDefault(target, List.of())) {
+                add(block, first(target).orElseThrow().row());
+                queue.add(block);
+            }
+        }
     }
 
     // 检查同类转移的原始行是否严格递增. 没有调试行时不猜测多个同类分支的顺序.
@@ -228,13 +307,16 @@ public final class CfgSourceMap {
 
     // 反查时展示用户点击的语句, 不把块内其他行改成块首行.
     Optional<Line> lineAt(Range block, int row) {
-        return Optional.ofNullable(rows.get(block).get(row));
+        var line = rows.get(block).get(row);
+        if (line == null && row >= 0 && row == declaration && block.start() == 0) {
+            return Optional.of(new Line(row, false));
+        }
+        return Optional.ofNullable(line);
     }
 
     /** 同一行可能承载多个块, 保留全部匹配. */
     public List<Range> atRow(int row) {
-        return rows.entrySet().stream().filter(e -> e.getValue().containsKey(row)
-                || row >= 0 && row == declaration && e.getKey().start() == 0).map(Map.Entry::getKey).toList();
+        return rows.keySet().stream().filter(block -> lineAt(block, row).isPresent()).toList();
     }
 
     /** 从方法内的零基 Smali 指令序号定位其唯一基本块. */

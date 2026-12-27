@@ -110,6 +110,10 @@ public class AnonymousClassRewriter implements RewriteRule {
     public CompilationUnit rewrite(CompilationUnit unit, DecompileContext context) {
         Map<String, TypeDeclaration> anonTypes = new HashMap<>();
         collectAnon(unit.types(), anonTypes);
+        // 单独打开 Outer$1.class 时没有外层实例化点, 保留根类型及其构造器供查看和定位.
+        if (unit.types().size() == 1) {
+            anonTypes.remove(unit.types().getFirst().simpleName());
+        }
         if (anonTypes.isEmpty()) {
             return unit;
         }

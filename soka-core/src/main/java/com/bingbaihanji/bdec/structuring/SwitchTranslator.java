@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -181,21 +182,32 @@ public final class SwitchTranslator {
         // 保存分支上下文,为每个 case 体设置 PHI 解析上下文
         Set<Integer> prevBranchBlocks = ops.currentBranchBlocks();
         try {
-            for (var entry : info.caseBodies().entrySet()) {
+            // 共享入口只翻译一次, 其余键作为空标签落入同一段代码.
+            int defaultIndex = -1;
+            for (var keys : caseKeys(info, graph, isTypeSwitch)) {
+                if (keys.isEmpty()) {
+                    defaultIndex = caseGroups.size();
+                    continue;
+                }
+                var caseBody = info.caseBodies().get(keys.getLast());
+                for (int key : keys.subList(0, keys.size() - 1)) {
+                    caseGroups.add(new SwitchStatement.CaseGroup(List.of(new LitExpr(key, JavaType.INT)),
+                            List.of(), false));
+                }
                 ops.pushDeclaredScope();
                 List<Expression> labels = List.of(
-                        new LitExpr(entry.getKey(), JavaType.INT));
+                        new LitExpr(keys.getLast(), JavaType.INT));
                 // 设置 case 体块作为 PHI 解析上下文:
                 // PHI 节点(如共享 return 块的值合并)将选择本分支的操作数
                 Set<Integer> caseBlockIds = new HashSet<>();
-                for (BasicBlock b : entry.getValue()) {
+                for (BasicBlock b : caseBody) {
                     caseBlockIds.add(b.id());
                 }
                 ops.setCurrentBranchBlocks(caseBlockIds);
                 List<Statement> body = new ArrayList<>();
                 // typeSwitch(模式 switch)不在此注入结果值——其 case 体含守卫条件,
                 // 由 translateTypeSwitchCase 结构化,SwitchPatternMatchRewriter 重建.
-                if (!isTypeSwitch && switchResultVar != null) {
+                if (!isTypeSwitch && !caseBody.isEmpty() && switchResultVar != null) {
                     // switch 表达式:通过分支上下文解析 follow 中的 PHI,
                     // 生成 result = 值; break;
                     Expression val = ops.resolvePhiAt(follow, ir);
@@ -205,7 +217,7 @@ public final class SwitchTranslator {
                         body.add(new com.bingbaihanji.bdec.ast.stmt.BreakStatement());
                     }
                 } else if (!isTypeSwitch && returnSwitch
-                        && reachesFollow(entry.getValue(), follow, graph)) {
+                        && reachesFollow(caseBody, follow, graph)) {
                     // return 形态:生成 return 值;(方法直接返回 switch 结果)
                     Expression val = ops.resolvePhiAt(follow, ir);
                     if (val != null) {
@@ -213,7 +225,7 @@ public final class SwitchTranslator {
                     }
                 }
                 if (body.isEmpty() && isTypeSwitch) {
-                    body = translateTypeSwitchCase(ops, entry.getValue(), restartBlock,
+                    body = translateTypeSwitchCase(ops, caseBody, restartBlock,
                             switchKeySlot, nonVoidMethod, ir, graph);
                     // 分支值指令的结果被汇合点 PHI 消费时不会作为孤立语句发射,
                     // 按当前 case 的分支上下文从 PHI 解析结果表达式补 return.
@@ -231,13 +243,13 @@ public final class SwitchTranslator {
                     // 结构化翻译 case 区域:保留条件块与区域内分支的 if 结构.
                     // 两级字符串 switch 的 case 体 = equals 条件 + 映射赋值,
                     // 逐块平铺翻译会丢失 if 结构,使 StringSwitchRewriter 无法匹配.
-                    body = translateSwitchCaseRegion(ops, entry.getValue(), ir, graph,
+                    body = translateSwitchCaseRegion(ops, caseBody, ir, graph,
                             new HashSet<>());
                 }
                 // case 体为空但块中有 CONST 指令(如 ldc "one"):
                 // 常量是 case 的结果值,包装为 return.
                 if (body.isEmpty() && nonVoidMethod) {
-                    for (BasicBlock b : entry.getValue()) {
+                    for (BasicBlock b : caseBody) {
                         for (IrInstruction ci : ir.instructionsOf(b)) {
                             if (ci.opcode() == IrOpcode.CONST && !ci.operands().isEmpty()) {
                                 Expression constExpr = ops.valueToExpr(ci.operands().getFirst());
@@ -257,7 +269,8 @@ public final class SwitchTranslator {
                 // 以保持 Java 的"不贯穿"语义(否则 case 会错误地落入下一个 case).
                 // typeSwitch 的守卫重启 goto(跳回 INDY 块)是贯穿语义,不加 break.
                 if (!isTypeSwitch
-                        && AstCleanup.caseEndsWithBreak(entry.getValue(), allCaseBlocks, graph, restartBlock)
+                        && (caseBody.isEmpty()
+                        || AstCleanup.caseEndsWithBreak(caseBody, allCaseBlocks, graph, restartBlock))
                         && !AstCleanup.endsWithTerminator(body)) {
                     body.add(new com.bingbaihanji.bdec.ast.stmt.BreakStatement());
                 }
@@ -334,8 +347,9 @@ public final class SwitchTranslator {
                     defBody.add(new com.bingbaihanji.bdec.ast.stmt.BreakStatement());
                 }
                 ops.popDeclaredScope();
-                caseGroups.add(new SwitchStatement.CaseGroup(List.of(),
-                        scopeCaseBody(defBody), true));
+                // default 可能位于两个贯穿的 case 之间, 不能强制追加到末尾.
+                caseGroups.add(defaultIndex < 0 ? caseGroups.size() : defaultIndex,
+                        new SwitchStatement.CaseGroup(List.of(), scopeCaseBody(defBody), true));
             }
         } finally {
             ops.setCurrentBranchBlocks(prevBranchBlocks);
@@ -366,6 +380,29 @@ public final class SwitchTranslator {
         return wrapper.size() == 1 ? sw : new BlockStatement(wrapper);
     }
 
+
+    // 按跳转目标而非 case 键或语句文本合并. 指向 default 的表项包含 tableswitch 的填充空洞.
+    private static List<List<Integer>> caseKeys(SwitchInfo info, ControlFlowGraph graph, boolean typeSwitch) {
+        if (typeSwitch) {
+            return info.caseBodies().keySet().stream().map(List::of).toList();
+        }
+        var keys = new LinkedHashMap<BasicBlock, List<Integer>>();
+        BasicBlock fallback = null;
+        for (var edge : graph.outgoingOf(info.header())) {
+            if (edge.kind() == EdgeKind.SWITCH_CASE) {
+                keys.computeIfAbsent(edge.target(), _ -> new ArrayList<>()).add(edge.switchKey());
+            } else if (edge.kind() == EdgeKind.SWITCH_DEFAULT) {
+                fallback = edge.target();
+            }
+        }
+        if (fallback != null) {
+            // 空键列表保留 default 的物理位置, 其余标签按目标地址稳定排序.
+            keys.put(fallback, List.of());
+        }
+        return keys.entrySet().stream()
+                .sorted(Map.Entry.comparingByKey(java.util.Comparator.comparingInt(BasicBlock::startOffset)))
+                .map(Map.Entry::getValue).toList();
+    }
 
     /** 收集 switch 各 case 内赋值且在 follow 块读取的变量,生成 switch 前声明. */
     private static List<Statement> collectSwitchHoistedDeclarations(ReducerOps ops,

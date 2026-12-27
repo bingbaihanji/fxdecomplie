@@ -154,9 +154,13 @@ public final class DexCfgNavigation {
         dialog.revealBlocks(graph, matches);
         if (selected != null) {
             describe(selected, javaRow);
+        } else if (matches.isEmpty()) {
+            status.setText(I18nUtil.getString("cfg.noBlock"));
         } else {
-            status.setText(matches.isEmpty() ? I18nUtil.getString("cfg.noBlock")
-                    : I18nUtil.getString("cfg.multiple", matches.size()));
+            // 同一行可同时是普通指令的精确位置和其他跳转块的结构锚点.
+            long exact = matches.stream().filter(block -> links.lineAt(block, javaRow)
+                    .filter(CfgSourceMap.Line::exact).isPresent()).count();
+            status.setText(I18nUtil.getString("cfg.multiple", matches.size(), exact, matches.size() - exact));
         }
     }
 

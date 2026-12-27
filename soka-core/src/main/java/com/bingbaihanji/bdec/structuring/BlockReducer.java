@@ -332,6 +332,8 @@ public final class BlockReducer implements ReducerOps {
         currentMethodReturnsBoolean = ir.method().returnType() != null
                 && ir.method().returnType().kind() == TypeKind.BOOLEAN;
         this.currentIr = ir;
+        currentSkipInsns = Set.of();
+        exprTranslator.indexConditionUpdates();
         this.currentSwitchAnns = switchAnns;
         this.currentLoopAnns = loopAnns;
         this.currentTryCatchAnns = tryCatchAnns;
@@ -501,7 +503,7 @@ public final class BlockReducer implements ReducerOps {
                         && group.first() == loopInfo.header()) {
                     // 未折叠的循环(体内含 continue/break 内部分支):
                     // 折叠会扁平化体内分支,因此由结构化翻译递归处理循环体.
-                    boolean infiniteWhileHeader = LoopTranslator.headerContainsBodyStatements(group, ir);
+                    boolean infiniteWhileHeader = LoopTranslator.headerContainsBodyStatements(this, group, ir);
                     Statement body = LoopTranslator.translateLoopBodyStructured(this, loopInfo, groups, ir,
                             consumed, graph, postDom);
                     if (body != null && !StatementUtils.isEmptyBlock(body)) {
@@ -535,6 +537,8 @@ public final class BlockReducer implements ReducerOps {
                                     cond != null ? cond : new VarExpr("true"),
                                     StatementUtils.blockOf(headerBody));
                             StatementUtils.branch(s, ir, loopInfo.header());
+                        } else if (hasConditionUpdate(loopInfo.header(), ir)) {
+                            s = emptyTestLoop(loopInfo, ir);
                         } else {
                             s = translateGroup(group, ir);
                         }
@@ -544,7 +548,10 @@ public final class BlockReducer implements ReducerOps {
                     // 翻译时不包装,以便 stripDuplicatedFinally 可以后续将其吸收到 finally 块中.
                     boolean isHandlerLoop = handlerBlocks.containsAll(group.blocks());
                     s = translateGroup(group, ir);
-                    if (s != null && !StatementUtils.isEmptyBlock(s) && !isHandlerLoop) {
+                    if (!isHandlerLoop && (s == null || StatementUtils.isEmptyBlock(s))
+                            && hasConditionUpdate(loopInfo.header(), ir)) {
+                        s = emptyTestLoop(loopInfo, ir);
+                    } else if (s != null && !StatementUtils.isEmptyBlock(s) && !isHandlerLoop) {
                         s = LoopTranslator.wrapLoopStatement(this, loopInfo, s, extractCondition(group, ir));
                         // 循环正常退出 return 补发(同 translateLoopBodyStructured 路径)
                         Statement followRet = LoopTranslator.loopFollowReturn(
@@ -1090,6 +1097,9 @@ public final class BlockReducer implements ReducerOps {
             List<Statement> stmts = new ArrayList<>();
             stmts.addAll(setupMultiRefArrayVars(allInsns));
             for (IrInstruction insn : allInsns) {
+                if (isSkippedInstruction(insn.id())) {
+                    continue;
+                }
                 // 跳过 CONDITION——它由 extractCondition() 单独提取
                 if (insn.opcode() == IrOpcode.CONDITION) {
                     continue;
@@ -1118,6 +1128,22 @@ public final class BlockReducer implements ReducerOps {
             currentStoresToSkip = prevStoreSkip;
             currentMultiRefArrayVar = prevMultiRefArray;
         }
+    }
+
+    // 空循环体不能吞掉条件的副作用.
+    private boolean hasConditionUpdate(BasicBlock header, LinearIr ir) {
+        return ir.instructionsOf(header).stream()
+                .anyMatch(i -> i.opcode() == IrOpcode.INC && isSkippedInstruction(i.id()));
+    }
+
+    // 自环跳转为继续条件, 跳向循环外的测试为退出条件.
+    private Statement emptyTestLoop(LoopInfo loop, LinearIr ir) {
+        var condition = extractConditionFromHeader(loop.header(), ir);
+        if (!loop.latches().contains(loop.header())) {
+            condition = AstCleanup.negateCond(condition);
+        }
+        return StatementUtils.branch(new LoopStatement(LoopStatement.LoopKind.WHILE,
+                AstCleanup.simplifyCondition(condition), new BlockStatement(List.of())), ir, loop.header());
     }
 
     /** 从组的 CONDITION IR 指令中提取条件表达式 */
