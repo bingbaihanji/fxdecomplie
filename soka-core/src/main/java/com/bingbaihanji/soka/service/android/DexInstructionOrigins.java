@@ -41,9 +41,49 @@ public final class DexInstructionOrigins {
     /** 只接受原始方法签名和实际转换结果都一致的指令, 不以调试行或相邻地址插值. */
     public static Map<Integer, Integer> trace(DexDecompiler.Input input, String owner, String key,
                                                MethodFlow flow, byte[] bytes) throws IOException {
+        return traceWithHandlers(input, owner, key, flow, bytes).offsets();
+    }
+
+    /** JVM 指令的主来源保持唯一, 被合并的 DEX 入口只在取得实际源码行之后展开. */
+    public record Trace(Map<Integer, Integer> offsets, Map<Integer, List<Integer>> aliases) {
+        // 校验失败时不向调用方暴露部分映射.
+        private static final Trace EMPTY = new Trace(Map.of(), Map.of());
+
+        /** 固定当前方法的来源快照. */
+        public Trace {
+            offsets = Map.copyOf(offsets);
+            aliases = Map.copyOf(aliases);
+        }
+
+        /** 只给唯一匹配到一行的处理器入口补充位置, 不复制处理器正文的行号. */
+        public DexDecompiler.SourceMap expand(DexDecompiler.SourceMap source) {
+            if (aliases.isEmpty()) {
+                return source;
+            }
+            var positions = new ArrayList<>(source.positions());
+            var counts = new HashMap<Integer, Integer>();
+            for (var position : source.positions()) {
+                counts.merge(position.offset(), 1, Integer::sum);
+            }
+            for (var position : source.positions()) {
+                var entries = aliases.get(position.offset());
+                if (entries != null && counts.get(position.offset()) == 1) {
+                    for (int offset : entries) {
+                        positions.add(new DexDecompiler.Position(position.owner(), position.method(), offset,
+                                position.row()));
+                    }
+                }
+            }
+            return new DexDecompiler.SourceMap(source.source(), positions);
+        }
+    }
+
+    /** 同一次重放中保留原始异常入口的汇合关系. */
+    public static Trace traceWithHandlers(DexDecompiler.Input input, String owner, String key,
+                                          MethodFlow flow, byte[] bytes) throws IOException {
         if (bytes == null || flow.instructions().isEmpty() || flow.instructions().size() > MAX_INSTRUCTIONS
                 || !key.endsWith(flow.descriptor()) || Thread.currentThread().isInterrupted()) {
-            return Map.of();
+            return Trace.EMPTY;
         }
         var offsets = new ArrayList<Integer>();
         // 直接读取原始字节位置, 不按 ASM 展开后的宽指令, 常量池索引或 switch 对齐估算长度.
@@ -55,7 +95,7 @@ public final class DexInstructionOrigins {
             }
         };
         if (!owner.equals(reader.getClassName())) {
-            return Map.of();
+            return Trace.EMPTY;
         }
         var selector = new ClassVisitor(Opcodes.ASM9) {
             // 参数注解解析依赖原始描述符, 不能使用无描述符的空方法节点.
@@ -76,24 +116,26 @@ public final class DexInstructionOrigins {
         };
         reader.accept(selector, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
         if (offsets.isEmpty()) {
-            return Map.of();
+            return Trace.EMPTY;
         }
         var type = DexDisassembly.readClass(input, owner, m -> key.equals(m.getName() + m.getDesc()));
         if (type.methods == null || type.methods.size() != 1 || type.methods.getFirst().codeNode == null) {
-            return Map.of();
+            return Trace.EMPTY;
         }
+        var groups = DexHandlerOrigins.groups(type.methods.getFirst().codeNode, flow);
         var expressions = new DexExpressionOrigins();
         var replay = replay(type.methods.getFirst(), flow, expressions);
         if (Thread.currentThread().isInterrupted()
                 || !DexReplayVerifier.matches(owner, selector.selected, replay)) {
-            return Map.of();
+            return Trace.EMPTY;
         }
         var positions = new HashMap<Integer, Integer>();
         if (!match(replay, flow, offsets, positions)) {
-            return Map.of();
+            return Trace.EMPTY;
         }
         expressions.addPositions(owner, selector.selected, offsets, positions);
-        return Map.copyOf(positions);
+        var aliases = DexHandlerOrigins.aliases(groups, selector.selected, offsets, positions);
+        return new Trace(positions, aliases);
     }
 
     // 临时行号只作为转换内部的一基指令序号, 不写入工作区的 class 或 DEX.

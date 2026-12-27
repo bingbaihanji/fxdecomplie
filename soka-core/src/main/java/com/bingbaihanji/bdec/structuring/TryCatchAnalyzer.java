@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.structuring;
 
+import com.bingbaihanji.bdec.bytecode.opcode.Opcode;
 import com.bingbaihanji.bdec.cfg.BasicBlock;
 import com.bingbaihanji.bdec.cfg.ControlFlowGraph;
 import com.bingbaihanji.bdec.cfg.ExceptionRange;
@@ -54,7 +55,15 @@ public final class TryCatchAnalyzer {
             // 不过滤此项,LoopAnalyzer 会将自循环异常边误检测为 while(true) 循环,
             // 从而破坏 CFG 结构.
             if (tryBlocks.contains(handler)) {
-                continue;
+                // 只抛异常的同步体可能与清理入口同属一个区间. 只去掉处理器自身及重试尾部.
+                if (range.catchType() != null || handler.startOffset() <= range.startPc()
+                        || handler.instructions().stream().noneMatch(i -> i.opcode() == Opcode.MONITOREXIT.code())) {
+                    continue;
+                }
+                tryBlocks.removeIf(b -> b.startOffset() >= handler.startOffset());
+                if (tryBlocks.isEmpty()) {
+                    continue;
+                }
             }
 
             results.add(new TryCatchInfo(

@@ -319,11 +319,11 @@ public final class DecompilerRunner {
                     var provider = new WorkspaceClassBytecodeProvider(workspace);
                     var input = workspace.dexInput(owner).orElseThrow();
                     byte[] bytes = provider.getClassBytes(owner);
-                    var offsets = DexInstructionOrigins.trace(input, owner, key, flow, bytes);
+                    var trace = DexInstructionOrigins.traceWithHandlers(input, owner, key, flow, bytes);
                     // 查询源码时复用已核验的字节, 匿名类由外层类的依赖解析回调加载.
                     var context = DecompilerContext.of(name -> owner.equals(name) ? bytes : provider.getClassBytes(name),
                             options, null, CommentScope.workspaceHash(workspace));
-                    return BdecDecompiler.sourceMap(path, context, owner, key, offsets);
+                    return BdecDecompiler.sourceMap(path, context, owner, key, trace.offsets()).map(trace::expand);
                 });
             } else if (ClassSourceService.usesDex(workspace, engine)) {
                 var input = workspace.dexInput(path).orElseThrow();

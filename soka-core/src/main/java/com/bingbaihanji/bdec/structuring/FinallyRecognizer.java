@@ -5,8 +5,15 @@ import com.bingbaihanji.bdec.ast.stmt.IfStatement;
 import com.bingbaihanji.bdec.ast.stmt.LoopStatement;
 import com.bingbaihanji.bdec.ast.stmt.Statement;
 import com.bingbaihanji.bdec.ast.stmt.TryStatement;
+import com.bingbaihanji.bdec.bytecode.model.Instruction;
 import com.bingbaihanji.bdec.cfg.BasicBlock;
+import com.bingbaihanji.bdec.cfg.EdgeKind;
+import com.bingbaihanji.bdec.ir.IrInstruction;
+import com.bingbaihanji.bdec.ir.IrOpcode;
+import com.bingbaihanji.bdec.ir.LinearIr;
+import com.bingbaihanji.bdec.ir.Variable;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -32,6 +39,210 @@ import java.util.Set;
  * </pre>
  */
 public final class FinallyRecognizer {
+
+    // 一侧提前返回时后支配点是方法出口, 另一侧跨过重抛处理器的 goto 才是 try 后续代码的入口.
+    static BasicBlock branchFollow(BasicBlock header, BasicBlock left, BasicBlock right, LinearIr ir) {
+        var graph = ir.controlFlowGraph();
+        for (var edge : graph.outgoingOf(header)) {
+            if (edge.kind() != EdgeKind.EXCEPTION || edge.catchType() != null) {
+                continue;
+            }
+            var handler = edge.target();
+            var cleanup = rethrowChain(handler, ir);
+            if (cleanup.isEmpty()) {
+                continue;
+            }
+            for (var branch : List.of(left, right)) {
+                var edges = graph.outgoingOf(branch);
+                if (edges.stream().noneMatch(e -> e.kind() == EdgeKind.EXCEPTION && e.target() == handler)) {
+                    continue;
+                }
+                for (var next : edges) {
+                    if (next.kind() != EdgeKind.FALL_THROUGH || !sameCleanup(next.target(), cleanup)) {
+                        continue;
+                    }
+                    for (var jump : graph.outgoingOf(next.target())) {
+                        if (jump.kind() == EdgeKind.GOTO && jump.target().startOffset() > cleanup.getLast().offset()) {
+                            return jump.target();
+                        }
+                    }
+                }
+            }
+        }
+        return graph.exitBlock();
+    }
+
+    // 自保护异常表可能把保存异常的 astore 单独切成一个块, 只接受唯一的顺序后继.
+    private static List<Instruction> rethrowChain(BasicBlock handler, LinearIr ir) {
+        var instructions = handler.instructions();
+        var body = ir.instructionsOf(handler);
+        if (instructions.size() == 1 && instructions.getFirst().mnemonic().startsWith("astore")) {
+            var edges = ir.controlFlowGraph().outgoingOf(handler).stream()
+                    .filter(e -> e.kind() != EdgeKind.EXCEPTION).toList();
+            if (edges.size() != 1 || edges.getFirst().kind() != EdgeKind.FALL_THROUGH) {
+                return List.of();
+            }
+            var next = edges.getFirst().target();
+            instructions = new ArrayList<>(instructions);
+            instructions.addAll(next.instructions());
+            body = new ArrayList<>(body);
+            body.addAll(ir.instructionsOf(next));
+        }
+        return TryRegionAnalyzer.handlerRethrowsCatchVar(body) ? instructions : List.of();
+    }
+
+    // javac 正常路径以 goto 跳过异常路径的 astore / 清理 / aload / athrow. 中间指令逐条核对操作数.
+    private static boolean sameCleanup(BasicBlock copy, List<Instruction> exceptional) {
+        var normal = copy.instructions();
+        if (normal.size() < 2 || normal.size() + 2 != exceptional.size()
+                || !normal.getLast().mnemonic().startsWith("goto")
+                || copy.startOffset() >= exceptional.getFirst().offset()
+                || !exceptional.getFirst().mnemonic().startsWith("astore")
+                || !exceptional.get(exceptional.size() - 2).mnemonic().startsWith("aload")
+                || !exceptional.getLast().mnemonic().equals("athrow")) {
+            return false;
+        }
+        for (int i = 0; i < normal.size() - 1; i++) {
+            var a = normal.get(i);
+            var b = exceptional.get(i + 1);
+            if (a.opcode() != b.opcode() || !a.rawOperands().equals(b.rawOperands())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 识别拆分保护区中共享的单调用清理链. 正常和 catch 返回前的副本可能使用不同的暂存槽.
+    static void foldExitCopies(TryCatchInfo info, LinearIr ir, List<IrInstruction> handler,
+                               TryStatement result, List<Statement> out, List<Integer> indices) {
+        var cleanup = StatementUtils.collectStatements(result.finallyBody());
+        var calls = handler.stream().filter(i -> i.opcode() == IrOpcode.INVOKE).toList();
+        if (cleanup.size() != 1 || calls.size() != 1 || info.tryBlocks().size() < 2) {
+            return;
+        }
+        var call = calls.getFirst();
+        if (call.operands().size() != 1 || !(call.operands().getFirst() instanceof Variable saved)
+                || cleanup.getFirst().origins().stream().noneMatch(o -> o.offset() == call.sourceOffset())) {
+            return;
+        }
+        // 同一方法内核对真实调用操作码和常量池引用, 不按方法名或整块操作码序列猜测.
+        Map<Integer, Instruction> code = new HashMap<>();
+        for (var instruction : ir.method().instructions()) {
+            code.put(instruction.offset(), instruction);
+        }
+        var original = code.get(call.sourceOffset());
+        if (original == null || original.rawOperands().isEmpty()) {
+            return;
+        }
+        var chain = rethrowChain(info.handlerBlock(), ir);
+        List<int[]> copies = new ArrayList<>();
+        var origins = new ArrayList<>(cleanup.getFirst().origins());
+        for (var block : ir.controlFlowGraph().blocks()) {
+            // tryBlocks 可能还包含人为扩展的末尾返回块, 实际受保护范围以异常边为准.
+            if (block == info.handlerBlock() || ir.controlFlowGraph().outgoingOf(block).stream()
+                    .anyMatch(e -> e.kind() == EdgeKind.EXCEPTION && e.target() == info.handlerBlock())) {
+                continue;
+            }
+            var body = ir.instructionsOf(block).stream().filter(i -> i.opcode() != IrOpcode.LOAD).toList();
+            boolean jumpCopy = body.size() == 1 && sameCleanup(block, chain);
+            boolean returnCopy = (body.size() == 2 || body.size() == 3 && body.get(1).opcode() == IrOpcode.CONST)
+                    && body.getLast().opcode() == IrOpcode.RETURN;
+            if (!jumpCopy && !returnCopy) {
+                continue;
+            }
+            var invoke = body.getFirst();
+            var candidate = code.get(invoke.sourceOffset());
+            if (invoke.opcode() != IrOpcode.INVOKE || candidate == null || candidate.opcode() != original.opcode()
+                    || !candidate.rawOperands().equals(original.rawOperands()) || invoke.operands().size() != 1
+                    || !(invoke.operands().getFirst() instanceof Variable argument)
+                    || !matchesExit(block, info, ir, saved, argument)) {
+                continue;
+            }
+            copies.add(new int[]{invoke.sourceOffset(), invoke.sourceOffset()});
+            origins.addAll(StatementUtils.origins(ir, invoke.sourceOffset()));
+        }
+        if (!copies.isEmpty()) {
+            // 保留各自 return 和原始地址, 只把已验证的重复调用收敛到 finally 行.
+            cleanup.getFirst().setOrigins(origins);
+            for (int i = out.size() - 1; i >= 0; i--) {
+                var stripped = AstCleanup.stripByOffsetRanges(out.get(i), copies);
+                if (stripped == null) {
+                    out.remove(i);
+                    indices.remove(i);
+                } else {
+                    out.set(i, stripped);
+                }
+            }
+        }
+    }
+
+    // 所有进入清理副本的路径必须来自该保护区, 中途不能有调用或覆盖锁定的参数槽.
+    private static boolean matchesExit(BasicBlock exit, TryCatchInfo info, LinearIr ir,
+                                       Variable saved, Variable argument) {
+        var cfg = ir.controlFlowGraph();
+        var pending = new ArrayDeque<BasicBlock>();
+        Set<BasicBlock> seen = new HashSet<>();
+        pending.add(exit);
+        boolean reached = false;
+        while (!pending.isEmpty()) {
+            var current = pending.remove();
+            if (!seen.add(current)) {
+                continue;
+            }
+            if (cfg.incomingOf(current).isEmpty()) {
+                return false;
+            }
+            for (var edge : cfg.incomingOf(current)) {
+                var before = edge.source();
+                if (edge.kind() == EdgeKind.EXCEPTION || before == cfg.entryBlock()) {
+                    return false;
+                }
+                if (info.tryBlocks().contains(before)) {
+                    if (!sameArgument(before, ir, saved, argument)) {
+                        return false;
+                    }
+                    reached = true;
+                    continue;
+                }
+                for (var insn : ir.instructionsOf(before)) {
+                    if (insn.opcode() == IrOpcode.LOAD || insn.opcode() == IrOpcode.CONDITION
+                            || insn.opcode() == IrOpcode.CONST) {
+                        continue;
+                    }
+                    if (insn.opcode() != IrOpcode.STORE || !(insn.operands().getFirst() instanceof Variable v)
+                            || v.slot() == argument.slot() || v.slot() == saved.slot()) {
+                        return false;
+                    }
+                }
+                pending.add(before);
+            }
+        }
+        return reached;
+    }
+
+    // 接受同一变量或进入保护区前明确的 saved = argument, 不能仅凭类型相同合并.
+    private static boolean sameArgument(BasicBlock block, LinearIr ir, Variable saved, Variable argument) {
+        if (saved.equals(argument)) {
+            return true;
+        }
+        for (var insn : ir.instructionsOf(block)) {
+            if (insn.opcode() == IrOpcode.STORE && insn.operands().getFirst() instanceof Variable v
+                    && (v.slot() == saved.slot() || v.slot() == argument.slot())) {
+                return false;
+            }
+        }
+        var incoming = ir.controlFlowGraph().incomingOf(block);
+        if (incoming.size() != 1 || incoming.getFirst().kind() != EdgeKind.FALL_THROUGH) {
+            return false;
+        }
+        for (var insn : ir.instructionsOf(incoming.getFirst().source()).reversed()) {
+            if (insn.opcode() == IrOpcode.STORE && insn.operands().getFirst() instanceof Variable v
+                    && v.slot() == saved.slot()) {
+                return insn.operands().getLast().equals(argument);
+            }
+        }
+        return false;
+    }
 
     /**
      * 合并共享同一处理器的相邻 try-catch-finally 块.

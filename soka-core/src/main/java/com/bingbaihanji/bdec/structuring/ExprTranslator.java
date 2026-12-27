@@ -24,6 +24,7 @@ import com.bingbaihanji.bdec.ir.IrInstruction;
 import com.bingbaihanji.bdec.ir.IrOpcode;
 import com.bingbaihanji.bdec.ir.Value;
 import com.bingbaihanji.bdec.ir.Variable;
+import com.bingbaihanji.bdec.semantic.SemanticTag;
 import com.bingbaihanji.bdec.type.JavaType;
 import com.bingbaihanji.bdec.type.TypeKind;
 
@@ -60,9 +61,9 @@ public final class ExprTranslator {
      */
     public Statement translateStmt(IrInstruction insn) {
         return switch (insn.opcode()) {
-            // MONITOR_ENTER/EXIT 由 SynchronizedRecognizer → SynchronizedStatement 处理.
-            // 如果在此处出现未处理的实例,跳过它们而非生成非法语法.
-            case MONITOR_ENTER, MONITOR_EXIT -> null;
+            // 入口仅占位, 归约完分支后由保护区统一填充同步体.
+            case MONITOR_ENTER -> SynchronizedTranslator.header(ops, insn);
+            case MONITOR_EXIT -> null;
             case RETURN -> {
                 if (insn.operands().isEmpty()) {
                     // 静态初始化器(<clinit>)不应输出 "return;" ——
@@ -105,6 +106,10 @@ public final class ExprTranslator {
                 yield new ThrowStatement(thrown);
             }
             case STORE -> {
+                // 只剥离已配对的锁副本和释放处理器的异常槽, 不按 varN 名称删除业务变量.
+                if (insn.hasTag(SemanticTag.SYNCHRONIZED_BLOCK)) {
+                    yield null;
+                }
                 // 合成异常占位符(slot < 0):handler 入口由 JVM 隐式压栈的
                 // 异常对象. catch 子句的变量已由 catch 声明绑定,
                 // 此 STORE 不产生语句.
@@ -140,6 +145,10 @@ public final class ExprTranslator {
                         // 通配符不能作声明类型(? extends V x 非法)→ 用边界(V),
                         // 值本身经下方 applyGenericDeclCast 强转.
                         declType = ExprCleanup.wildcardBound(declType);
+                        if (rhs instanceof LitExpr literal && literal.value() == null && v.genericType() == null
+                                && "java/lang/Object".equals(declType.internalName()) && v.name().startsWith("var")) {
+                            declType = spillType(v, declType);
+                        }
                         if (declType.kind() == TypeKind.INT
                                 && (ExprCleanup.isBooleanExpression(rhs)
                                 || ops.isVarInBooleanContext(v))) {
@@ -171,6 +180,29 @@ public final class ExprTranslator {
                 yield e != null ? new ExpressionStatement(e) : null;
             }
         };
+    }
+
+    // 无调试表的异常路径会先把引用槽清零. 后续赋值均为同一引用类型时恢复该类型.
+    private JavaType spillType(Variable variable, JavaType fallback) {
+        JavaType found = null;
+        for (var insn : ops.currentIr().instructions()) {
+            if (insn.opcode() != IrOpcode.STORE || insn.operands().size() != 2
+                    || !(insn.operands().getFirst() instanceof Variable target)
+                    || target.slot() != variable.slot() || !target.name().equals(variable.name())) {
+                continue;
+            }
+            Value source = insn.operands().getLast();
+            if (source instanceof InstructionRef ref && ref.instruction().opcode() == IrOpcode.CONST
+                    && ref.instruction().operands().getFirst() instanceof ConstantValue cv && cv.value() == null) {
+                continue;
+            }
+            if (source.type() == null || source.type().kind() != TypeKind.CLASS
+                    || found != null && !found.equals(source.type())) {
+                return fallback;
+            }
+            found = source.type();
+        }
+        return found != null ? found : fallback;
     }
 
     /** 是否为 Number/包装类拆箱方法名. */
@@ -241,7 +273,8 @@ public final class ExprTranslator {
                 // 三元分支的 0/1 字面量须转布尔(否则 boolean = cond ? 0 : 1 编译失败).
                 if (target instanceof Variable tv) {
                     JavaType lt = tv.genericType() != null ? tv.genericType() : tv.type();
-                    if (lt != null && lt.kind() == TypeKind.BOOLEAN) {
+                    if (lt != null && (lt.kind() == TypeKind.BOOLEAN
+                                || lt.kind() == TypeKind.INT && ops.isVarInBooleanContext(tv))) {
                         rhs = ExprCleanup.coerceBooleanLiterals(rhs);
                     }
                 }
@@ -633,13 +666,9 @@ public final class ExprTranslator {
                             }
                         }
                         int ctorParamIdx = 0;
-                        for (int i = 0; i < init.operands().size(); i++) {
+                        // 第一个操作数是接收者, 可能为 NEW 本身或其暂存变量.
+                        for (int i = 1; i < init.operands().size(); i++) {
                             Value op = init.operands().get(i);
-                            // 跳过自引用(接收者 = 此 NEW 指令)
-                            if (op instanceof InstructionRef ref
-                                    && ref.instruction().id() == insn.id()) {
-                                continue;
-                            }
                             Expression arg = ops.valueToExpr(op);
                             if (ctorBoolIdx.contains(ctorParamIdx)) {
                                 arg = ExprCleanup.coerceBooleanLiterals(arg);

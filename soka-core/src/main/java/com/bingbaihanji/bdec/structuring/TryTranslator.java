@@ -6,7 +6,6 @@ import com.bingbaihanji.bdec.ast.stmt.BlockStatement;
 import com.bingbaihanji.bdec.ast.stmt.ExpressionStatement;
 import com.bingbaihanji.bdec.ast.stmt.VariableDeclaration;
 import com.bingbaihanji.bdec.ast.stmt.Statement;
-import com.bingbaihanji.bdec.ast.stmt.SynchronizedStatement;
 import com.bingbaihanji.bdec.ast.stmt.ThrowStatement;
 import com.bingbaihanji.bdec.ast.stmt.TryStatement;
 import com.bingbaihanji.bdec.bytecode.opcode.Opcode;
@@ -34,8 +33,7 @@ import java.util.Set;
  * <p>包含:try 区域包装({@link #wrapTryStatements} 按组区间映射语句区间,
  * 分支体内 try 区域收集 {@link #collectBranchTryAnns}),finally 合并
  * ({@link #buildTryCatch} 剥离重复 finally 体),synchronized 块保护
- * ({@link #wrapSynchronized}/{@link #collectSyncBody} 与 {@link #isSynchronizedHandler}
- * 识别).依赖归约状态的能力(组翻译,处理器指令翻译)通过 {@link ReducerOps}
+ * 由 {@link SynchronizedTranslator} 根据已配对的处理器包装.依赖归约状态的能力(组翻译,处理器指令翻译)通过 {@link ReducerOps}
  * 回调 {@link BlockReducer},本类保持无状态.</p>
  */
 public final class TryTranslator {
@@ -112,6 +110,9 @@ public final class TryTranslator {
 
         // 对每个 try-catch 注解,找出所有基本块均在 try 范围内的连续组
         for (TryCatchInfo tci : mergedTcis) {
+            if (SynchronizedTranslator.wrap(tci, ir, groups, out, outGroupIdx)) {
+                continue;
+            }
             List<IrInstruction> handlerInsns = TryRegionAnalyzer.handlerInstructions(tci, ir);
 
             // 跳过去糖化产生的内部机制处理器(try-with-resources 的
@@ -228,63 +229,37 @@ public final class TryTranslator {
             }
 
             if (!tryBodyStmts.isEmpty()) {
-                Statement previewBody = StatementUtils.blockOf(tryBodyStmts);
-
-                // 跳过 synchronized 块的 try-catch 包装——
-                // 异常处理器是 JVM 伪影(monitorexit 重试),
-                // 而非真正的 Java 源码 catch/finally.
-                if (AstCleanup.containsSynchronizedStatement(previewBody)) {
-                    continue;
-                }
-
                 // 跳过 MatchException 模式匹配处理器的 try-catch 包装.
                 if (isMatchExceptionHandler(tci, ir)) {
                     continue;
                 }
 
-                // 检测 synchronized 块模式:try 体包含 MONITOR_ENTER,
-                // 处理器执行 MONITOR_EXIT + THROW.
-                // 直接生成 SynchronizedStatement 而非 try-finally.
-                if (SynchronizedTranslator.isSynchronizedHandler(tci, ir)) {
-                    String monObj = SynchronizedTranslator.extractMonitorObject(tci, ir);
-                    SynchronizedStatement syncStmt = new SynchronizedStatement(
-                            new VarExpr(monObj), previewBody);
-                    // 从方法体中剥离 synchronized 前导代码(DUP/ASTORE)
-                    syncStmt = AstCleanup.stripSyncPreamble(syncStmt);
-                    int firstGi = outGroupIdx.get(firstStmt);
-                    out.set(firstStmt, syncStmt);
-                    outGroupIdx.set(firstStmt, firstGi);
-                    for (int i = lastStmt; i > firstStmt; i--) {
-                        if (i < out.size()) {
-                            out.remove(i);
-                            outGroupIdx.remove(i);
-                        }
-                    }
-                } else {
-                    // try 内首次声明、try 外仍被读取的变量(如
-                    // CliArgs cli; try { cli = parse(); } catch ...; use(cli);)
-                    // 必须在 try 前声明一次,并将 try 内声明降为赋值.
-                    List<Statement> hoistedDecls =
-                            hoistTryDeclarations(tci, exitBlocks, tryBodyStmts, ir);
-                    Statement tryBody = StatementUtils.blockOf(tryBodyStmts);
-                    Statement built = buildTryCatch(ops, tci, tryBody, ir, exitBlocks);
+                // try 内首次声明、try 外仍被读取的变量(如
+                // CliArgs cli; try { cli = parse(); } catch ...; use(cli);)
+                // 必须在 try 前声明一次,并将 try 内声明降为赋值.
+                List<Statement> hoistedDecls =
+                        hoistTryDeclarations(tci, exitBlocks, tryBodyStmts, ir);
+                Statement tryBody = StatementUtils.blockOf(tryBodyStmts);
+                TryStatement built = buildTryCatch(ops, tci, tryBody, ir, exitBlocks);
 
-                    int firstGi = outGroupIdx.get(firstStmt);
-                    int tryIdx = firstStmt + hoistedDecls.size();
-                    for (int k = 0; k < hoistedDecls.size(); k++) {
-                        out.add(firstStmt + k, hoistedDecls.get(k));
-                        outGroupIdx.add(firstStmt + k, firstGi);
+                int firstGi = outGroupIdx.get(firstStmt);
+                int tryIdx = firstStmt + hoistedDecls.size();
+                for (int k = 0; k < hoistedDecls.size(); k++) {
+                    out.add(firstStmt + k, hoistedDecls.get(k));
+                    outGroupIdx.add(firstStmt + k, firstGi);
+                }
+                out.set(tryIdx, built);
+                outGroupIdx.set(tryIdx, firstGi);
+                // 移除已被吸收的语句
+                int shiftedLast = lastStmt + hoistedDecls.size();
+                for (int i = shiftedLast; i > tryIdx; i--) {
+                    if (i < out.size()) {
+                        out.remove(i);
+                        outGroupIdx.remove(i);
                     }
-                    out.set(tryIdx, built);
-                    outGroupIdx.set(tryIdx, firstGi);
-                    // 移除已被吸收的语句
-                    int shiftedLast = lastStmt + hoistedDecls.size();
-                    for (int i = shiftedLast; i > tryIdx; i--) {
-                        if (i < out.size()) {
-                            out.remove(i);
-                            outGroupIdx.remove(i);
-                        }
-                    }
+                }
+                if (isFinally) {
+                    FinallyRecognizer.foldExitCopies(tci, ir, handlerInsns, built, out, outGroupIdx);
                 }
             }
         }
@@ -709,11 +684,11 @@ public final class TryTranslator {
                 Statement stripped = AstCleanup.stripByOffsetRanges(tryBody, copyRanges);
                 tryBody = stripped != null ? stripped : new BlockStatement(List.of());
             }
-            // 从 try 体中剥离重复的 finally 体语句.
-            // 字节码会重复 finally 代码:一次在正常退出路径中
-            //(被分组到 try 体中),一次在处理器中.
-            // 我们希望 finally 代码仅出现在 finally 块中.
-            tryBody = AstCleanup.stripDuplicatedFinally(tryBody, finallyBody);
+            // 已按偏移剥离单次清理调用后, 不能再删除用户在保护区中主动执行的同名调用.
+            if (copyRanges.isEmpty() || StatementUtils.collectStatements(finallyBody).size() != 1
+                    || handlerInsns.stream().filter(insn -> insn.opcode() == IrOpcode.INVOKE).count() != 1) {
+                tryBody = AstCleanup.stripDuplicatedFinally(tryBody, finallyBody);
+            }
             // 若 try 体被完全剥离(所有语句都与 finally 重复),
             // 使用空块而非 null——null 会在 AST 重写阶段引发 NPE.
             if (tryBody == null) {

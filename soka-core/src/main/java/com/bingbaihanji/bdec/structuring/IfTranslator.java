@@ -123,7 +123,9 @@ public final class IfTranslator {
         boolean isVoidRet = ir.method().returnType() != null
                 && ir.method().returnType().kind() == TypeKind.VOID;
 
-        if (thenHasReturn != elseHasReturn) {
+        // 一侧提前返回, 另一侧跳到 finally 之后时, 不能为后者合成 return null.
+        if (thenHasReturn != elseHasReturn && (ifInfo.follow() == graph.exitBlock()
+                || isTailReturnPhi(ifInfo.follow(), ir))) {
             if (thenHasReturn) {
                 thenBody = ReturnNormalizer.stripOrphanExprs(thenBody);
                 if (elseBody != null) {
@@ -399,6 +401,10 @@ public final class IfTranslator {
                 follow = falseTarget;
             }
 
+            if (follow == graph.exitBlock()) {
+                follow = FinallyRecognizer.branchFollow(b, trueTarget, falseTarget, ir);
+            }
+
             // 若某一后继即为 follow,则是 if-then(无 else)
             // 若两个后继均不是 follow,则两个分支最终都到达 follow → if-else
             Set<BasicBlock> thenBlocks, elseBlocks;
@@ -598,21 +604,6 @@ public final class IfTranslator {
                     ops.popDeclaredScope();
                 }
             }
-        }
-        // synchronized 块:MONITOR_ENTER 带 SYNCHRONIZED_BLOCK 标记的组
-        // 直接包装为 SynchronizedStatement(分支体内的 sync 同样处理).
-        // sync 体通常位于后继组中(monitorenter 与 monitorexit 之间).
-        if (SynchronizedTranslator.groupHasSynchronizedAnnotation(group, ir)) {
-            Statement st = ops.translateGroup(group, ir);
-            Statement syncBody = SynchronizedTranslator.collectSyncBody(ops, group, allGroups, consumed, ir, graph);
-            List<Statement> full = new ArrayList<>();
-            if (st != null) {
-                full.add(st);
-            }
-            if (syncBody != null) {
-                full.add(syncBody);
-            }
-            return SynchronizedTranslator.wrapSynchronized(StatementUtils.blockOf(full), group, ir);
         }
         // 尝试检测此组是否为嵌套 if-header——复用统一的 translateIf 逻辑,
         // 避免两套实现漂移(三元折叠/条件赋值折叠/声明提升只在一处维护).

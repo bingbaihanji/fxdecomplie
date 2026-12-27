@@ -191,6 +191,14 @@ public final class TryRegionAnalyzer {
                 }
             }
         }
+        // 无调试表时若处理器引用了入口变量, 声明必须与 IR 中的实际引用同名.
+        if (fallbackVar != null) {
+            for (var insn : handlerInsns) {
+                if (insn.opcode() != IrOpcode.STORE && insn.operands().contains(fallbackVar)) {
+                    return fallbackVar.name();
+                }
+            }
+        }
         // 无 LVT 时按异常变量槽位区分嵌套 catch(外层槽位1→e,
         // 内层槽位≥2→e{slot}),避免多层嵌套 catch 同名冲突.
         if (fallbackVar != null && fallbackVar.slot() > 1) {

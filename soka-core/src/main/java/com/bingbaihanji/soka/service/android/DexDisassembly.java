@@ -189,6 +189,11 @@ public final class DexDisassembly {
                 transfers.put(i, List.of());
             }
         }
+        return new MethodFlow(descriptor, instructions, transfers, handlers(code, labels));
+    }
+
+    // 构图和来源校验共用相同的保护区边界和异常类型表示.
+    static List<Handler> handlers(DexCodeNode code, Map<DexLabel, Integer> labels) {
         var handlers = new ArrayList<Handler>();
         if (code.tryStmts != null) {
             for (var region : code.tryStmts) {
@@ -199,7 +204,7 @@ public final class DexDisassembly {
                 }
             }
         }
-        return new MethodFlow(descriptor, instructions, transfers, handlers);
+        return handlers;
     }
 
     // 缺失的跳转标签不能退化为顺序执行或指向方法入口.

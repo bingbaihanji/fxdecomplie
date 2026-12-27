@@ -49,7 +49,8 @@ final class VariableFactory {
         LocalVariableEntry lvtEntry = lookupVarEntry(method, slot, offset);
         LocalVariableEntry typeEntry = lookupTypeEntry(method, slot, offset);
         JavaType declType = lookupDeclaredType(typeEntry, type);
-        Variable v = new Variable(slot, maxVersion + 1, declType, isParam, slot);
+        // 无调试表时参数名为 paramN, 覆写槽生成的是另一个 varN. 不能把新局部变量当作已声明的参数.
+        Variable v = new Variable(slot, maxVersion + 1, declType, isParam && lvtEntry != null, slot);
         // 向前传播局部变量表名称以便新版本保留原始参数名.
         // 但是跳过实例方法中的槽位0:'this'仅版本0有效;
         // 对槽位0的写入是一个重用该槽位的不同变量.

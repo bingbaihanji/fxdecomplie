@@ -4,6 +4,7 @@ import com.bingbaihanji.bdec.ir.InstructionRef;
 import com.bingbaihanji.bdec.ir.IrInstruction;
 import com.bingbaihanji.bdec.ir.IrOpcode;
 import com.bingbaihanji.bdec.ir.LinearIr;
+import com.bingbaihanji.bdec.ir.Variable;
 import com.bingbaihanji.bdec.semantic.SemanticTag;
 
 import java.util.ArrayList;
@@ -47,7 +48,15 @@ final class ConstructionMerger {
         // 合并所有 CONSTRUCTOR_DELEGATION INVOKE(非 this/super)到其对应的 NEW 指令中
         Map<Integer, List<IrInstruction>> newToInit = new HashMap<>();
         Set<Integer> initToSkip = new HashSet<>();
+        // 转换器可能将未初始化对象暂存在局部槽后再跨保护区调用无参构造器.
+        Map<Variable, IrInstruction> allocations = new HashMap<>();
         for (IrInstruction insn : allInsns) {
+            if (insn.opcode() == IrOpcode.STORE && insn.operands().size() == 2
+                    && insn.operands().getFirst() instanceof Variable target
+                    && insn.operands().getLast() instanceof InstructionRef ref
+                    && ref.instruction().opcode() == IrOpcode.NEW) {
+                allocations.put(target, ref.instruction());
+            }
             if (insn.opcode() == IrOpcode.INVOKE
                     && insn.hasTag(SemanticTag.CONSTRUCTOR_DELEGATION)
                     && !insn.hasTag(SemanticTag.THIS_CONSTRUCTOR)
@@ -57,10 +66,46 @@ final class ConstructionMerger {
                         && ref.instruction().opcode() == IrOpcode.NEW) {
                     newToInit.computeIfAbsent(ref.instruction().id(), k -> new ArrayList<>()).add(insn);
                     initToSkip.add(insn.id());
+                } else if (insn.operands().size() == 1 && insn.operands().getFirst() instanceof Variable receiver) {
+                    var allocation = allocations.get(receiver);
+                    if (allocation != null && onlyCopiesBetween(allocation, insn, ir)) {
+                        newToInit.computeIfAbsent(allocation.id(), k -> new ArrayList<>()).add(insn);
+                        initToSkip.add(insn.id());
+                    }
                 }
             }
         }
         return new MergeResult(newToInit, initToSkip);
+    }
+
+    // 不将构造移过其他调用或控制流分支.
+    private static boolean onlyCopiesBetween(IrInstruction allocation, IrInstruction init, LinearIr ir) {
+        if (allocation.sourceOffset() >= init.sourceOffset()) {
+            return false;
+        }
+        // 保护区可以拆分, 但处理器的类型, 目标和匹配次序必须保持一致.
+        record Handler(String type, com.bingbaihanji.bdec.cfg.BasicBlock target) { }
+        var allocationHandlers = new ArrayList<Handler>();
+        var initHandlers = new ArrayList<Handler>();
+        for (var range : ir.controlFlowGraph().exceptionRanges()) {
+            var handler = new Handler(range.catchType(), range.handlerBlock());
+            if (allocation.sourceOffset() >= range.startPc() && allocation.sourceOffset() < range.endPc()) {
+                allocationHandlers.add(handler);
+            }
+            if (init.sourceOffset() >= range.startPc() && init.sourceOffset() < range.endPc()) {
+                initHandlers.add(handler);
+            }
+        }
+        if (!allocationHandlers.equals(initHandlers)) {
+            return false;
+        }
+        for (var insn : ir.method().instructions()) {
+            if (insn.offset() > allocation.sourceOffset() && insn.offset() < init.sourceOffset()
+                    && !insn.mnemonic().startsWith("aload") && !insn.mnemonic().startsWith("astore")) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** 合并结果:NEW 指令 ID → 对应 {@code <init>} 调用列表,及需跳过的 INVOKE ID. */

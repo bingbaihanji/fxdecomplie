@@ -27,6 +27,9 @@ public record SemanticAnnotation(
     /** synchronized 块的监视器对象变量名(String 类型) */
     public static final String KEY_MONITOR_OBJECT = "monitorObject";
 
+    /** 已验证的同步释放链对应的 monitorenter 指令偏移. */
+    public static final String KEY_MONITOR_ENTER = "monitorEnter";
+
     /** 消除前的原始方法名(String 类型) */
     public static final String KEY_ORIGINAL_METHOD = "originalMethod";
 

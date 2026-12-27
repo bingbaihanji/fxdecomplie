@@ -563,26 +563,6 @@ public final class BlockReducer implements ReducerOps {
                 s = SwitchTranslator.buildSwitch(this, switchInfo, group, ir, groups, consumed, graph);
                 applyGroupOffset(s, group);
             }
-            // synchronized:优先级高于 try-catch.
-            // synchronized 块的异常处理器(monitorexit + athrow)是 JVM 实现细节——
-            // 必须在输出中隐藏.
-            else if (SynchronizedTranslator.groupHasSynchronizedAnnotation(group, ir)) {
-                Statement st = translateGroup(group, ir);
-                Statement syncBody = SynchronizedTranslator.collectSyncBody(this, group, groups, consumed, ir, graph);
-                List<Statement> full = new ArrayList<>();
-                if (st != null) {
-                    full.add(st);
-                }
-                if (syncBody != null) {
-                    full.add(syncBody);
-                }
-                s = SynchronizedTranslator.wrapSynchronized(StatementUtils.blockOf(full), group, ir);
-            }
-            // synchronized 处理器块(monitorexit + throw)是 JVM 伪影,
-            // 不应出现在输出中.
-            else if (SynchronizedTranslator.isSyncHandlerGroup(group, ir)) {
-                continue;
-            }
             // 普通顺序块
             else {
                 s = translateGroup(group, ir);
@@ -681,9 +661,6 @@ public final class BlockReducer implements ReducerOps {
         root = TryTranslator.wrapTryCatchBlocks(this, root, stmtGroupIdx, groups, tryCatchAnns, ir);
         // 后处理:移除泄漏到 try-catch 外部的重复 catch 体语句
         root = AstCleanup.stripLeakedCatchStmts(root);
-        // 后处理:剥离 synchronized 前导变量(DUP/ASTORE 伪影,
-        // 这些是 SynchronizedStatement 之前设置监视器对象的代码)
-        root = AstCleanup.stripSyncPreambles(root);
         // 后处理:展开顶层 BlockStatement 容器(BlockReducer 用 BlockStatement
         // 作为语句列表容器而非源码块作用域),避免组内局部变量因多余花括号
         // 对外层不可见(引用未声明变量/重复声明).
@@ -1282,11 +1259,6 @@ public final class BlockReducer implements ReducerOps {
                 }
             }
         }
-
-        // 检查任意指令是否有 synchronized 块注解
-        boolean isSynchronized = allInsns.stream().anyMatch(
-                i -> i.hasTag(com.bingbaihanji.bdec.semantic.SemanticTag.SYNCHRONIZED_BLOCK)
-                        && i.opcode() == IrOpcode.MONITOR_ENTER);
 
         // 预扫描:为多次引用的 NEW_ARRAY 创建临时变量并生成声明语句.
         Map<Integer, String> prevMultiRefArray = currentMultiRefArrayVar;
