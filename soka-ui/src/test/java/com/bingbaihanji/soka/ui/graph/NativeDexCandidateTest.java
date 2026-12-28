@@ -40,6 +40,36 @@ class NativeDexCandidateTest {
         }
     }
 
+    /** 保护表须由宿主独立解码器复核, 捕获入口不能冒充精确行. */
+    @Test
+    void crossCheckFastPathAndSharedCatch() throws Exception {
+        String owner = "TryBeforeLoop";
+        String name = "getPreferredSampleRate";
+        String descriptor = "(Ljava/lang/String;[III)I";
+        String key = name + descriptor;
+        for (String mode : List.of("debug", "release")) {
+            var bytes = read(owner, mode);
+            var flow = CfgAnalyzer.dexMethod(bytes, owner, name, descriptor);
+            var preview = BdecDecompiler.preview(bytes, owner, name, flow).orElseThrow();
+            var fragment = DexFrontend.decompile(bytes, owner, key).orElseThrow();
+            assertEquals(2, flow.handlers().size(), mode);
+            verifyRows(flow, owner, key, fragment.source(), fragment.lines(), fragment.structural(), preview);
+            var invalid = new MethodFlow(flow.descriptor(), flow.instructions(), flow.transfers(), List.of());
+            assertTrue(BdecDecompiler.preview(bytes, owner, name, invalid).isEmpty(), mode);
+        }
+    }
+
+    /** 静态初值和泛型字段声明不能改变方法位置或擦除查找键. */
+    @Test
+    void crossCheckEncodedStaticsAndFieldCalls() throws Exception {
+        for (String mode : List.of("debug", "release")) {
+            verifyCandidate("EncodedStatics", mode, Set.of("<init>()V", "<clinit>()V"));
+            verifyCandidate("FieldCalls", mode, Set.of("<init>()V",
+                    "choose(LFieldSource;Ljava/lang/Integer;)Ljava/lang/Integer;",
+                    "find(Ljava/lang/String;)[I", "save(Ljava/lang/String;[I)V", "items()Ljava/util/Iterator;"));
+        }
+    }
+
     /** 静态读写逐条保留位置, 数组载荷和不可达的对齐字不进入 CFG. */
     @Test
     void crossCheckStaticInitializationAndPayloads() throws Exception {

@@ -107,27 +107,40 @@ final class DexWorkspace {
     /** 签名中的类变量属于真实声明类, 不一定属于调用指令中的符号所有者. */
     record GenericTarget(String owner, String signature) {}
 
-    // 只接受工作区中唯一的普通类, 不借用外部库或接口的擦除声明推断类型参数.
+    // 只沿唯一父类或单一父接口投影, 不猜测多接口继承的类型绑定.
     private DexHierarchy.Node genericClass(String owner) {
         require(definition(owner).isPresent());
         var type = node(owner).orElseThrow(IllegalArgumentException::new);
-        require((type.flags() & ~(Modifier.PUBLIC | Modifier.FINAL)) == 0 && type.interfaces().isEmpty()
-                && type.parent() != null && !owner.equals(type.parent()));
+        if (Modifier.isInterface(type.flags())) {
+            require((type.flags() & ~(Modifier.PUBLIC | Modifier.INTERFACE | Modifier.ABSTRACT)) == 0
+                    && Modifier.isAbstract(type.flags()) && type.interfaces().size() <= 1
+                    && "java/lang/Object".equals(type.parent()));
+        } else {
+            require((type.flags() & ~(Modifier.PUBLIC | Modifier.FINAL)) == 0 && type.interfaces().isEmpty()
+                    && type.parent() != null && !owner.equals(type.parent()));
+        }
         return type;
     }
 
     // 校验 class_def 的直接父边, 由调用方将该边与类签名中的父类型逐层对照.
     String genericParent(String owner) {
         try {
-            String parent = genericClass(owner).parent();
+            var type = genericClass(owner);
+            String parent = type.interfaces().isEmpty() ? type.parent() : type.interfaces().getFirst();
             if (!"java/lang/Object".equals(parent)) {
                 int flags = genericClass(parent).flags();
-                require(!Modifier.isFinal(flags) && DexHierarchy.visibleType(parent, owner, flags));
+                require(!Modifier.isFinal(flags) && Modifier.isInterface(flags) == Modifier.isInterface(type.flags())
+                        && DexHierarchy.visibleType(parent, owner, flags));
             }
             return parent;
         } catch (IndexOutOfBoundsException | java.nio.BufferUnderflowException invalid) {
             throw new IllegalArgumentException(invalid);
         }
+    }
+
+    // 接口签名在父接口之前必须有显式 Object 超类.
+    boolean genericInterface(String owner) {
+        return Modifier.isInterface(genericClass(owner).flags());
     }
 
     // 无类签名时沿用非泛型读取路径, 仅对实际存在的 Signature 核准类种类.
@@ -146,6 +159,12 @@ final class DexWorkspace {
 
     // 符号引用和实际接收者必须解析到同一可访问声明, 不允许子类覆盖改变源码分派.
     GenericTarget genericTarget(DexCode.Method target, String caller, int op, String receiverOwner) {
+        return genericTarget(target, caller, op, receiverOwner, List.of());
+    }
+
+    // 携带已验证的源码实参, 用于排除不可能适用的同元数候选.
+    GenericTarget genericTarget(DexCode.Method target, String caller, int op, String receiverOwner,
+                                List<String> arguments) {
         boolean stat = op == 0x71 || op == 0x77;
         require(stat == (receiverOwner == null) && DexInvokeDecoder.validTarget(target, caller, stat,
                 op == 0x70 || op == 0x76) && !OBJECT_METHOD_NAMES.contains(target.name()));
@@ -158,7 +177,7 @@ final class DexWorkspace {
                 require(hierarchy.method(start, target.name(), target.descriptor(), caller, false)
                         .filter(declaration::equals).isPresent());
             }
-            verifyGenericPath(start, target.owner(), declaration);
+            verifyGenericPath(start, target.owner(), declaration, arguments);
             String owner = declaration.owner();
             var def = definition(owner).orElseThrow(IllegalArgumentException::new);
             String signature = def.reader().methodSignature(def.entry(), metadata.get(owner), declaration, op);
@@ -169,7 +188,7 @@ final class DexWorkspace {
     }
 
     // 层级解析已排除环. 必须先经过符号所有者再到声明类, 更远祖先也不能引入同元数候选.
-    private void verifyGenericPath(String start, String symbolic, DexCode.Method declaration) {
+    private void verifyGenericPath(String start, String symbolic, DexCode.Method declaration, List<String> arguments) {
         int arity = MethodTypeDesc.ofDescriptor(declaration.descriptor()).parameterCount();
         boolean passedOwner = false;
         boolean found = false;
@@ -183,12 +202,33 @@ final class DexWorkspace {
                 require((method.accessFlags() & (AccessFlags.ACC_VARARGS | AccessFlags.ACC_BRIDGE
                         | AccessFlags.ACC_SYNTHETIC)) == 0);
                 if (MethodTypeDesc.ofDescriptor(method.descriptor()).parameterCount() == arity) {
-                    require(passedOwner && !found && method.equals(declaration));
-                    found = true;
+                    if (method.equals(declaration)) {
+                        require(passedOwner && !found);
+                        found = true;
+                    } else {
+                        require(excludedOverload(arguments, method));
+                    }
                 }
             }
         }
         require(found);
+    }
+
+    // 两个不同的最终包装类型或 String 间没有引用转换. 原始类型, 变量和装箱候选仍保守拒绝.
+    private static boolean excludedOverload(List<String> arguments, DexCode.Method method) {
+        var parameters = MethodTypeDesc.ofDescriptor(method.descriptor()).parameterList();
+        if (arguments.size() != parameters.size()) {
+            return false;
+        }
+        for (int i = 0; i < arguments.size(); i++) {
+            String actual = "L" + arguments.get(i).replace('.', '/') + ";";
+            String other = parameters.get(i).descriptorString();
+            if (!actual.equals(other) && (BOXED_NUMBERS.contains(actual) || actual.equals("Ljava/lang/String;"))
+                    && (BOXED_NUMBERS.contains(other) || other.equals("Ljava/lang/String;"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // 仅当 DEX 中没有定义时补充已核对的平台继承边.
@@ -315,7 +355,8 @@ final class DexWorkspace {
         var member = hierarchy.field(ref.owner(), ref.name(), ref.descriptor(), caller, false)
                 .orElseThrow(IllegalArgumentException::new);
         require((member.flags() & AccessFlags.ACC_SYNTHETIC) == 0);
-        return new DexCode.Field(member.name(), member.descriptor(), Modifier.isFinal(member.flags()));
+        return new DexCode.Field(member.name(), member.descriptor(), Modifier.isFinal(member.flags()),
+                false, false, "", Modifier.isVolatile(member.flags()));
     }
 
     // 静态访问需要完整的声明表, 不能把平台父边占位当作没有同名字段的证明.
@@ -385,7 +426,7 @@ final class DexWorkspace {
         boolean isFinal = Modifier.isFinal(flags);
         require(!isFinal || member.owner().equals(caller)
                 || descriptor.length() > 1 && !descriptor.equals("Ljava/lang/String;"));
-        return new DexCode.Field(member.name(), descriptor, isFinal, true);
+        return new DexCode.Field(member.name(), descriptor, isFinal, true, false, "", Modifier.isVolatile(flags));
     }
 
     // 已有声明时必须核对分派, 不允许把缺失或私有方法当成外部 API.

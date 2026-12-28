@@ -34,6 +34,9 @@ final class DexTypedSsa {
     private final Map<Integer, DexStaticAccess> statics = new HashMap<>();
     private final DexExceptionSsa reaching;
     private final Map<Integer, String> sourceTypes;
+    // 循环 PHI 和死定义判定共用一个含异常边的活跃解, 不为每个直线片段重新求解.
+    private final Map<Integer, BitSet> inputs;
+    private final BitSet unused = new BitSet();
     private final List<Use> uses = new ArrayList<>();
 
     // 输入使用负编号, 与到达定义表一致. 未使用的常量不猜测引用或浮点类型.
@@ -79,15 +82,29 @@ final class DexTypedSsa {
                 // 对象调用和转换在到达定义构造后另行核对源码类型.
                 int op = words[node.pc()] & 255;
                 require(op >= 7 && op <= 9 || op == 0x11 || op == 0x12 || op >= 0x28 && op <= 0x2a
-                        || op == 0x38 || op == 0x39 || op == 0x0a || op == 0x0c || op == 0x1f || DexInvokeDecoder.width(op) != 0);
+                        || op == 0x62 || op == 0x54 || op == 0x38 || op == 0x39 || op == 0x0a || op == 0x0c
+                        || op == 0x1f || DexInvokeDecoder.width(op) != 0);
             }
             visit(code, owner, words, node, proto.returnType().descriptorString(), workspace);
         }
         reaching = DexExceptionSsa.analyzeWide(graph, code.registers(), code.inputs(), writes, wideWrites, wideInputs);
         resolveArrays(words);
         solve(reaching, workspace, owner, words);
+        inputs = solveLiveness(words, code.registers());
+        for (var node : graph.nodes()) {
+            int pc = node.pc();
+            Integer dest = writes.get(pc);
+            if (dest == null || node.next().size() != 1 || !DexEffects.of(words[pc] & 255).discardable()) {
+                continue;
+            }
+            // 只消除没有任何后继读取的定义, 包括后续抛出点的异常前值.
+            var live = inputs.get(node.next().getFirst());
+            if (!live.get(dest) && (!wideWrites.contains(pc) || !live.get(dest + 1))) {
+                unused.set(pc);
+            }
+        }
         sourceTypes = signature == null ? Map.of() : DexGenericFlow.resolve(signature, graph, reaching, words,
-                parameters, calls, moves, types, bindings);
+                parameters, calls, moves, types, bindings, code.fields());
     }
 
     // 不改变寄存器的擦除类型, 仅给源码局部变量提供已证明的声明.
@@ -116,6 +133,12 @@ final class DexTypedSsa {
 
     DexReferenceOp reference(int pc) {
         return references.get(pc);
+    }
+
+    // 编码前缀中的零既可能是默认常量, 也可能是空白 final 的占位.
+    boolean writesStatic(DexCode.Field field) {
+        return statics.values().stream().anyMatch(access -> access.store() && access.local()
+                && access.field().equals(field));
     }
 
     DexStaticAccess staticAccess(int pc) {
@@ -275,8 +298,18 @@ final class DexTypedSsa {
         }
     }
 
+    // 已验证的纯定义才有资格删除. 指令位置与寄存器写入仍要保留.
+    boolean unusedPureDefinition(int pc) {
+        return unused.get(pc);
+    }
+
+    // 返回请求内只读视图, 调用方不能改变各指令的活跃集合.
+    Map<Integer, BitSet> loopInputs() {
+        return inputs;
+    }
+
     // 每条指令入口按值的首槽记录活跃集. move, throw 和条件的读取不在类型约束表中.
-    Map<Integer, BitSet> loopInputs(short[] words, int registers) {
+    private Map<Integer, BitSet> solveLiveness(short[] words, int registers) {
         var live = new HashMap<Integer, BitSet>();
         for (var node : graph.nodes()) {
             int pc = node.pc();
@@ -328,7 +361,7 @@ final class DexTypedSsa {
                 }
             }
         } while (changed);
-        return live;
+        return Map.copyOf(live);
     }
 
     // 区间内有可能被写入的寄存器字, 含宽写入的尾槽.

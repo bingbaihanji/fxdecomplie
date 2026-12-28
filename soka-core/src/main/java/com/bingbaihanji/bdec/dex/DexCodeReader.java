@@ -236,7 +236,11 @@ final class DexCodeReader {
 
     // 重载已按接收者路径核准. 用完整声明定位本 DEX 的 method_id, 不使用调用点索引或声明序号.
     String methodSignature(int entry, Metadata metadata, DexCode.Method method, int op) {
-        int expected = dispatch(method.accessFlags(), false);
+        boolean iface = (metadata.node().flags() & AccessFlags.ACC_INTERFACE) != 0;
+        if (iface) {
+            require((method.accessFlags() & VISIBILITY) == AccessFlags.ACC_PUBLIC);
+        }
+        int expected = dispatch(method.accessFlags(), iface);
         require(op == expected || op == expected + 6);
         int index = metadata.node().methods().indexOf(method);
         require(index >= 0);
@@ -257,8 +261,8 @@ final class DexCodeReader {
         int flags = dex.getInt(entry + 4);
         require((flags & ~(AccessFlags.ACC_PUBLIC | AccessFlags.ACC_FINAL)) == 0);
         require(typeMatches(dex.getInt(entry + 8), "Ljava/lang/Object;"));
-        // static_values 先于 <clinit> 生效. 未完整还原 encoded_array 时不能输出默认值.
-        require(dex.getInt(entry + 12) == 0 && dex.getInt(entry + 28) == 0);
+        // static_values 先于 <clinit> 生效. 不把编码初值移到静态块之后.
+        require(dex.getInt(entry + 12) == 0);
         int owner = dex.getInt(entry);
         int offset = dex.getInt(entry + 24);
         checkData(offset, 4);
@@ -270,7 +274,10 @@ final class DexCodeReader {
         require(statics <= 128 - instances && direct > 0 && direct <= 128 - virtual);
         var annotations = declaredAnnotations(dex.getInt(entry + 20), direct + virtual);
         var members = new ArrayList<DexClassLayout.Field>();
-        var declared = readFields(cursor, statics, instances, new int[0], owner, false, members);
+        var encoded = staticInitializers(dex.getInt(entry + 28), statics);
+        var fieldTypes = fieldSignatures(dex.getInt(entry + 20), statics + instances, true);
+        var declared = readFields(cursor, statics, instances, encoded, owner, false, members, fieldTypes);
+        require(fieldTypes.isEmpty());
         require(declared.size() == statics + instances);
         var declarations = new HashMap<Integer, Integer>();
         var pending = new ArrayList<DexClassLayout.Method>();
@@ -328,8 +335,9 @@ final class DexCodeReader {
         require(statics <= fields.size - instances && direct <= methods.size - virtual);
         require(2L * (statics + instances) + 3L * (direct + virtual) <= cursor.remaining());
         boolean isInterface = (dex.getInt(classEntry + 4) & AccessFlags.ACC_INTERFACE) != 0;
-        int[] encoded = staticInitializers(dex.getInt(classEntry + 28), statics);
-        var declared = readFields(cursor, statics, instances, encoded, ownerId, isInterface, null);
+        var encoded = staticInitializers(dex.getInt(classEntry + 28), statics);
+        var declared = readFields(cursor, statics, instances, encoded, ownerId, isInterface, null,
+                fieldSignatures(dex.getInt(classEntry + 20), statics + instances, false));
 
         // 两组方法各自从索引 0 开始累加差值, 不能沿用上一组的末尾索引.
         int index = 0;
@@ -375,55 +383,67 @@ final class DexCodeReader {
                 annotations(dex.getInt(classEntry + 20), selectedId)));
     }
 
-    // 只证明 static_values 前缀中的默认值占位. 非默认值或类型不符时不视作空白 final.
-    private int[] staticInitializers(int offset, int statics) {
+    // 编码初值只覆盖静态声明的有序前缀. 不按全局 field_id 或过滤后的列表编号取值.
+    private List<DexEncodedValue> staticInitializers(int offset, int statics) {
         if (offset == 0) {
-            return new int[0];
+            return List.of();
         }
         checkData(offset, 1);
         var cursor = dex.duplicate().position(offset);
         int count = uleb(cursor);
         require(count <= statics && count <= cursor.remaining() && count <= MAX_FIELD_DECLARATIONS);
-        var defaults = new int[count];
+        var values = new ArrayList<DexEncodedValue>(count);
+        int budget = 1_048_576;
         for (int i = 0; i < count; i++) {
-            int tag = Byte.toUnsignedInt(cursor.get());
-            int kind = tag & 31;
-            int arg = tag >>> 5;
-            int max = switch (kind) {
-                case 0 -> 0;
-                case 2, 3 -> 1;
-                case 4, 16, 23, 24 -> 3;
-                case 6, 17 -> 7;
-                case 30 -> 0;
-                case 31 -> 1;
-                default -> throw new IllegalArgumentException();
-            };
-            require(arg <= max);
-            boolean zero = kind != 31 || arg == 0;
-            if (kind < 30) {
-                for (int j = 0; j <= arg; j++) {
-                    zero &= cursor.get() == 0;
+            var value = DexEncodedValue.read(cursor, this::stringLiteral, this::typeText);
+            if (value.text() != null) {
+                budget -= value.text().length();
+                require(budget >= 0);
+            }
+            values.add(value);
+        }
+        return values;
+    }
+
+    // DEX MUTF-8 按 UTF-16 单元计数, 仅 U+0000 允许使用双字节超长编码.
+    private String stringLiteral(int index) {
+        var cursor = dex.duplicate();
+        int size = positionString(cursor, index);
+        require(size <= 4096);
+        var text = new StringBuilder(size);
+        for (int i = 0; i < size; i++) {
+            int first = Byte.toUnsignedInt(cursor.get());
+            require(first != 0 && first < 0xf0);
+            int value = first;
+            if (first >= 0x80) {
+                require(first >= 0xc0);
+                int second = continuation(cursor);
+                if (first < 0xe0) {
+                    value = (first & 31) << 6 | second;
+                    require(value == 0 || value >= 0x80);
+                } else {
+                    value = (first & 15) << 12 | second << 6 | continuation(cursor);
+                    require(value >= 0x800);
                 }
             }
-            defaults[i] = !zero ? -1 : switch (kind) {
-                case 31 -> 'Z';
-                case 0 -> 'B';
-                case 2 -> 'S';
-                case 3 -> 'C';
-                case 4 -> 'I';
-                case 6 -> 'J';
-                case 16 -> 'F';
-                case 17 -> 'D';
-                case 30 -> 'L';
-                default -> -1;
-            };
+            text.append((char) value);
         }
-        return defaults;
+        require(cursor.get() == 0);
+        return text.toString();
+    }
+
+    // 续字节不能代替字符串终止符或下一字符的前导字节.
+    private static int continuation(ByteBuffer cursor) {
+        int value = Byte.toUnsignedInt(cursor.get());
+        require((value & 0xc0) == 0x80);
+        return value & 63;
     }
 
     // 两组字段分别累加编号. 无法完整检查同名冲突时只校验结构, 不返回部分字段表.
-    private Map<Integer, DexCode.Field> readFields(ByteBuffer cursor, int statics, int instances, int[] encoded,
-                                                  int ownerId, boolean isInterface, List<DexClassLayout.Field> members) {
+    private Map<Integer, DexCode.Field> readFields(ByteBuffer cursor, int statics, int instances,
+                                                   List<DexEncodedValue> encoded,
+                                                   int ownerId, boolean isInterface, List<DexClassLayout.Field> members,
+                                                   Map<Integer, String> signatures) {
         int count = statics + instances;
         boolean collect = !isInterface && count <= MAX_FIELD_DECLARATIONS;
         var firstIds = new HashMap<String, Integer>();
@@ -456,12 +476,35 @@ final class DexCodeReader {
             String descriptor = typeText(type);
             if (!descriptor.startsWith("[[") && DexTypes.validType(descriptor)) {
                 boolean isFinal = (flags & AccessFlags.ACC_FINAL) != 0;
-                declared.put(index, new DexCode.Field(name, descriptor, isFinal, isStatic, i < encoded.length
-                        && encoded[i] != (descriptor.startsWith("[") ? 'L' : descriptor.charAt(0))));
+                var value = i < encoded.size() ? encoded.get(i) : null;
+                boolean initialized = value != null && !value.isDefault(descriptor);
+                String signature = signatures.remove(index);
+                String source = "";
+                if (signature != null) {
+                    try {
+                        source = DexFieldSignature.parse(signature, descriptor);
+                    } catch (IllegalArgumentException unsupported) {
+                        // 单方法不使用未证实的泛型推断, 整类不能悄悄擦除原签名.
+                        if (members != null) {
+                            throw unsupported;
+                        }
+                    }
+                }
+                declared.put(index, new DexCode.Field(name, descriptor, isFinal, isStatic, initialized, source,
+                        (flags & AccessFlags.ACC_VOLATILE) != 0));
                 if (members != null) {
-                    // 整类只接纳能由类初始化器赋值的空白 final 引用, 写入证据在组装时核对.
-                    require(!isFinal || isStatic && (descriptor.startsWith("L") || descriptor.startsWith("[")));
-                    members.add(new DexClassLayout.Field(name, descriptor, flags));
+                    require(!isFinal || isStatic);
+                    String literal = value == null ? "" : value.literal(descriptor);
+                    if (initialized && !source.isEmpty()) {
+                        // Class<T> 的擦除不能证明 T 与 type_idx 相同.
+                        require(descriptor.equals("Ljava/lang/Class;")
+                                && source.equals("java.lang.Class<" + DexTypedMethod.type(value.text()) + ">"));
+                    }
+                    // DEX 省略尾部默认值. 先记下默认字面量, 若 <clinit> 有唯一赋值则改为空白声明.
+                    if (value == null && isFinal && descriptor.length() == 1) {
+                        literal = DexTypedMethod.literal(descriptor, 0);
+                    }
+                    members.add(new DexClassLayout.Field(name, descriptor, flags, source, literal, initialized));
                 }
             }
         }
@@ -566,6 +609,41 @@ final class DexCodeReader {
         private static final Annotations EMPTY = new Annotations(List.of(), "");
     }
 
+    // 字段注解使用 field_id, 与方法注解是两张独立的有序表.
+    private Map<Integer, String> fieldSignatures(int directory, int fieldCount, boolean strict) {
+        var result = new HashMap<Integer, String>();
+        if (directory == 0) {
+            return result;
+        }
+        checkData(directory, 16);
+        int count = dex.getInt(directory + 4);
+        require(directory % 4 == 0 && count >= 0 && count <= Math.min(fieldCount, MAX_FIELD_DECLARATIONS));
+        if (count == 0) {
+            return result;
+        }
+        checkData(directory + 16, count * 8);
+        int previous = -1;
+        int budget = 65_536;
+        for (int i = 0; i < count; i++) {
+            int entry = directory + 16 + i * 8;
+            int field = dex.getInt(entry);
+            int set = dex.getInt(entry + 4);
+            require(field > previous && field < fields.size);
+            checkData(set, 4);
+            budget -= dex.getInt(set);
+            require(budget >= 0);
+            var annotation = readAnnotations(set, strict);
+            budget -= annotation.signature().length();
+            require(budget >= 0);
+            require(annotation.exceptions().isEmpty() && (!strict || !annotation.signature().isEmpty()));
+            if (!annotation.signature().isEmpty()) {
+                result.put(field, annotation.signature());
+            }
+            previous = field;
+        }
+        return result;
+    }
+
     // 整类模式拒绝其他注解以及不属于本类的方法.
     private Map<Integer, Annotations> declaredAnnotations(int directory, int methodCount) {
         var result = new HashMap<Integer, Annotations>();
@@ -573,7 +651,8 @@ final class DexCodeReader {
             return result;
         }
         checkData(directory, 16);
-        require(directory % 4 == 0 && dex.getInt(directory + 4) == 0 && dex.getInt(directory + 12) == 0);
+        int fieldCount = dex.getInt(directory + 4);
+        require(directory % 4 == 0 && fieldCount >= 0 && fieldCount <= 128 && dex.getInt(directory + 12) == 0);
         // D8 也会为没有类注解的声明写入显式空集合.
         int classSet = dex.getInt(directory);
         if (classSet != 0) {
@@ -581,7 +660,11 @@ final class DexCodeReader {
             require(classSet % 4 == 0 && dex.getInt(classSet) == 0);
         }
         int count = dex.getInt(directory + 8);
-        require(count > 0 && count <= methodCount);
+        require(count >= 0 && count <= methodCount && fieldCount + count > 0);
+        directory += fieldCount * 8;
+        if (count == 0) {
+            return result;
+        }
         checkData(directory + 16, count * 8);
         int previous = -1;
         for (int i = 0; i < count; i++) {

@@ -18,7 +18,8 @@ import java.util.function.Function;
 
 /** 请求内的类声明快照. 按需读取各方法, 不缓存原始字节或已释放的工作区. */
 record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Function<Method, DexCode> reader) {
-    record Field(String name, String descriptor, int flags) {}
+    /** 非默认的编码值禁止再作为空白 final 写入, 默认占位则由实际写指令决定. */
+    record Field(String name, String descriptor, int flags, String sourceType, String literal, boolean initialized) {}
     record Method(String key, int flags, int offset, MethodTypeDesc proto, DexCodeReader.Annotations annotations) {}
 
     // 先验证唯一声明, 再为整类共享解析上下文.
@@ -81,14 +82,13 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
         text.append("class ").append(owner.substring(split + 1)).append(" {\n");
         var pendingFinals = new HashSet<String>();
         for (var field : fields) {
-            if (Modifier.isFinal(field.flags)) {
+            if (Modifier.isFinal(field.flags) && !field.initialized) {
                 pendingFinals.add(field.name);
             }
-            modifiers(text.append("    "), field.flags);
-            text.append(workspace.type(field.descriptor)).append(' ').append(field.name).append(";\n");
         }
-        boolean hasFinals = !pendingFinals.isEmpty();
-        int count = (int) text.toString().lines().count();
+        // 先保留声明行数, 待全部写入证据核准后再决定零值是实际初值还是占位.
+        int insertion = text.length();
+        int count = (int) text.toString().lines().count() + fields.size();
         var rows = new HashMap<String, Map<Integer, Integer>>();
         var structural = new HashMap<String, Set<Integer>>();
         var rejected = new ArrayList<String>();
@@ -103,7 +103,7 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
                 continue;
             }
             var fragment = result.get();
-            if (hasFinals && !verifyFinalWrites(method, code, fragment, pendingFinals)) {
+            if (!verifyFinalWrites(method, code, fragment, pendingFinals)) {
                 return reject(Status.UNSUPPORTED_CLASS);
             }
             int base = ++count;
@@ -123,9 +123,23 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
         if (!rejected.isEmpty()) {
             return new Assessment(Status.UNSUPPORTED_METHOD, Optional.empty(), rejected);
         }
-        if (!pendingFinals.isEmpty()) {
+        var declarations = new StringBuilder();
+        for (var field : fields) {
+            modifiers(declarations.append("    "), field.flags);
+            String type = field.sourceType.isEmpty() ? workspace.type(field.descriptor) : field.sourceType;
+            declarations.append(type).append(' ').append(field.name);
+            boolean blank = Modifier.isFinal(field.flags) && !field.initialized && !pendingFinals.contains(field.name);
+            if (!blank && !field.literal.isEmpty()) {
+                declarations.append(" = ").append(field.literal);
+            } else if (!blank && Modifier.isFinal(field.flags)) {
+                return reject(Status.UNSUPPORTED_CLASS);
+            }
+            declarations.append(";\n");
+        }
+        if (text.length() + declarations.length() >= 1_048_576) {
             return reject(Status.UNSUPPORTED_CLASS);
         }
+        text.insert(insertion, declarations);
         var candidate = new ClassPreview(text.append("}\n").toString(), rows, structural);
         return new Assessment(Status.CANDIDATE, Optional.of(candidate), List.of());
     }
@@ -136,14 +150,15 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
         short[] words = code.units();
         for (int pc : fragment.lines().keySet()) {
             int op = words[pc] & 0xff;
-            if (op < 0x67 || op > 0x6d) {
+            var effect = DexEffects.of(op);
+            if (!effect.fieldWrite() || !effect.initializesClass()) {
                 continue;
             }
             var field = code.fields().get(Short.toUnsignedInt(words[pc + 1]));
             if (field == null || !field.isFinal()) {
                 continue;
             }
-            if (!method.key.equals("<clinit>()V") || op != 0x69 || fragment.structural().contains(pc)
+            if (!method.key.equals("<clinit>()V") || fragment.structural().contains(pc)
                     || !field.isStatic() || field.encoded() || !pending.remove(field.name())) {
                 return false;
             }

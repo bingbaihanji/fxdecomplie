@@ -3,7 +3,7 @@ package com.bingbaihanji.bdec.dex;
 /** 直线代码的寄存器文件, 每个定义保留精确的 DEX 类型和对应的源码表达式. */
 final class DexTypedRegisters {
     /** 不可变的值允许重叠移动在覆盖旧槽后继续使用原表达式. */
-    private record Value(String descriptor, String expression, int width) {}
+    private record Value(String descriptor, String expression, int width, String generic) {}
 
     // 只在起始槽保存定义, 宽值的第二槽和未定义槽都不可单独读取.
     private final Value[] starts;
@@ -50,7 +50,17 @@ final class DexTypedRegisters {
         if (expression == null || expression.isBlank()) {
             throw new IllegalArgumentException("寄存器表达式为空");
         }
-        write(slot, new Value(descriptor, expression, width(descriptor)));
+        put(slot, descriptor, expression, "");
+    }
+
+    // 源码泛型只属于当前定义. move 保留证据, 擦除 PHI 和寄存器重用不继承旧实参.
+    void put(int slot, String descriptor, String expression, String generic) {
+        write(slot, new Value(descriptor, expression, width(descriptor), generic));
+    }
+
+    // 读取经过字段或集合调用核准的源码参数.
+    String generic(int slot) {
+        return valueAt(slot).generic();
     }
 
     // 描述符必须完全一致, 不进行数值转换或引用类型推断.

@@ -66,10 +66,17 @@ final class DexTypedTry {
             } else {
                 // catch 只可读取每个可抛出点之前都有效的版本. check-cast 失败时原槽仍是旧引用.
                 int opcode = op(pc);
-                boolean produces = DexInvokeDecoder.width(opcode) == 3 || DexFilledArray.supports(opcode);
-                require((produces || opcode == 0x1f || opcode == 0x20 || opcode >= 0x60 && opcode <= 0x6d
-                        || DexIntDecoder.literalOp(opcode)) && node.handlers().equals(handlers));
-                exceptional.retain(slots);
+                var effect = DexEffects.of(opcode);
+                boolean produces = effect.invocation() || DexFilledArray.supports(opcode);
+                require(produces || opcode == 0x1f || opcode == 0x20
+                        || effect.initializesClass() && (effect.fieldRead() || effect.fieldWrite())
+                        || DexIntDecoder.literalOp(opcode) || DexNumeric.width(opcode) != 0);
+                if (effect.canThrow()) {
+                    require(node.handlers().equals(handlers));
+                    exceptional.retain(slots);
+                } else {
+                    require(effect.discardable() && node.handlers().isEmpty());
+                }
                 int next = pc + node.width();
                 if (produces && next < words.length && op(next) >= 10 && op(next) <= 12) {
                     next++;
@@ -158,7 +165,8 @@ final class DexTypedTry {
         var part = method.segment(start, end, result, slots, returning);
         var body = part.source().lines().toList();
         part.lines().forEach((pc, row) -> {
-            require(row <= body.size() && lines.putIfAbsent(pc, line + row - 1) == null);
+            require((row <= body.size() || row == body.size() + 1 && part.structural().contains(pc))
+                    && lines.putIfAbsent(pc, line + row - 1) == null);
         });
         structural.addAll(part.structural());
         for (String statement : body) {

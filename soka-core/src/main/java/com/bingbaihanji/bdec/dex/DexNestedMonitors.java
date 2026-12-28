@@ -89,7 +89,7 @@ final class DexNestedMonitors {
             int next = pc + node.width();
             boolean terminal = op == 0x0f || op == 0x27;
             require(node.next().equals(terminal ? List.of() : List.of(next)));
-            int expected = DexExceptionGraph.canThrow(op) ? owner[op == MONITOR_EXIT ? next : pc] : -1;
+            int expected = DexExceptionGraph.canThrow(op) ? owner[DexEffects.throwAddress(op, pc, node.width())] : -1;
             require(dispatch(node) == expected);
         }
         // 原表还可能含不产生图边的解锁自保护段. 逐段验明归属, 拒绝无关的 try.

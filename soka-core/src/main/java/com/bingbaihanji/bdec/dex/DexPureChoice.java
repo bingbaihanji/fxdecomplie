@@ -30,7 +30,10 @@ final class DexPureChoice {
     static boolean supports(short[] words, DexExceptionGraph graph) {
         return DexCondition.supports(words[0] & 255) && graph.nodes().stream().allMatch(node -> {
             int op = words[node.pc()] & 255;
-            return node.pc() == 0 || op >= 1 && op <= 9 || op >= 0xf && op <= 0x12 || op >= 0x28 && op <= 0x2a;
+            if (node.pc() == 0 || op >= 0x0f && op <= 0x11 || op >= 0x28 && op <= 0x2a) {
+                return true;
+            }
+            return DexEffects.of(op).discardable() && (op >= 1 && op <= 9 || op == 0x12);
         });
     }
 

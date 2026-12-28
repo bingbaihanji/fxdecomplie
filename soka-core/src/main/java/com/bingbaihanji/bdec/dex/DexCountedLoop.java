@@ -35,7 +35,7 @@ final class DexCountedLoop {
     DexFrontend.Preview emit(DexTypedRegisters slots, Set<String> reserved) {
         var loops = DexNaturalLoops.analyze(ssa.graph());
         require(!loops.isEmpty());
-        var live = ssa.loopInputs(words, code.registers());
+        var live = ssa.loopInputs();
         if (loops.size() != 1 || !simple(loops.getFirst(), live)) {
             return new DexLoopRegions(code, ssa, method, result, text.toString(), reserved, live).emit(slots, loops);
         }

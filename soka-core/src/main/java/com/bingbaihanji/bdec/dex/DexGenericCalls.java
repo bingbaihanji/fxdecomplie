@@ -34,7 +34,7 @@ final class DexGenericCalls {
                 && receiver.endsWith(">"));
         List<String> types = parameters(receiver, 0);
         return switch (target.owner()) {
-            case "java/lang/Iterable", "java/util/List" -> {
+            case "java/lang/Iterable", "java/util/List", "java/util/Collection", "java/util/Set" -> {
                 if (matches(target, "iterator", "()Ljava/util/Iterator;")) {
                     require(args.isEmpty());
                     // 创建迭代器不读取元素, 此时不能把通配符替换成上界.
@@ -61,6 +61,47 @@ final class DexGenericCalls {
             }
             default -> throw new IllegalArgumentException();
         };
+    }
+
+    // 返回空串表示可直接使用参数化接收者, 但结果仍取擦除声明. null 表示需要原始接收者.
+    static String fieldCall(DexTypedCall call, String receiver, DexTypedRegisters slots, int opcode) {
+        var method = call.method();
+        String owner = method.owner();
+        if (!receiver.startsWith(owner.replace('/', '.') + "<")) {
+            return null;
+        }
+        if (List.of("java/util/List", "java/util/Set", "java/util/Collection", "java/util/Map",
+                "java/util/Iterator", "java/lang/Iterable").contains(owner)) {
+            require(opcode == 0x72 || opcode == 0x78);
+        } else if (owner.equals("java/util/HashMap")) {
+            require(opcode == 0x6e || opcode == 0x74);
+        }
+        var arguments = parameters(receiver, 0);
+        if (owner.equals("java/util/Map") || owner.equals("java/util/HashMap")) {
+            if (matches(method, "get", "(Ljava/lang/Object;)Ljava/lang/Object;")) {
+                return "";
+            }
+            if (matches(method, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")) {
+                for (int i = 0; i < 2; i++) {
+                    int slot = call.arguments().get(i).slot();
+                    String actual = DexTypedMethod.type(slots.descriptor(slot));
+                    if (!arguments.get(i).equals(actual)) {
+                        return null;
+                    }
+                }
+                return "";
+            }
+        }
+        if (List.of("java/util/List", "java/util/Set", "java/util/Collection", "java/lang/Iterable").contains(owner)
+                && matches(method, "iterator", "()Ljava/util/Iterator;")) {
+            return "java.util.Iterator<" + arguments.getFirst() + ">";
+        }
+        if (owner.equals("java/util/Iterator") && (isIteratorHasNext(method)
+                || matches(method, "next", "()Ljava/lang/Object;"))
+                || owner.equals("java/util/List") && matches(method, "get", "(I)Ljava/lang/Object;")) {
+            return "";
+        }
+        return null;
     }
 
     // 泛型调用链仅为这个精确的接口方法接受普通 move-result.

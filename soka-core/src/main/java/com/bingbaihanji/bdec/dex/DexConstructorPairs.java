@@ -48,12 +48,14 @@ final class DexConstructorPairs {
                     pairs.add(new Pair(allocation, pc, register, owner));
                     allocation = -1;
                 } else {
+                    // 延后构造表达式不能越过可观察操作或其他抛出点.
+                    require(DexEffects.of(op).discardable());
                     checkMoveOrNop(words, pc, register);
                 }
-            } else if (op == 0x22) {
+            } else if (DexEffects.of(op) == DexEffects.NEW_INSTANCE) {
                 allocation = pc;
                 register = word >>> 8;
-            } else if (op >= 0x6e && op <= 0x72 || op >= 0x74 && op <= 0x78) {
+            } else if (DexEffects.of(op).invocation()) {
                 // 包括 invoke-super 在内的所有分派都不能绕过构造配对.
                 var method = methodAt(code, words, pc);
                 require(!"<init>".equals(method.name()));

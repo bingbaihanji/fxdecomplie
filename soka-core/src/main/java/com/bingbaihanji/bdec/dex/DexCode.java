@@ -60,7 +60,18 @@ record DexCode(int accessFlags, int registers, int inputs, short[] units, Map<In
     }
 
     /** 本类字段及其写入限制. encoded 表示存在不能视为默认值的编码初值. */
-    record Field(String name, String descriptor, boolean isFinal, boolean isStatic, boolean encoded) {
+    record Field(String name, String descriptor, boolean isFinal, boolean isStatic, boolean encoded,
+                 String sourceType, boolean isVolatile) {
+        // 手工输入未指定 volatile 标志时按普通已声明字段处理.
+        Field(String name, String descriptor, boolean isFinal, boolean isStatic, boolean encoded, String sourceType) {
+            this(name, descriptor, isFinal, isStatic, encoded, sourceType, false);
+        }
+
+        // 没有可验证的字段泛型签名时沿用擦除声明.
+        Field(String name, String descriptor, boolean isFinal, boolean isStatic, boolean encoded) {
+            this(name, descriptor, isFinal, isStatic, encoded, "");
+        }
+
         // 没有编码初值的声明.
         Field(String name, String descriptor, boolean isFinal, boolean isStatic) {
             this(name, descriptor, isFinal, isStatic, false);

@@ -370,5 +370,29 @@ M6.4b 验收 (2026-12-28): 仅统计 diting 的 bingbaihanji/spectrum/ 下 `(I*)
 
 ### 后续边界
 
-- [ ] M6.21 优先处理提前返回、双异常处理器及其与后续自然循环的汇合. `AudioUtility.getPreferredSampleRate` 两版均仍回退: debug 的 NumberFormatException 和 NullPointerException 有不同入口, release 共用入口. 缓存命中、权限标志、探测成功提前退出及最终缓存写入都要按真实路径核准, 不能把整个循环置于 try 内.
-- [ ] M6.22 继续处理静态编码初值的整类交付、泛型字段签名和复杂调用约束, 保持类初始化与异常副作用顺序. 本轮未预览方法中含静态访问的有 53 / 51 个, 含 `check-cast` 的有 26 / 27 个, 两组可重叠, 不能据此判断拒绝原因或承诺覆盖率.
+- [x] M6.21 提前返回、双异常处理器及其与后续自然循环的汇合. M6.20 时 `AudioUtility.getPreferredSampleRate` 两版均回退: debug 的 NumberFormatException 和 NullPointerException 有不同入口, release 共用入口.
+- [x] M6.22 静态编码初值的整类交付、泛型字段签名和复杂调用约束. M6.20 未预览方法中含静态访问的有 53 / 51 个, 含 `check-cast` 的有 26 / 27 个, 两组可重叠, 不能据此判断拒绝原因或承诺覆盖率.
+
+## 2026-12-28 M6.21 / M6.22 / M6.23 异常汇合、字段初值和副作用
+
+- [x] M6.21 `705e8e9`: `DexTryPrefix` 识别单个保护区内的快速返回和忽略异常后汇合的独立或共享入口. 验证捕获槽不覆盖后续活跃值, 保留原保护范围, 区分自然耗尽的默认值与 break 取值. `getPreferredSampleRate` 的候选循环在 try 之外, 循环内异常向上传播. 隔离快照 823 项通过.
+- [x] M6.22 `68a75e0`: 按静态字段顺序解码八种基本类型、MUTF-8 字符串、null 和受限 Class 初值, 区分省略默认值与 `<clinit>` 唯一赋值的空白 final. 约束具体泛型字段读写、Map / List / Iterator 调用、单父接口类型投影和同元数重载, 保留原始强转位置. 隔离快照 848 项通过.
+- [x] M6.23 `c07738a`: `DexEffects` 统一异常边、字段访问、类初始化、调用和同步判定. `monitor-exit` 用推进后的地址分派异常. SSA 仅删除经活跃分析确认无用的纯定义, 保留结构位置和异常前旧值. 支持普通及 2addr 的 int / long 除余. 独立核对 switch 前缀及各组共享标签上的除余顺序、次数和来源, 拒绝意外贯穿. 隔离快照 870 项通过.
+- [x] Soka 同步 25 份生产源码及 9 份样本资源, 缓存标识 `1.0.0+c07738a`. 以宿主独立解码复核 `TryBeforeLoop`、`EncodedStatics`、`FieldCalls` 双版 Smali、CFG 和行表, 缺失保护表时拒绝预览. 12 模块 clean package 通过 516 项 Java 测试, 另有 3 项 Python 测试通过. 未改变插件 SPI、唯一内置引擎或默认整类发布策略.
+
+### diting 业务包验收
+
+| APK | M6.20 方法预览 | M6.23 方法预览 | 基本块 | 精确位置 | 结构位置 | 整类候选 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| debug, 8 DEX | 272 | 276 / 693 | 567 | 2088 | 280 | 5 / 134 |
+| release, 1 DEX | 273 | 277 / 700 | 546 | 2049 | 235 | 5 / 135 |
+
+- 仅统计 `bingbaihanji/spectrum/` 工作区原生预览. 两版均新增 `AudioUtility.getPreferredSampleRate` 和整类 `Decibel`. debug 另增 `LogSpacedValues`、`WaterfallModel`、`Decibel` 的静态块, release 另增 `AxisLock.toString`、`TickSpace.toString` 和 `AudioUtility.logProbe`. 旧候选无丢失. `AudioFft` 三处 volatile 读取独立成行, release 的 `DecimationStage.filter` 删除未使用的零值赋值.
+- API 35 独立引擎与最终 JAR 的预览源码一致, 有无插件时源码和行表一致. 每版各取 42 份源码副本, 除没有对应源码的 `R.<init>()V` 外, 分别替换 275 / 276 个候选后复编通过. debug 仍以 `165033d` 的 `SettingsFragments.java` 对齐 APK. 未改动 diting, 不代表整包复编.
+- 各版 `getPreferredSampleRate` 在 API 21 / 35 替身下对照 240 组轨迹, 含缓存、权限、两个捕获分支和循环异常. `Decibel` 对照 3 个静态值及 65536 个浮点输入. 各版另通过 `buildLabels` 1008 组、JVM 2240 和 5503 项、Android 替身 11264 和 72 项. 既有 65510 / 40856 项行为对照无差异. 替身不能代替实机测试.
+- JavaFX 40 项和异常路径 5 项通过, 两组 300 / 38 个块均可定位, 674 对反查通过. JVM 四组 224 个纳入样本相对 M6.20 无变化, 无新增 P0.
+
+### 后续边界
+
+- 多保护段、有独立副作用的捕获臂和复杂回边不套用上述快速路径. 多父接口、无法排除的重载、不能证明的静态初值和未知副作用继续保守处理.
+- 两版 `ColorMap.cubehelixColor`、`generatePalette` 仍阻止整类预览. 下一阶段优先逐条核对这两个方法的运算、转换和数组循环, 再处理 `WaterfallModel` 与 `AudioUtility` 的剩余方法.

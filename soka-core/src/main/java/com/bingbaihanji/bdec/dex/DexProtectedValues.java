@@ -120,7 +120,8 @@ final class DexProtectedValues {
     // 仅消除没有任何可变读者的整数复制, 不消除运算或可能抛错的语句.
     boolean unusedCopy(int pc) {
         int op = words[pc] & 255;
-        return op >= 1 && op <= 3 && mutableReads.values().stream().noneMatch(reads -> reads.get(destination(pc)));
+        return op >= 1 && op <= 3 && DexEffects.of(op).discardable()
+                && mutableReads.values().stream().noneMatch(reads -> reads.get(destination(pc)));
     }
 
     // 入口定义参与 PHI 时需要保留该参数的初始副本.

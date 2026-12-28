@@ -73,7 +73,7 @@ record DexExceptionGraph(List<Node> nodes) {
             require(op != 0x0d || pc != 0 && entries.get(pc));
             var next = successors(words, widths, pc, op, code.registers());
             // monitor-exit 抛错时指令指针已经推进, 避免再次进入同一清理区.
-            int throwPc = op == 0x1e ? pc + widths[pc] : pc;
+            int throwPc = DexEffects.throwAddress(op, pc, widths[pc]);
             List<DexCode.Handler> handlers = canThrow(op) ? coverage.get(throwPc) : List.of();
             edges += handlers.size();
             require(edges <= MAX_EXCEPTION_EDGES);
@@ -162,8 +162,8 @@ record DexExceptionGraph(List<Node> nodes) {
         }
         return switch (op) {
             case 0, 1, 4, 7, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12,
-                    0x1d, 0x1e, 0x27, 0x28, 0xb3, 0xb4 -> 1;
-            case 2, 5, 8, 0x13, 0x15, 0x16, 0x19, 0x1a, 0x1c, 0x1f, 0x20, 0x22, 0x29, 0x93, 0x94 -> 2;
+                    0x1d, 0x1e, 0x27, 0x28 -> 1;
+            case 2, 5, 8, 0x13, 0x15, 0x16, 0x19, 0x1a, 0x1c, 0x1f, 0x20, 0x22, 0x29 -> 2;
             case 3, 6, 9, 0x14, 0x17, 0x1b, 0x26, 0x2a -> 3;
             case 0x18 -> 5;
             default -> throw new IllegalArgumentException();
@@ -230,13 +230,11 @@ record DexExceptionGraph(List<Node> nodes) {
         };
         switch (op) {
             case 0, 0x0e, 0x29, 0x2a -> require(a == 0);
-            case 1, 4, 7, 0x20, 0xb3, 0xb4 -> require((a & 15) < limit && a >>> 4 < limit);
+            case 1, 4, 7, 0x20 -> require((a & 15) < limit && a >>> 4 < limit);
             case 2, 5, 8 -> require(a < limit && Short.toUnsignedInt(words[pc + 1]) < limit);
             case 3, 6, 9 -> require(a == 0 && Short.toUnsignedInt(words[pc + 1]) < limit
                     && Short.toUnsignedInt(words[pc + 2]) < limit);
             case 0x12 -> require((a & 15) < limit);
-            case 0x93, 0x94 -> require(a < limit && (words[pc + 1] & 255) < limit
-                    && Short.toUnsignedInt(words[pc + 1]) >>> 8 < limit);
             default -> require(a < limit);
         }
     }
@@ -251,14 +249,9 @@ record DexExceptionGraph(List<Node> nodes) {
         return op >= 0x0a && op <= 0x0c;
     }
 
-    // 只为当前白名单中可能抛错的操作码查询异常表.
+    // 构图和结构化共享同一套异常来源, 不用源码表达式的外形判断能否跨越保护边界.
     static boolean canThrow(int op) {
-        return switch (op) {
-            case 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x22, 0x26, 0x27, 0x93, 0x94, 0xb3, 0xb4,
-                    0xd3, 0xd4, 0xdb, 0xdc -> true;
-            default -> DexArrayOp.width(op) != 0 || DexFilledArray.supports(op) || isInvoke(op)
-                    || op >= 0x52 && op <= 0x6d;
-        };
+        return DexEffects.of(op).canThrow();
     }
 
     // 将格式错误和预算超限统一交给读取方处理.

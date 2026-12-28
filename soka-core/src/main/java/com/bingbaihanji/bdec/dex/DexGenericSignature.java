@@ -69,6 +69,21 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
         return parser.method(proto);
     }
 
+    /** 按字段描述符核对单个参数化类型, 不引入类变量或外部声明. */
+    static String field(String signature, ClassDesc expected) {
+        // 复用父类模式逐层检查元数, 不允许原始泛型或白名单外的类型.
+        var parser = new Parser(signature, owner -> -1, name -> {}, true);
+        // 父类模式仅禁止直接实参使用通配符, 字段要求所有层都是具体类型.
+        if (expected == null || signature.indexOf('*') >= 0 || signature.indexOf('+') >= 0
+                || signature.indexOf('-') >= 0) {
+            throw new IllegalArgumentException();
+        }
+        parser.expect('L');
+        Type field = parser.classType(parser.owner(), 0);
+        parser.finish();
+        return field.checked(expected);
+    }
+
     /** 空串表示无类签名. 其余仅接受无界形参和唯一的 Object 父类, 保留声明顺序. */
     static List<String> classVariables(String signature) {
         var parser = new Parser(signature, owner -> -1, name -> {}, false);
@@ -93,6 +108,12 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
     /** 仅解析一个参数化父类. 自定义声明由调用方核准, 元数为零表示已确认非泛型. */
     static Parent parent(String signature, String expectedParent, ToIntFunction<String> customArity,
                          Consumer<String> verifyType) {
+        return parent(signature, expectedParent, customArity, verifyType, false);
+    }
+
+    // 单继承接口以 Object 开头, 后续只能出现与 class_def 唯一父接口一致的参数化类型.
+    static Parent parent(String signature, String expectedParent, ToIntFunction<String> customArity,
+                         Consumer<String> verifyType, boolean interfaceEdge) {
         if (!DexTypes.validOwner(expectedParent) || customArity == null || verifyType == null
                 || expectedParent.equals("java/lang/Object") || INDEPENDENT_INTERFACES.contains(expectedParent)
                 || EXCLUSIVE_INTERFACES.contains(expectedParent) || expectedParent.equals("java/lang/Class")
@@ -102,6 +123,9 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
         var parser = new Parser(signature, customArity, verifyType, true);
         if (parser.take('<')) {
             parser.classDeclarations();
+        }
+        if (interfaceEdge) {
+            parser.expectObject();
         }
         // 直接比较原始内部名, 不把数组或擦除相同的变量当作父类.
         parser.expect('L');

@@ -45,7 +45,8 @@ final class DexGenericBindings {
                 names = DexGenericSignature.classVariables(signature);
             } else {
                 var parent = DexGenericSignature.parent(signature, workspace.genericParent(owner),
-                        name -> variables(name).size(), name -> workspace.verifySignatureType(name, caller));
+                        name -> variables(name).size(), name -> workspace.verifySignatureType(name, caller),
+                        workspace.genericInterface(owner));
                 parents.put(owner, parent);
                 names = parent.variables();
             }
@@ -90,7 +91,7 @@ final class DexGenericBindings {
         require((receiver == null) == (op == 0x71 || op == 0x77));
         require(receiver == null || !receiver.endsWith("[]"));
         String owner = receiver == null ? null : receiver.split("<", 2)[0].replace('.', '/');
-        var resolved = workspace.genericTarget(target, caller, op, owner);
+        var resolved = workspace.genericTarget(target, caller, op, owner, arguments);
         List<String> variables = receiver == null ? List.of() : variables(resolved.owner());
         var declaration = parse(resolved.signature(), MethodTypeDesc.ofDescriptor(target.descriptor()), variables);
         require(declaration.parameters().size() == arguments.size() && !declaration.prefix().contains(" & "));

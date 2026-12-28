@@ -25,14 +25,20 @@ final class DexGenericFlow {
     static Map<Integer, String> resolve(DexGenericSignature signature, DexExceptionGraph graph,
                                         DexExceptionSsa reaching, short[] words, Map<Integer, String> parameters,
                                         Map<Integer, DexTypedCall> calls, Map<Integer, Integer> moves,
-                                        Map<Integer, String> erased, DexGenericBindings bindings) {
+                                        Map<Integer, String> erased, DexGenericBindings bindings,
+                                        Map<Integer, DexCode.Field> fields) {
         var flow = new DexGenericFlow(reaching, moves, parameters);
         var declarations = new HashMap<Integer, String>();
         var casts = new HashMap<Integer, String>();
         for (var node : graph.nodes()) {
             int pc = node.pc();
             int op = words[pc] & 255;
-            if (op == 0x12) {
+            if (op == 0x62 || op == 0x54) {
+                var field = fields.get(Short.toUnsignedInt(words[pc + 1]));
+                require(field != null && !field.sourceType().isEmpty() && field.isStatic() == (op == 0x62));
+                flow.values.put(pc, field.sourceType());
+                declarations.put(pc, field.sourceType());
+            } else if (op == 0x12) {
                 if ("I".equals(erased.get(pc))) {
                     flow.values.put(pc, "int");
                 } else if ((words[pc] & 0xf000) == 0) {

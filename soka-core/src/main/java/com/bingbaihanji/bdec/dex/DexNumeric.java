@@ -6,13 +6,13 @@ import javax.lang.model.SourceVersion;
 
 /** 数值指令的寄存器和类型约束. 一元转换的 right 为 -1, 二元运算的两侧共用 input. */
 record DexNumeric(int dest, String result, int left, String input, int right, String operator, int width) {
-    // 只识别数值转换, int 和 long 加减乘和浮点运算, 宽度以 16 位指令单元计.
+    // 只识别数值转换, int 和 long 四则运算和取余和浮点运算, 宽度以 16 位指令单元计.
     static int width(int op) {
-        if ((op >= 0x81 && op <= 0x8f) || (op >= 0xb0 && op <= 0xb2)
-                || (op >= 0xbb && op <= 0xbd) || (op >= 0xc6 && op <= 0xcf)) {
+        if ((op >= 0x81 && op <= 0x8f) || (op >= 0xb0 && op <= 0xb4)
+                || (op >= 0xbb && op <= 0xbf) || (op >= 0xc6 && op <= 0xcf)) {
             return 1;
         }
-        return (op >= 0x90 && op <= 0x92) || (op >= 0x9b && op <= 0x9d)
+        return (op >= 0x90 && op <= 0x94) || (op >= 0x9b && op <= 0x9f)
                 || (op >= 0xa6 && op <= 0xaf) ? 2 : 0;
     }
 
@@ -69,19 +69,19 @@ record DexNumeric(int dest, String result, int left, String input, int right, St
         return new DexNumeric(dest, result, source, input, -1, cast, 1);
     }
 
-    // 两种编码归一到 23x 操作码, 整数不接管可能抛出算术异常的除法和取余.
+    // 两种编码归一到 23x 操作码, 整数除余的异常边由副作用模型保留.
     private static DexNumeric binary(int op, int dest, int left, int right, int units) {
         String type = switch (op) {
-            case 0x90, 0x91, 0x92 -> "I";
-            case 0x9b, 0x9c, 0x9d -> "J";
+            case 0x90, 0x91, 0x92, 0x93, 0x94 -> "I";
+            case 0x9b, 0x9c, 0x9d, 0x9e, 0x9f -> "J";
             default -> op < 0xab ? "F" : "D";
         };
         String operator = switch (op) {
             case 0x90, 0x9b, 0xa6, 0xab -> "+";
             case 0x91, 0x9c, 0xa7, 0xac -> "-";
             case 0x92, 0x9d, 0xa8, 0xad -> "*";
-            case 0xa9, 0xae -> "/";
-            case 0xaa, 0xaf -> "%";
+            case 0x93, 0x9e, 0xa9, 0xae -> "/";
+            case 0x94, 0x9f, 0xaa, 0xaf -> "%";
             default -> throw new IllegalArgumentException("非法二元数值操作码: " + op);
         };
         return new DexNumeric(dest, type, left, type, right, operator, units);
