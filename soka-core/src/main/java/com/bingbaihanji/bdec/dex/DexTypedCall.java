@@ -70,6 +70,12 @@ record DexTypedCall(DexCode.Method method, int receiver, List<Argument> argument
             require(index < count);
             int slot = DexInvokeDecoder.registerAt(range, encoded, index++);
             String type = param.descriptorString();
+            // 标记在原始原型中保留. 这里只按单字读取, 单独校验空值和实际桥接后才允许省略.
+            if (type.endsWith("-IA;")) {
+                require(type.startsWith("L") && method.name().equals("<init>") && (op == 0x70 || op == 0x76)
+                        && index == count && DexConstructorBridge.hasMarker(method.descriptor()));
+                type = "Ljava/lang/Object;";
+            }
             if (DexTypedRegisters.width(type) == 2) {
                 require(index < count && DexInvokeDecoder.registerAt(range, encoded, index++) == slot + 1);
             }

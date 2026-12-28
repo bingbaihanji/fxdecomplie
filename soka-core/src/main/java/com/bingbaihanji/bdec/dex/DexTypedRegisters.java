@@ -3,7 +3,8 @@ package com.bingbaihanji.bdec.dex;
 /** 直线代码的寄存器文件, 每个定义保留精确的 DEX 类型和对应的源码表达式. */
 final class DexTypedRegisters {
     /** 不可变的值允许重叠移动在覆盖旧槽后继续使用原表达式. */
-    private record Value(String descriptor, String expression, int width, String generic, boolean sharedNull) {}
+    private record Value(String descriptor, String expression, int width, String generic, boolean sharedNull,
+                         Integer compact) {}
 
     // 只在起始槽保存定义, 宽值的第二槽和未定义槽都不可单独读取.
     private final Value[] starts;
@@ -55,12 +56,25 @@ final class DexTypedRegisters {
 
     // 源码泛型只属于当前定义. move 保留证据, 擦除 PHI 和寄存器重用不继承旧实参.
     void put(int slot, String descriptor, String expression, String generic) {
-        write(slot, new Value(descriptor, expression, width(descriptor), generic, false));
+        write(slot, new Value(descriptor, expression, width(descriptor), generic, false, null));
     }
 
     // 只由 SSA 核准的零定义写入. 普通读取保持 Object 静态类型, 调用实参按目标原型另行定型.
     void putSharedNull(int slot) {
-        write(slot, new Value("Ljava/lang/Object;", "((java.lang.Object) null)", 1, "", true));
+        write(slot, new Value("Ljava/lang/Object;", "((java.lang.Object) null)", 1, "", true, null));
+    }
+
+    // 同一零定义可同时表示数字和空引用, 但 move 和 move-object 只保留各自的类别.
+    void putSharedInteger(int slot, int bits, boolean nullable) {
+        if (bits < -8 || bits > 7 || nullable && bits != 0) {
+            throw new IllegalArgumentException("非法共享常量");
+        }
+        write(slot, new Value("I", Integer.toString(bits), 1, "", nullable, bits));
+    }
+
+    // 普通变量不参与使用点常量转换.
+    Integer sharedInteger(int slot) {
+        return valueAt(slot).compact();
     }
 
     // 证据属于当前值而非槽或表达式文本, 复制和分支快照沿用原定义.
@@ -108,6 +122,14 @@ final class DexTypedRegisters {
         int source = units == 1 ? word >>> 12 : Short.toUnsignedInt(words[pc + units - 1]);
         // 先读取完整定义, 再检查指令类别并写入, 允许源和目标相差一槽.
         Value value = valueAt(source);
+        if (value.sharedNull() && value.compact() != null && (op >= 7 || op <= 3)) {
+            if (op >= 7) {
+                putSharedNull(dest);
+            } else {
+                putSharedInteger(dest, 0, false);
+            }
+            return units;
+        }
         boolean compatible = switch (value.descriptor().charAt(0)) {
             case 'J', 'D' -> op >= 4 && op <= 6;
             case 'L', '[' -> op >= 7;

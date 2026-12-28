@@ -104,24 +104,42 @@ record DexNumeric(int dest, String result, int left, String input, int right, St
         };
     }
 
-    // SSA 只在 int-to-float 的使用点允许有符号 short 提升, 不改变定义本身的类型.
+    // 保留 SSA 入口名. 只允许整数运算的 int 输入提升, long 移位只有距离满足该条件.
     static boolean acceptsShortPromotion(int op, String actual, String expected) {
-        return op == 0x82 && "S".equals(actual) && "I".equals(expected);
+        if (!"I".equals(expected)) {
+            return false;
+        }
+        if (op == 0x82) {
+            return "S".equals(actual);
+        }
+        // 将 2addr 归一到对应的 23x 操作码, 不接纳调用, 返回或其他类型转换.
+        int base = op >= 0xb0 && op <= 0xcf ? op - 0x20 : op;
+        return isNarrowInteger(actual) && (base == 0x7b || base == 0x7c
+                || (base >= 0x90 && base <= 0x9a) || (base >= 0xa3 && base <= 0xa5));
+    }
+
+    // boolean 虽然也占单槽, 但不能参与 Java 整型提升.
+    private static boolean isNarrowInteger(String type) {
+        return "B".equals(type) || "S".equals(type) || "C".equals(type);
     }
 
     // 从左到右读取旧定义, 不折叠同槽运算或改写浮点运算顺序.
     String expression(DexTypedRegisters slots) {
-        // int-to-float 是唯一输入为 I 且输出为 F 的指令. short 的全部取值均可精确表示为 float.
-        boolean promote = input.equals("I") && result.equals("F") && slots.descriptor(left).equals("S");
-        String first = operand(slots.read(left, promote ? "S" : input));
+        String first = operand(slots, left, input);
         if (right == -1) {
             return operator.startsWith("(") ? operator + " " + first : operator + first;
         }
-        return first + " " + operator + " " + operand(slots.read(right, rightInput()));
+        return first + " " + operator + " " + operand(slots, right, rightInput());
     }
 
-    // 简单变量直接使用, 复合表达式加括号以固定转换范围和运算优先级.
-    private static String operand(String expression) {
+    // 按原类型读取, 由 Java 对 byte 和 short 做符号扩展, 对 char 做零扩展.
+    private String operand(DexTypedRegisters slots, int slot, String expected) {
+        String actual = slots.descriptor(slot);
+        boolean integerOp = right >= 0 || result.equals("I");
+        boolean shortToFloat = result.equals("F") && "S".equals(actual);
+        boolean promote = expected.equals("I") && ((integerOp && isNarrowInteger(actual)) || shortToFloat);
+        String expression = slots.read(slot, promote ? actual : expected);
+        // 复合表达式加括号以固定转换范围和运算优先级.
         return SourceVersion.isIdentifier(expression) ? expression : "(" + expression + ")";
     }
 }

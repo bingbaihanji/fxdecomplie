@@ -29,6 +29,8 @@ final class DexTypedSsa {
     private final Set<Integer> constants = new HashSet<>();
     // 按定义地址标记需要在使用点分别定型的空引用, 不按寄存器号传播.
     private final BitSet sharedNulls = new BitSet();
+    // 仅记录可逐使用点重放的紧凑整数, 不能把普通整数变量当作布尔或引用.
+    private final BitSet sharedIntegers = new BitSet();
     private final Map<Integer, String> joinedReturns = new HashMap<>();
     private final Map<Integer, DexArrayOp> arrays = new java.util.LinkedHashMap<>();
     private final Map<Integer, DexFilledArray> filled = new HashMap<>();
@@ -105,6 +107,7 @@ final class DexTypedSsa {
         }
         reaching = DexExceptionSsa.analyzeWide(graph, code.registers(), code.inputs(), writes, wideWrites, wideInputs);
         resolveArrays(words);
+        constrainBooleanChoices(words);
         solve(reaching, workspace, owner, words);
         inputs = solveLiveness(words, code.registers());
         for (var node : graph.nodes()) {
@@ -173,9 +176,22 @@ final class DexTypedSsa {
         return types.getOrDefault(pc, wideWrites.contains(pc) ? "J" : "I");
     }
 
-    // 只有同一条 const/4 零确实被不同引用类型使用时才单独发射.
+    // 同一定义同时具有不同引用类型或引用与整数约束.
     boolean sharedNull(int pc) {
         return pc >= 0 && sharedNulls.get(pc);
+    }
+
+    // 每个定义独立保存类型证据, 不让后续的槽复用改变解释.
+    boolean sharedInteger(int pc) {
+        return pc >= 0 && sharedIntegers.get(pc);
+    }
+
+    // 被隐藏的构造器标记必须来自唯一的零常量, 不能跳过普通引用求值.
+    void verifyNullMarker(int pc, int slot, short[] words) {
+        var sources = reaching.sources(pc, slot);
+        require(sources.size() == 1);
+        int source = sources.iterator().next();
+        require(constants.contains(source) && (words[source] & 0xf0ff) == 0x12);
     }
 
     // 写入和读取分开记录. 即使 2addr 覆盖输入, 也从执行前的定义读取.
@@ -490,20 +506,57 @@ final class DexTypedSsa {
         }
     }
 
-    // 同一常量通常只能有一种解释. 仅允许已证明的 const/4 零跨对象和数组类型复用.
+    // 只重放已证明无副作用的 const/4. 先检查每个目标的值域, 再合并来源, 不依赖遍历顺序.
     private void constrainConstant(int source, short word, String expected) {
         require(wideWrites.contains(source) == (DexTypedRegisters.width(expected) == 2));
         boolean reference = expected.startsWith("L") || expected.startsWith("[");
         boolean compact = (word & 255) == 0x12;
-        if (compact && reference) {
-            require((word & 0xf000) == 0);
+        int bits = word >> 12;
+        if (compact) {
+            require(!reference || bits == 0);
+            require(!expected.equals("Z") || bits == 0 || bits == 1);
+            require(!expected.equals("C") || bits >= 0);
         }
         String prior = types.putIfAbsent(source, expected);
         if (prior != null && !prior.equals(expected)) {
-            require(compact && reference && (prior.startsWith("L") || prior.startsWith("[")));
-            sharedNulls.set(source);
-            types.put(source, "Ljava/lang/Object;");
+            boolean priorReference = prior.startsWith("L") || prior.startsWith("[");
+            require(compact && (reference || "IZBSC".contains(expected)) && (priorReference || "IZBSC".contains(prior)));
+            if (reference || priorReference) {
+                sharedNulls.set(source);
+            }
+            if (!reference || !priorReference) {
+                sharedIntegers.set(source);
+            }
+            types.put(source, sharedInteger(source) ? "I" : "Ljava/lang/Object;");
         }
+    }
+
+    // 与已知布尔定义判等时, 只为完全由紧凑常量组成的 PHI 添加布尔约束. 不改写普通整数比较.
+    private void constrainBooleanChoices(short[] words) {
+        for (var node : graph.nodes()) {
+            int pc = node.pc();
+            int op = words[pc] & 255;
+            if (op != 0x32 && op != 0x33) {
+                continue;
+            }
+            int left = words[pc] >>> 8 & 15;
+            int right = Short.toUnsignedInt(words[pc]) >>> 12;
+            boolean knownLeft = knownBoolean(pc, left);
+            if (!knownLeft && !knownBoolean(pc, right)) {
+                continue;
+            }
+            int slot = knownLeft ? right : left;
+            var sources = reaching.sources(pc, slot);
+            if (sources.size() > 1 && sources.stream().allMatch(s -> constants.contains(s) && (words[s] & 255) == 0x12)) {
+                uses.add(new Use(pc, slot, "Z"));
+            }
+        }
+    }
+
+    // 只用原型或已解析的指令类型作为证据, 不根据寄存器号推测类型.
+    private boolean knownBoolean(int pc, int slot) {
+        var definitions = reaching.sources(pc, slot);
+        return definitions.size() == 1 && "Z".equals(types.get(definitions.iterator().next()));
     }
 
     // 各使用点分别穿透 move 链, 不让另一条路径的已访问标记截断 PHI. 所有遍历共享总预算.

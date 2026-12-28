@@ -12,7 +12,9 @@ import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
 /** 类型化调用的异常分派. 每条异常边使用调用前的槽定义, 不传播未完成的 move-result. */
 final class DexTypedTry {
     private final short[] words;
-    private final int registers;
+    // 同步区和普通异常分派共享同一次指令解码与活跃性分析.
+    private final DexCode code;
+    private final DexTypedSsa ssa;
     private final DexTypedMethod method;
     private final String result;
     private final List<DexCode.Handler> handlers;
@@ -27,15 +29,16 @@ final class DexTypedTry {
     private int join = -1;
 
     // 校验异常边界与有序分派, 不把非连续的保护区提升成大 try.
-    DexTypedTry(DexCode code, String result, DexTypedMethod method, String header, DexExceptionGraph graph) {
+    DexTypedTry(DexCode code, String result, DexTypedMethod method, String header, DexTypedSsa ssa) {
         this.method = method;
         this.result = result;
         words = code.units();
-        registers = code.registers();
+        this.code = code;
+        this.ssa = ssa;
         handlers = code.handlers();
         source = new StringBuilder(header);
         var first = handlers.getFirst();
-        for (var node : graph.nodes()) {
+        for (var node : ssa.graph().nodes()) {
             indexes.put(node.pc(), indexes.size());
             nodes.put(node.pc(), node);
         }
@@ -52,7 +55,7 @@ final class DexTypedTry {
     }
 
     // 仅对单个空臂证明受检异常. Thread.join() 是 final, 子类符号引用也必须有真实的 Thread 父边.
-    private void checkTyped(DexCode.Handler region, DexTypedSsa ssa) {
+    private void checkTyped(DexCode.Handler region) {
         if (handlers.size() != 1 || !"java/lang/InterruptedException".equals(region.type())) {
             DexCatchArms.checkTyped(handlers);
             return;
@@ -82,16 +85,16 @@ final class DexTypedTry {
     }
 
     // 所有分支必须终止或汇合, 并且每条原始指令恰有一个来源位置.
-    DexFrontend.Preview emit(DexTypedRegisters slots, DexTypedSsa ssa) {
+    DexFrontend.Preview emit(DexTypedRegisters slots) {
         var region = handlers.getFirst();
         if (region.type() == null) {
-            return synchronizedReturn(slots, ssa, region);
+            return synchronizedReturn(slots, region);
         }
         append(0, region.start(), slots, false, 0);
         if (multipleRanges()) {
             return emitShared(slots, region);
         }
-        checkTyped(region, ssa);
+        checkTyped(region);
         shared = slots.copy();
         var exceptional = slots.copy();
         write("    try {");
@@ -155,7 +158,7 @@ final class DexTypedTry {
     }
 
     // 只消除完整的释放与重抛序列. 返回值已经在锁内求出, 返回指令本身只读一个稳定的槽.
-    private DexFrontend.Preview synchronizedReturn(DexTypedRegisters slots, DexTypedSsa ssa, DexCode.Handler h) {
+    private DexFrontend.Preview synchronizedReturn(DexTypedRegisters slots, DexCode.Handler h) {
         int enter = h.start() - 1;
         int handler = h.target();
         int exit = handler - 2;
@@ -166,11 +169,18 @@ final class DexTypedTry {
         require(register(exit) == lock && register(handler + 1) == lock
                 && register(handler) != lock && register(handler + 2) == register(handler));
         for (var node : nodes.values()) {
-            if (node.pc() >= h.start() && node.pc() < exit) {
-                require(!ssa.writesSlot(node.pc(), lock));
+            int pc = node.pc();
+            if (pc >= h.start() && pc < exit && ssa.writesSlot(pc, lock)) {
+                // 仅在已释放的直达返回尾部允许覆盖锁槽. lockedBody 还要确认没有其他跳入路径.
+                require(nodes.containsKey(pc - 1) && op(pc - 1) == 0x1e && register(pc - 1) == lock
+                        && returnedConstant(pc));
             }
         }
-        append(0, enter, slots, false, 0);
+        if (result.equals("V") && firstControl(0, enter) < enter) {
+            append(DexMonitorPrefix.emit(code, method, slots, enter, ssa), 0);
+        } else {
+            append(0, enter, slots, false, 0);
+        }
         String type = slots.descriptor(lock);
         require(type.startsWith("L") || type.startsWith("["));
         mark(enter, false);
@@ -226,12 +236,20 @@ final class DexTypedTry {
                 break;
             }
             if (op(pc) == 0x1e) {
-                require(register(pc) == register(exit) && pc + 2 == end && op(pc + 1) == op(exit + 1));
+                require(register(pc) == register(exit) && op(end - 1) == op(exit + 1));
+                require(pc + 2 == end || pc + 3 == end && returnedConstant(pc + 1));
                 mark(pc, true);
-                append(pc + 1, end, slots, true, depth);
+                if (pc + 3 == end) {
+                    mark(pc + 1, true);
+                    mark(pc + 2, false);
+                    String literal = DexTypedMethod.literal(result, words[pc + 1] >> 12);
+                    write("    ".repeat(depth + 1) + "return " + literal + ";");
+                } else {
+                    append(pc + 1, end, slots, true, depth);
+                }
                 return true;
             }
-            var test = DexCondition.read(words, pc, registers).orElseThrow(IllegalArgumentException::new);
+            var test = DexCondition.read(words, pc, code.registers()).orElseThrow(IllegalArgumentException::new);
             int body = pc + 2;
             int after = test.target();
             boolean bridge = op(body) >= 0x28 && op(body) <= 0x2a;
@@ -243,8 +261,17 @@ final class DexTypedTry {
                 body = test.target();
             }
             require(body < after && after <= end);
-            mark(pc, false);
             String indent = "    ".repeat(depth + 1);
+            var tail = ssa.graph().nodes().get(indexes.get(after) - 1);
+            if (!bridge && tail.pc() > body && op(tail.pc()) >= 0x28 && op(tail.pc()) <= 0x2a
+                    && tail.next().getFirst() != exit) {
+                int merge = tail.next().getFirst();
+                require(after < merge && merge <= end);
+                lockedChoice(pc, test, tail.pc(), merge, slots, depth);
+                start = merge;
+                continue;
+            }
+            mark(pc, false);
             write(indent + "if (" + DexPureChoice.predicate(slots, test, !bridge) + ") {");
             var branch = slots.copy();
             if (!lockedBody(body, after, branch, depth + 1, exit)) {
@@ -254,6 +281,35 @@ final class DexTypedTry {
             start = after;
         }
         return false;
+    }
+
+    // 两臂独立求值, 只在各自末尾转存, 公共字段写入及其异常边仍留在汇合点.
+    private void lockedChoice(int pc, DexCondition test, int jump, int merge, DexTypedRegisters slots, int depth) {
+        String predicate = DexPureChoice.predicate(slots, test, true);
+        var choice = DexMonitorChoice.decode(method, ssa, slots, result, pc, jump, test.target(), merge);
+        String indent = "    ".repeat(depth + 1);
+        for (var item : choice.values()) {
+            write(indent + item.type() + " " + item.name() + ";");
+        }
+        mark(pc, false);
+        write(indent + "if (" + predicate + ") {");
+        append(choice.first(), depth + 1);
+        for (var item : choice.values()) {
+            write(indent + "    " + item.name() + " = " + item.first() + ";");
+        }
+        mark(jump, true);
+        write(indent + "} else {");
+        append(choice.second(), depth + 1);
+        for (var item : choice.values()) {
+            write(indent + "    " + item.name() + " = " + item.second() + ";");
+        }
+        write(indent + "}");
+    }
+
+    // 释放后求值仅接受不可抛出且直接返回的常量, 不把字段读取或调用移入锁内.
+    private boolean returnedConstant(int pc) {
+        return op(pc) == 0x12 && (op(pc + 1) == 0xf || op(pc + 1) == 0x11)
+                && (register(pc) & 15) == register(pc + 1);
     }
 
     // 两个 const/4 恰好产生相反的布尔值, 且唯一出口只返回该槽.

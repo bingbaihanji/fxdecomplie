@@ -34,7 +34,7 @@ final class DexCodeReader {
     private static final int FIELD_FLAGS = VISIBILITY | AccessFlags.ACC_STATIC | AccessFlags.ACC_FINAL
             | AccessFlags.ACC_VOLATILE | AccessFlags.ACC_TRANSIENT;
     // DEX 特有的构造器和同步声明标记.
-    private static final int ACC_CONSTRUCTOR = 0x10000;
+    static final int ACC_CONSTRUCTOR = 0x10000;
     private static final int ACC_DECLARED_SYNCHRONIZED = 0x20000;
     private static final int DIRECT_FLAGS = AccessFlags.ACC_STATIC | AccessFlags.ACC_PRIVATE | ACC_CONSTRUCTOR;
     private static final int NO_CODE = AccessFlags.ACC_NATIVE | AccessFlags.ACC_ABSTRACT;
@@ -142,8 +142,30 @@ final class DexCodeReader {
 
         // 保留注解中的真实外围类和成员标志, 不能用 class_def 的可见性替代.
         Optional<DexMemberClass> memberClass(String owner) {
+            return enclosure(owner).map(Enclosure::member);
+        }
+
+        // 仅返回直接外围类的内部名. 匿名类的外围方法是否静态由工作区核对声明.
+        Optional<String> enclosingOwner(String owner) {
+            return enclosure(owner).filter(e -> e.member() == null
+                    || (e.member().accessFlags() & AccessFlags.ACC_STATIC) == 0)
+                    .map(e -> e.member() == null ? e.method().owner() : e.member().enclosing());
+        }
+
+        // 原始 method_id 不携带方法修饰符, 不能据此认定存在外围实例.
+        Optional<DexCode.Method> enclosingMethod(String owner) {
+            return enclosure(owner).map(Enclosure::method);
+        }
+
+        // 单方法模式允许放弃不支持的字段签名. 消除访问器时不能把这种情况当作普通字段.
+        boolean hasFieldSignature(int fieldId, int fieldCount) {
+            return reader.fieldSignatures(reader.dex.getInt(entry + 20), fieldCount, false).containsKey(fieldId);
+        }
+
+        // 任一系统注解损坏都不能提供部分捕获证据.
+        private Optional<Enclosure> enclosure(String owner) {
             try {
-                return reader.memberClass(entry, owner);
+                return reader.enclosure(entry, owner);
             } catch (IllegalArgumentException | IndexOutOfBoundsException | BufferUnderflowException invalid) {
                 return Optional.empty();
             }
@@ -240,8 +262,11 @@ final class DexCodeReader {
         return new Metadata(node, single, List.copyOf(methodIds));
     }
 
+    /** 具名成员与方法内匿名类的外围证据互斥, 恰有一项非空. */
+    private record Enclosure(DexMemberClass member, DexCode.Method method) {}
+
     // 只在当前 class_def 的类注解集合中取证, 不从字段或方法注解补全缺失项.
-    private Optional<DexMemberClass> memberClass(int entry, String owner) {
+    private Optional<Enclosure> enclosure(int entry, String owner) {
         if (!classOwner(dex.getInt(entry)).equals(owner)) {
             return Optional.empty();
         }
@@ -261,8 +286,9 @@ final class DexCodeReader {
         checkData(set + 4, size * 4);
         int previous = -1;
         String enclosing = null;
+        DexCode.Method method = null;
         String simpleName = null;
-        int flags = 0;
+        int flags = -1;
         for (int i = 0; i < size; i++) {
             int offset = dex.getInt(set + 4 + i * 4);
             checkData(offset, 3);
@@ -272,28 +298,59 @@ final class DexCodeReader {
             require(visibility <= 2 && type > previous);
             previous = type;
             switch (classOwner(type)) {
-                case "dalvik/annotation/EnclosingMethod" -> { return Optional.empty(); }
+                case "dalvik/annotation/EnclosingMethod" -> {
+                    require(method == null && enclosing == null && visibility == 2 && uleb(cursor) == 1);
+                    method = enclosingMethod(cursor);
+                    require(!method.owner().equals(owner));
+                }
                 case "dalvik/annotation/EnclosingClass" -> {
-                    require(enclosing == null && visibility == 2 && uleb(cursor) == 1);
+                    require(enclosing == null && method == null && visibility == 2 && uleb(cursor) == 1);
                     var value = memberElement(cursor, "value", "Ljava/lang/Class;");
                     require(value.text().startsWith("L"));
                     enclosing = value.text().substring(1, value.text().length() - 1);
                 }
                 case "dalvik/annotation/InnerClass" -> {
-                    require(simpleName == null && visibility == 2 && uleb(cursor) == 2);
+                    require(flags == -1 && visibility == 2 && uleb(cursor) == 2);
                     flags = (int) memberElement(cursor, "accessFlags", "I").bits();
-                    simpleName = memberElement(cursor, "name", "Ljava/lang/String;").text();
+                    require(flags >= 0 && stringMatches(uleb(cursor), "name"));
+                    var name = DexEncodedValue.read(cursor, this::stringLiteral, this::typeText);
+                    require(name.valueType() == null || "Ljava/lang/String;".equals(name.valueType()));
+                    simpleName = name.text();
                 }
             }
+        }
+        int classFlags = dex.getInt(entry + 4);
+        if (method != null) {
+            // 匿名类必须显式携带 VALUE_NULL, 不能把缺失的 InnerClass 或具名局部类当成匿名类.
+            require(simpleName == null && flags == classFlags && (flags & ~AccessFlags.ACC_FINAL) == 0);
+            return Optional.of(new Enclosure(null, method));
         }
         if (simpleName == null || enclosing == null) {
             return Optional.empty();
         }
         var member = new DexMemberClass(flags, simpleName, enclosing);
-        return member.matches(owner, dex.getInt(entry + 4)) ? Optional.of(member) : Optional.empty();
+        return member.matches(owner, classFlags) ? Optional.of(new Enclosure(member, null)) : Optional.empty();
     }
 
-    // encoded_annotation 的元素按名称索引排序, 不接受匿名类的 VALUE_NULL 或同宽异型值.
+    // VALUE_METHOD 是 1 到 4 字节的小端无符号索引, 只接受可解析的类, 方法名和完整原型.
+    private DexCode.Method enclosingMethod(ByteBuffer cursor) {
+        require(stringMatches(uleb(cursor), "value"));
+        int header = Byte.toUnsignedInt(cursor.get());
+        int width = (header >>> 5) + 1;
+        require((header & 0x1f) == 0x1a && width <= Integer.BYTES);
+        int index = 0;
+        for (int i = 0; i < width; i++) {
+            index |= Byte.toUnsignedInt(cursor.get()) << (i * Byte.SIZE);
+        }
+        int entry = methods.at(index);
+        String owner = classOwner(dex.getChar(entry));
+        String name = memberText(dex.getInt(entry + 4), MAX_MEMBER_NAME);
+        String descriptor = referenceDescriptor(dex.getChar(entry + 2));
+        require(DexTypes.validName(name) || name.equals("<init>") && descriptor.endsWith(")V"));
+        return new DexCode.Method(owner, name, descriptor, -1);
+    }
+
+    // encoded_annotation 的元素按名称索引排序, 不接受同宽异型值.
     private DexEncodedValue memberElement(ByteBuffer cursor, String key, String descriptor) {
         require(stringMatches(uleb(cursor), key));
         var value = DexEncodedValue.read(cursor, this::stringLiteral, this::typeText);
@@ -327,13 +384,18 @@ final class DexCodeReader {
         }
         int expected = dispatch(method.accessFlags(), iface);
         require(op == expected || op == expected + 6);
-        int index = metadata.node().methods().indexOf(method);
-        require(index >= 0);
-        int selected = metadata.methodIds().get(index);
-        var declaration = annotations(dex.getInt(entry + 20), selected);
+        var declaration = methodAnnotations(entry, metadata, method);
         String signature = declaration.signature();
         require(!signature.isEmpty() && declaration.exceptions().isEmpty() && signature.indexOf('^') < 0);
         return signature;
+    }
+
+    // 用实际声明所在文件的索引查找异常和签名, 不要求被调方法本身也能还原.
+    Annotations methodAnnotations(int entry, Metadata metadata, DexCode.Method method) {
+        int index = metadata.node().methods().indexOf(method);
+        require(index >= 0);
+        int selected = metadata.methodIds().get(index);
+        return annotations(dex.getInt(entry + 20), selected);
     }
 
     // 仅在该类唯一定义所属的字节缓冲区中定位回调.
@@ -474,8 +536,8 @@ final class DexCodeReader {
         }
         var result = readCode(selectedCode, selectedFlags, proto, declared, classEntry, declarations,
                 annotations(dex.getInt(classEntry + 20), selectedId));
-        if (name.equals("<init>")) {
-            // 前导常量和复制由类型化路径逐条核准. 不允许越过其他有副作用的指令搜索 super.
+        if (name.equals("<init>") && !DexConstructorBridge.hasMarker(proto.descriptorString())) {
+            // 合成委托的同类构造调用单独验证. 普通构造器不允许越过其他有副作用的指令搜索 super.
             progress.stage = DexDiagnostic.Reason.SUPER_CONSTRUCTOR;
             short[] words = result.units();
             String parent = classOwner(dex.getInt(classEntry + 8));
@@ -978,9 +1040,12 @@ final class DexCodeReader {
                     references.put(id, method);
                     continue;
                 }
-                require(type.startsWith("L") && DexTypes.validType(type) && (constructor || DexTypes.validName(name)));
-                int flags = -1;
                 int current = dex.getInt(classEntry);
+                // 只保留跨类静态访问器的原名, 后续仍须按真实声明核准分派和源码别名.
+                boolean accessor = ownerId != current && kind == 0x71 && DexNestAccessor.matches(name);
+                require(type.startsWith("L") && DexTypes.validType(type)
+                        && (constructor || DexTypes.validName(name) || accessor));
+                int flags = -1;
                 if (ownerId == current) {
                     flags = declarations.getOrDefault(id, -1);
                     boolean isInterface = (dex.getInt(classEntry + 4) & AccessFlags.ACC_INTERFACE) != 0;
@@ -1002,7 +1067,7 @@ final class DexCodeReader {
                     // 重复的 type_id 不能把未声明的本类方法伪装成外部引用.
                     require(!typeMatches(current, type));
                 }
-                String descriptor = referenceDescriptor(dex.getChar(entry + 2));
+                String descriptor = referenceDescriptor(dex.getChar(entry + 2), constructor && ownerId != current);
                 require(!constructor || descriptor.endsWith(")V"));
                 references.put(id, new DexCode.Method(type.substring(1, type.length() - 1), name, descriptor, flags));
             } catch (IllegalArgumentException | BufferUnderflowException invalid) {
@@ -1068,7 +1133,7 @@ final class DexCodeReader {
         return referenceDescriptor(index, false);
     }
 
-    // 合成构造器末尾的 D8 标记仅保留在声明表, 不作为可发射的源码类型或调用原型.
+    // 合成构造器末尾的 D8 标记仅保留在原始元数据中, 不作为可发射的源码类型.
     private String referenceDescriptor(int index, boolean syntheticInit) {
         int entry = protos.at(index);
         String result = typeText(dex.getInt(entry + 4));

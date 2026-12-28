@@ -186,7 +186,7 @@ final class DexTypedMethod {
                 return new DexLoopRegions(code, ssa, this, result, text.toString(), roots, live)
                         .emitGuarded(slots, guard);
             }
-            return new DexTypedTry(code, result, this, text.toString(), ssa.graph()).emit(slots, ssa);
+            return new DexTypedTry(code, result, this, text.toString(), ssa).emit(slots);
         }
         progress.stage = cyclic ? Reason.LOOP : Reason.BRANCH;
         if (!init && !clinit && (words[words.length - 1] & 255) == 0x27
@@ -425,6 +425,13 @@ final class DexTypedMethod {
         String receiver;
         if (field == null) {
             var ref = code.fieldRefs().get(index);
+            if (!constructor && op == 0x54 && ref != null && ref.owner().equals(owner)
+                    && ref.name().matches("this\\$[0-9]+")) {
+                require(slots.read(word >>> 12, "L" + owner + ";").equals("this"));
+                slots.put(word >>> 8 & 15, ref.descriptor(), workspace.outerReceiver(ref));
+                structural.add(pc);
+                return;
+            }
             field = workspace.field(ref, owner);
             receiver = workspace.argument(slots, word >>> 12, "L" + ref.owner() + ";");
         } else {
@@ -504,8 +511,16 @@ final class DexTypedMethod {
         require(((word & 255) == 0x70 || (word & 255) == 0x76)
                 && method.owner().equals(target) && method.name().equals("<init>"));
         require(call.receiver() == slot && call.result().equals("V"));
+        boolean bridge = DexConstructorBridge.hasMarker(method.descriptor());
+        if (bridge) {
+            require(call.arguments().getLast().slot() != slot);
+            ssa.verifyNullMarker(invoke, call.arguments().getLast().slot(), words);
+            workspace.verifyBridge(method, owner, code, invoke);
+        }
         var args = new ArrayList<String>();
-        for (var arg : call.arguments()) {
+        int count = call.arguments().size() - (bridge ? 1 : 0);
+        for (int i = 0; i < count; i++) {
+            var arg = call.arguments().get(i);
             require(slot < arg.slot() || slot >= arg.slot() + DexTypedRegisters.width(arg.type()));
             args.add(workspace.argument(slots, arg.slot(), arg.type()));
         }
@@ -516,7 +531,9 @@ final class DexTypedMethod {
             String action = workspace.action(method, owner, call.arguments().getFirst().type(), args.getFirst());
             bind(pc, slot, "Ljava/lang/Runnable;", action);
         } else {
-            workspace.verifyConstructor(method, owner);
+            if (!bridge) {
+                workspace.verifyConstructor(method, owner);
+            }
             String descriptor = "L" + target + ";";
             bind(pc, slot, descriptor, "new " + workspace.type(descriptor, owner) + "(" + String.join(", ", args) + ")");
         }
@@ -529,6 +546,10 @@ final class DexTypedMethod {
         var method = decoded.method();
         boolean stat = decoded.receiver() < 0;
         boolean parent = DexInvokeDecoder.isSuper(op);
+        if (DexNestAccessor.matches(method.name())) {
+            require(stat && ssa.sourceType(pc) == null && !method.owner().matches("(?:p|value)[0-9]+(?:/.*)?"));
+            return invokeAccessor(pc, decoded);
+        }
         if (parent) {
             // 不能把同类型参数或被覆盖的 this 槽改写成对当前实例的父类调用.
             require(!stat && slots.read(decoded.receiver(), "L" + owner + ";").equals("this")
@@ -577,7 +598,31 @@ final class DexTypedMethod {
                     : slots.read(arg.slot(), slots.descriptor(arg.slot())));
         }
         String call = receiver + "." + method.name() + "(" + String.join(", ", args) + ")";
-        String result = decoded.result();
+        return finishInvocation(pc, decoded.result(), call, inferred);
+    }
+
+    // 实例访问器的首参是经过核准的外围实例. 其他实参继续按桥接原型逐项绑定.
+    private int invokeAccessor(int pc, DexTypedCall decoded) {
+        var method = decoded.method();
+        var args = new ArrayList<String>();
+        String receiver = null;
+        for (var arg : decoded.arguments()) {
+            if (receiver == null && !DexNestAccessor.staticMethod(method.name())) {
+                receiver = slots.read(arg.slot(), arg.type());
+            } else {
+                require(slots.generic(arg.slot()).isEmpty());
+                args.add(workspace.argument(slots, arg.slot(), arg.type(), owner));
+            }
+        }
+        require(receiver != null || DexNestAccessor.staticMethod(method.name()));
+        String call = workspace.expandAccessor(owner, method, receiver, args);
+        int next = words[pc + 3] & 255;
+        require(!DexNestAccessor.fieldRead(method.name()) || next >= 10 && next <= 12);
+        return finishInvocation(pc, decoded.result(), call, "");
+    }
+
+    // 普通调用和访问器展开共享结果宽度检查与指令行号.
+    private int finishInvocation(int pc, String result, String call, String inferred) {
         int next = Short.toUnsignedInt(words[pc + 3]);
         if ((next & 255) >= 10 && (next & 255) <= 12) {
             require(!result.equals("V") && (next & 255) == 10 + kind(result));
@@ -606,6 +651,12 @@ final class DexTypedMethod {
 
         var value = (ConstantValue) step.instruction().operands().getFirst();
         long bits = ((Number) value.value()).longValue();
+        if (ssa.sharedInteger(pc)) {
+            require(op == 0x12);
+            slots.putSharedInteger(slot, (int) bits, ssa.sharedNull(pc));
+            structural.add(pc);
+            return size;
+        }
         if (ssa.sharedNull(pc)) {
             require(bits == 0 && op == 0x12);
             slots.putSharedNull(slot);

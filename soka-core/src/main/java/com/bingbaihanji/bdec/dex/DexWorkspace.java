@@ -37,6 +37,8 @@ final class DexWorkspace {
     private final boolean indexed;
     private final Map<String, Optional<DexCodeReader.Definition>> definitions = new HashMap<>();
     private final Map<String, DexCodeReader.Metadata> metadata = new HashMap<>();
+    // 同一个回调多次读取外围实例时只验证一次创建点, 不跨工作区保存.
+    private final Map<DexCode.FieldRef, String> captures = new HashMap<>();
     private final DexHierarchy hierarchy = new DexHierarchy(this::node);
 
     // 空输入仅供已解码的单方法验证使用.
@@ -123,6 +125,11 @@ final class DexWorkspace {
     void verifyOuterCapture(String owner, DexCode code, String descriptor) {
         var member = definition(owner).flatMap(d -> d.memberClass(owner)).orElseThrow(IllegalArgumentException::new);
         require(!Modifier.isStatic(member.accessFlags()) && descriptor.equals("L" + member.enclosing() + ";"));
+        captureField(owner, code, descriptor);
+    }
+
+    // 构造器声明与回调中的外围读取必须使用同一个字段.
+    private DexCode.FieldRef captureField(String owner, DexCode code, String descriptor) {
         var words = code.units();
         int self = code.registers() - code.inputs();
         require(words.length >= 6 && self >= 0 && self < 15 && (words[0] & 255) == 0x5b
@@ -135,6 +142,69 @@ final class DexWorkspace {
         require(fields.size() == 1 && fields.getFirst().name().equals(ref.name())
                 && fields.getFirst().descriptor().equals(descriptor)
                 && fields.getFirst().flags() == (Modifier.FINAL | AccessFlags.ACC_SYNTHETIC));
+        return ref;
+    }
+
+    // 只消除唯一构造器中保存的外围实例. 方法内匿名类还要核对声明方法不是静态方法.
+    String outerReceiver(DexCode.FieldRef ref) {
+        return captures.computeIfAbsent(ref, this::verifyCapture);
+    }
+
+    // 注解, 保存指令和实际创建点须同时成立.
+    private String verifyCapture(DexCode.FieldRef ref) {
+        String owner = ref.owner();
+        var def = definition(owner).orElseThrow(IllegalArgumentException::new);
+        String outer = def.enclosingOwner(owner).orElseThrow(IllegalArgumentException::new);
+        require(owner.startsWith(outer + "$") && ref.descriptor().equals("L" + outer + ";"));
+        require(definition(outer).isPresent());
+        var parent = node(outer).orElseThrow(IllegalArgumentException::new);
+        require(DexMemberClass.validClassFlags(parent.flags()) && !libraries.contains(outer));
+        var constructors = node(owner).orElseThrow(IllegalArgumentException::new).methods().stream()
+                .filter(m -> m.name().equals("<init>")).toList();
+        require(constructors.size() == 1 && constructors.getFirst().descriptor().startsWith("(" + ref.descriptor()));
+        var init = def.read(owner, "<init>" + constructors.getFirst().descriptor()).orElseThrow(IllegalArgumentException::new);
+        require(ref.equals(captureField(owner, init, ref.descriptor())));
+        DexNestAccessor.verifyCapture(init, constructors.getFirst().descriptor());
+        def.enclosingMethod(owner).ifPresent(method -> {
+            DexNestAccessor.verifyEnclosingMethod(parent, method);
+            var creation = definition(outer).orElseThrow(IllegalArgumentException::new)
+                    .read(outer, method.name() + method.descriptor()).orElseThrow(IllegalArgumentException::new);
+            DexCaptureSite.verify(creation, constructors.getFirst());
+        });
+        return type(ref.descriptor(), outer) + ".this";
+    }
+
+    // 先核准桥接体, 再按真实声明检查私有性与异常. 不能只根据访问器名称拼接源码.
+    String expandAccessor(String caller, DexCode.Method target, String receiver, List<String> args) {
+        String outer = target.owner();
+        require(target.accessFlags() == -1 && !outer.equals(caller) && !libraries.contains(outer));
+        var local = definition(caller).orElseThrow(IllegalArgumentException::new);
+        String qualifier = type("L" + outer + ";", outer);
+        if (receiver == null) {
+            require(local.memberClass(caller).filter(m -> m.enclosing().equals(outer)).isPresent());
+            var hierarchy = new DexHierarchy(this::staticNode);
+            verifyQualifierRoot(hierarchy, outer, caller, qualifier);
+            String scope = outer;
+            while (true) {
+                verifyQualifierRoot(hierarchy, outer, scope, qualifier);
+                if (!scope.contains("$")) {
+                    break;
+                }
+                scope = definition(scope).orElseThrow(IllegalArgumentException::new).memberClass(scope)
+                        .orElseThrow(IllegalArgumentException::new).enclosing();
+            }
+            receiver = qualifier;
+        } else {
+            require(local.enclosingOwner(caller).filter(outer::equals).isPresent() && receiver.equals(qualifier + ".this"));
+        }
+        var def = definition(outer).orElseThrow(IllegalArgumentException::new);
+        var accessor = def.read(outer, target.name() + target.descriptor()).orElseThrow(IllegalArgumentException::new);
+        accessorName(outer, target.name(), target.descriptor(), accessor.accessFlags());
+        String expression = DexNestAccessor.expand(accessor, target, receiver, args);
+        var declarations = metadata.get(outer);
+        require(declarations != null && DexMemberClass.validClassFlags(declarations.node().flags()));
+        DexNestAccessor.verifyMember(accessor, def, declarations);
+        return expression;
     }
 
     // 构造器只声明自身简单名. 私有成员只能在已核准的同一外围声明内引用.
@@ -168,7 +238,16 @@ final class DexWorkspace {
         if (!exported && !internal && !current.equals(caller)) {
             // 兄弟成员之间不能仅凭共同前缀授予私有访问权. 对调用者也逐级证明相同的外围声明.
             require(caller != null && caller.startsWith(current + "$"));
-            localMemberName(caller, caller, false, false);
+            var anonymous = definition(caller).flatMap(d -> d.enclosingMethod(caller));
+            if (anonymous.isPresent()) {
+                // 仅授予匿名类对直接外围类所声明成员的访问权, 不递归猜测多层捕获.
+                var method = anonymous.get();
+                require(caller.startsWith(method.owner() + "$") && definition(owner).orElseThrow(IllegalArgumentException::new)
+                        .memberClass(owner).filter(m -> m.enclosing().equals(method.owner())).isPresent());
+                DexNestAccessor.verifyEnclosingMethod(node(method.owner()).orElseThrow(IllegalArgumentException::new), method);
+            } else {
+                localMemberName(caller, caller, false, false);
+            }
         }
         return constructor ? names.getLast() : current.replace('/', '.') + "." + String.join(".", names);
     }
@@ -447,6 +526,11 @@ final class DexWorkspace {
 
     // 空引用在每个使用点按实际原型定型, 防止无类型 null 选中另一重载.
     String argument(DexTypedRegisters slots, int slot, String expected, String caller) {
+        Integer bits = slots.sharedInteger(slot);
+        if (bits != null && "IZBSC".contains(expected)) {
+            String literal = DexTypedMethod.literal(expected, bits);
+            return "BSC".contains(expected) ? "((" + type(expected) + ") " + literal + ")" : literal;
+        }
         if (slots.isSharedNull(slot)) {
             require(expected.startsWith("L") || expected.startsWith("["));
             return "((" + type(expected, caller) + ") null)";
@@ -495,6 +579,11 @@ final class DexWorkspace {
         String source = owner.contains("$")
                 ? libraries.sourceName(owner, declarations::unshadowed).orElseThrow(IllegalArgumentException::new)
                 : DexTypes.sourceName(owner);
+        verifyQualifierRoot(declarations, owner, caller, source);
+    }
+
+    // 已验证的本地嵌套类也必须检查限定名首段, 防止静态调用绑定到同名字段.
+    private void verifyQualifierRoot(DexHierarchy declarations, String owner, String caller, String source) {
         String root = source.split("\\.", 2)[0];
         require(!root.matches("(?:p|value)[0-9]+") && declarations.unshadowed(caller, root));
         if (owner.contains("/")) {
@@ -617,6 +706,33 @@ final class DexWorkspace {
             exceptions = libraries.exceptions(parent, key);
         }
         for (String thrown : exceptions) {
+            require(handled(code, pc, thrown));
+        }
+    }
+
+    // 仅在同一已证明的外围类中消除桥接, 不把非法标记名传入普通 Java 类型解析.
+    void verifyBridge(DexCode.Method target, String caller, DexCode code, int pc) {
+        String owner = target.owner();
+        var def = definition(owner).orElseThrow(IllegalArgumentException::new);
+        var member = def.memberClass(owner).orElseThrow(IllegalArgumentException::new);
+        require(Modifier.isStatic(member.accessFlags()) && (member.enclosing().equals(caller)
+                || definition(caller).flatMap(d -> d.memberClass(caller)).filter(m -> m.enclosing().equals(owner)).isPresent()));
+        String marker = DexConstructorBridge.marker(target);
+        boolean found = false;
+        for (byte[] bytes : candidates.apply(marker)) {
+            require(!Thread.currentThread().isInterrupted());
+            var candidate = DexCodeReader.locate(bytes, marker);
+            if (candidate.isPresent()) {
+                require(!found && candidate.get().isEmptyD8Marker());
+                found = true;
+            }
+        }
+        require(found);
+        var bridge = def.read(owner, "<init>" + target.descriptor()).orElseThrow(IllegalArgumentException::new);
+        var method = DexConstructorBridge.delegate(bridge, target);
+        var body = def.read(owner, "<init>" + method.descriptor()).orElseThrow(IllegalArgumentException::new);
+        require(body.signature().isEmpty() && body.accessFlags() == method.accessFlags());
+        for (String thrown : body.exceptions()) {
             require(handled(code, pc, thrown));
         }
     }

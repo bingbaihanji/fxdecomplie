@@ -83,7 +83,7 @@ final class DexConstructorPairs {
     }
 
     // 先收集全部非顺序入口, 包括后方回跳和未实际触发的处理器入口. 不比较两端的异常分派.
-    private static BitSet alternateEntries(DexCode code, DexExceptionGraph graph, int length) {
+    static BitSet alternateEntries(DexCode code, DexExceptionGraph graph, int length) {
         var entries = new BitSet(length);
         int end = 0;
         for (var node : graph.nodes()) {

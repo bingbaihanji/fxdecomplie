@@ -143,7 +143,7 @@ public final class DexFrontend {
         int split = key.indexOf('(');
         String name = key.substring(0, split);
         int flags = code.accessFlags();
-        if (code.inputs() > 255) {
+        if (code.inputs() > 255 || DexConstructorBridge.hasMarker(key)) {
             return Optional.empty();
         }
         if (DexNestAccessor.matches(name)) {
