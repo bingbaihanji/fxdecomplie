@@ -18,7 +18,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-/** 恢复每轮有独立清理的整数循环. 只接受直线循环体和一对分别退出与回到循环头的清理臂. */
+/** 恢复每轮有一层或两层清理的整数循环. 只接受直线循环体和一对分别退出与回到循环头的清理臂. */
 final class DexLoopFinally {
     // 每个请求独立建图, 指令序号只用于异常表.
     private final DexCode code;
@@ -49,15 +49,16 @@ final class DexLoopFinally {
         indexes.put(words.length, indexes.size());
     }
 
-    /** 供整数原型分支调用. 只接收静态方法和单一 catch-all, 不猜测其他入口的类型. */
+    /** 供整数原型分支调用. 双层时除了循环体, 三份内层清理各有一个外层 catch-all. */
     static Optional<DexFrontend.Preview> emit(DexCode code, String owner, String name, String[] params) {
         try {
             require(code != null && params != null && DexTypes.validOwner(owner) && DexTypes.validName(name));
             int flags = code.accessFlags();
             require(Modifier.isStatic(flags)
                     && (flags & ~(Modifier.STATIC | Modifier.FINAL | 7)) == 0 && Integer.bitCount(flags & 7) <= 1);
-            require(code.exceptions().isEmpty() && params.length == code.inputs() && code.handlers().size() == 1
-                    && code.handlers().getFirst().type() == null);
+            require(code.exceptions().isEmpty() && "".equals(code.signature()) && params.length == code.inputs());
+            require((code.handlers().size() == 1 || code.handlers().size() == 4)
+                    && code.handlers().stream().allMatch(handler -> handler.type() == null));
             return Optional.of(new DexLoopFinally(code, owner).method(name, params));
         } catch (IllegalArgumentException | IndexOutOfBoundsException invalid) {
             return Optional.empty();
@@ -85,17 +86,21 @@ final class DexLoopFinally {
         int exit = edges.getLast();
         require(op(exit) == 0x0f && edges.getFirst() == handler.start());
         String result = read(inputs, register(exit));
+        boolean nested = code.handlers().size() == 4;
+        if (nested) {
+            writer.write("try {").newLine().indent();
+        }
         writer.write("try {").newLine().indent();
         var slots = inputs.clone();
         int split = body(handler, slots);
-        exits(split, head, exit, slots, handler);
+        exits(split, head, exit, slots, nested);
         writer.dedent().write('}').newLine();
         mark(exit, false);
         writer.write("return ").write(result).write(';').newLine().dedent().write('}').newLine();
         require(lines.keySet().equals(nodes.keySet()));
-        var protection = new DexFrontend.Protection(indexes.get(handler.start()), indexes.get(handler.end()),
-                indexes.get(handler.target()), null);
-        return new DexFrontend.Preview(writer.toString(), lines, structural, List.of(protection));
+        var protections = code.handlers().stream().map(h -> new DexFrontend.Protection(
+                indexes.get(h.start()), indexes.get(h.end()), indexes.get(h.target()), null)).toList();
+        return new DexFrontend.Preview(writer.toString(), lines, structural, protections);
     }
 
     // 调用失败时尚未写回结果. 保持每次求值独立成句, 后继调用和清理自然读取当时的参数值.
@@ -105,7 +110,7 @@ final class DexLoopFinally {
         while (!DexCondition.supports(op(pc))) {
             int opcode = op(pc);
             if (DexExceptionGraph.canThrow(opcode)) {
-                require(nodes.get(pc).handlers().equals(code.handlers()));
+                require(nodes.get(pc).handlers().equals(List.of(handler)));
                 protectedAction = true;
             }
             mark(pc, false);
@@ -132,12 +137,14 @@ final class DexLoopFinally {
     }
 
     // 从两条正常边的尾指令判定方向, 不依赖清理副本在文件中的排列顺序.
-    private void exits(int split, int head, int exit, Variable[] slots, DexCode.Handler handler) {
+    private void exits(int split, int head, int exit, Variable[] slots, boolean nested) {
         var edges = nodes.get(split).next();
         int first = edges.getFirst();
         int second = edges.getLast();
-        int left = next(first);
-        int right = next(second);
+        int leftCleanup = nested ? afterInner(first) : first;
+        int rightCleanup = nested ? afterInner(second) : second;
+        int left = next(leftCleanup);
+        int right = next(rightCleanup);
         boolean firstLoops = jump(left, head);
         require(firstLoops != jump(right, head));
         int stop = firstLoops ? right : left;
@@ -149,31 +156,62 @@ final class DexLoopFinally {
         mark(firstLoops ? left : right, true);
         writer.write("continue;").newLine().dedent();
 
-        // 异常臂必须保存异常, 执行同一清理, 再原样重抛. 保存槽不能覆盖清理实参.
-        int caught = handler.target();
+        int caught = code.handlers().getFirst().target();
+        if (nested) {
+            int outer = code.handlers().get(1).target();
+            cleanup(first, second, caught, outer);
+            writer.dedent();
+            caught = outer;
+        }
+        cleanup(leftCleanup, rightCleanup, caught, -1);
+    }
+
+    // 同一层的三份清理必须调用同一方法并读取相同的形参槽. 最外层失败直接离开方法.
+    private void cleanup(int first, int second, int caught, int outer) {
         require(op(caught) == 0x0d);
-        int cleanup = next(caught);
-        int rethrow = next(cleanup);
+        int exceptional = next(caught);
+        int rethrow = outer < 0 ? next(exceptional) : afterInner(exceptional);
         require(op(rethrow) == 0x27 && register(rethrow) == register(caught));
-        require(nodes.get(rethrow).handlers().isEmpty());
-        var action = cleanupCall(cleanup);
-        require(action.resultType().equals(JavaType.VOID) && action.equals(cleanupCall(first))
-                && action.equals(cleanupCall(second)));
-        require(action.arguments().stream().noneMatch(arg -> arg.slot() == register(caught)));
+        if (outer >= 0) {
+            // 内层清理抛出的新异常和清理成功后重抛的旧异常必须走同一外层分派.
+            require(outer != caught);
+            requireOuter(first, next(first), outer);
+            requireOuter(second, next(second), outer);
+            requireOuter(exceptional, rethrow + nodes.get(rethrow).width(), outer);
+            require(nodes.get(rethrow).handlers().equals(nodes.get(exceptional).handlers()));
+        } else {
+            require(nodes.get(first).handlers().isEmpty() && nodes.get(second).handlers().isEmpty()
+                    && nodes.get(exceptional).handlers().isEmpty() && nodes.get(rethrow).handlers().isEmpty());
+        }
+        var action = call(exceptional, inputs);
+        require(action.resultType().equals(JavaType.VOID) && action.equals(call(first, inputs))
+                && action.equals(call(second, inputs)));
+        // 内层保存的异常在外层入口仍可能占用整数槽, 不能只排除当前层的保存槽.
+        int innerSlot = register(code.handlers().getFirst().target());
+        require(action.arguments().stream().noneMatch(arg -> arg.slot() == register(caught)
+                || arg.slot() == innerSlot));
         mark(caught, true);
         mark(rethrow, true);
         writer.write("} finally {").newLine().indent();
-        mark(first, true);
-        mark(second, true);
-        mark(cleanup, true);
+        for (int pc : List.of(first, second, exceptional)) {
+            mark(pc, true);
+            if (outer >= 0 && op(next(pc)) == 0) {
+                mark(next(pc), true);
+            }
+        }
         invoke(action);
         writer.write(';').newLine().dedent().write('}').newLine();
     }
 
-    // 清理只能读取形参槽, 且其失败不能再次进入当前处理器.
-    private DexInvokeDecoder.Call cleanupCall(int pc) {
-        require(nodes.get(pc).handlers().isEmpty());
-        return call(pc, inputs);
+    // debug 可能在内层清理后插入一条 nop, 不能跨过其他操作寻找外层调用或重抛.
+    private int afterInner(int pc) {
+        int following = next(pc);
+        return op(following) == 0 ? next(following) : following;
+    }
+
+    // 按实际指令边界验证保护范围, 不按副本在文件中的排列顺序推断异常边.
+    private void requireOuter(int start, int end, int outer) {
+        require(nodes.get(start).handlers().equals(List.of(new DexCode.Handler(start, end, outer, null))));
     }
 
     // 仅解码静态整数调用, 排除限定名被局部变量遮蔽的情况.

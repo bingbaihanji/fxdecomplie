@@ -18,6 +18,9 @@ final class DexTypedSsa {
     private record Use(int pc, int slot, String type) {}
 
     private final DexExceptionGraph graph;
+    private final DexWorkspace workspace;
+    private final String owner;
+    private int joinBudget = 65_536;
     private final Map<Integer, DexTypedCall> calls = new HashMap<>();
     private final Map<Integer, Integer> writes = new HashMap<>();
     private final Set<Integer> wideWrites = new HashSet<>();
@@ -38,6 +41,8 @@ final class DexTypedSsa {
     // 泛型输入按定义编号绑定, 不能因两者擦除相同而把不同的类型变量视为相等.
     DexTypedSsa(DexCode code, String owner, MethodTypeDesc proto, DexWorkspace workspace,
                 DexGenericSignature signature, DexGenericBindings bindings) {
+        this.workspace = workspace;
+        this.owner = owner;
         graph = DexExceptionGraph.read(code);
         var parameters = new HashMap<Integer, String>();
         var wideInputs = new HashSet<Integer>();
@@ -122,10 +127,12 @@ final class DexTypedSsa {
         } else if (op >= 10 && op <= 12) {
             define(pc, a, call(pc - 3).result());
         } else if (op == 13) {
-            var handler = code.handlers().stream().filter(h -> h.target() == pc).findFirst()
+            // catch-all 或不同类型共享入口时, 不能把首个处理器的窄类型当成唯一来源.
+            String caught = code.handlers().stream().filter(h -> h.target() == pc)
+                    .map(h -> h.type() == null ? "java/lang/Throwable" : h.type())
+                    .reduce((left, right) -> left.equals(right) ? left : "java/lang/Throwable")
                     .orElseThrow(IllegalArgumentException::new);
-            require(handler.type() != null);
-            define(pc, a, "L" + handler.type() + ";");
+            define(pc, a, "L" + caught + ";");
         } else if (op >= 0xf && op <= 0x11) {
             uses.add(new Use(pc, a, result));
         } else if (op >= 0x12 && op <= 0x19) {
@@ -235,18 +242,20 @@ final class DexTypedSsa {
         }
     }
 
-    // 只为正常边循环计算活跃入口. move 和条件本身没有固定类型, 不能只看类型约束表.
+    // 每条指令入口按值的首槽记录活跃集. move, throw 和条件的读取不在类型约束表中.
     Map<Integer, BitSet> loopInputs(short[] words, int registers) {
         var live = new HashMap<Integer, BitSet>();
         for (var node : graph.nodes()) {
             int pc = node.pc();
-            require(node.handlers().isEmpty());
+            int op = words[pc] & 255;
             var reads = new BitSet(registers);
             live.put(pc, reads);
             if (moves.containsKey(pc)) {
                 reads.set(moves.get(pc));
             }
-            if (DexCondition.supports(words[pc] & 255)) {
+            if (op == 0x27) {
+                reads.set(Short.toUnsignedInt(words[pc]) >>> 8);
+            } else if (DexCondition.supports(op)) {
                 var test = DexCondition.readSigned(words, pc, registers).orElseThrow(IllegalArgumentException::new);
                 reads.set(test.left());
                 if (test.right() >= 0) {
@@ -257,20 +266,26 @@ final class DexTypedSsa {
         for (var use : uses) {
             live.get(use.pc()).set(use.slot());
         }
-        // 从空集单调扩张, 只杀掉当前指令覆盖的首槽. 通过到达定义另行核准宽值完整性.
+        // 从指令自身的读取集单调扩张, 处理器回边也参与不动点计算.
         int budget = 65536;
         boolean changed;
         do {
             changed = false;
             for (var node : graph.nodes().reversed()) {
-                require(--budget >= 0);
+                budget -= 1 + node.handlers().size();
+                require(budget >= 0);
                 int pc = node.pc();
                 var next = new BitSet(registers);
                 for (int target : node.next()) {
                     next.or(live.get(target));
                 }
-                if (writes.containsKey(pc)) {
-                    next.clear(writes.get(pc));
+                // 只有正常完成才覆盖目的槽. 异常边看到写入前的值, 包括宽写入覆盖的第二槽.
+                Integer dest = writes.get(pc);
+                if (dest != null) {
+                    next.clear(dest, dest + (wideWrites.contains(pc) ? 2 : 1));
+                }
+                for (var handler : node.handlers()) {
+                    next.or(live.get(handler.target()));
                 }
                 var current = live.get(pc);
                 next.andNot(current);
@@ -303,6 +318,37 @@ final class DexTypedSsa {
     // 入口上缺失定义或存在宽度冲突时, 不能生成 Java 局部变量.
     void verifyLive(int pc, int slot) {
         require(!reaching.sources(pc, slot).isEmpty());
+    }
+
+    // 遍历所有到达定义而非采用第一条边的类型. 无真实来源的复制环不能证明引用类型.
+    String loopReference(int pc, int slot) {
+        var pending = new ArrayDeque<>(reaching.sources(pc, slot));
+        var seen = new HashSet<Integer>();
+        var descriptors = new HashSet<String>();
+        while (!pending.isEmpty()) {
+            require(--joinBudget >= 0);
+            int definition = pending.removeFirst();
+            if (!seen.add(definition)) {
+                continue;
+            }
+            if (moves.containsKey(definition)) {
+                var sources = reaching.sources(definition, moves.get(definition));
+                require(sources.size() <= joinBudget - pending.size());
+                pending.addAll(sources);
+            } else {
+                String type = types.get(definition);
+                require(type != null && (type.startsWith("L") || type.startsWith("[")));
+                descriptors.add(type);
+            }
+        }
+        require(!descriptors.isEmpty());
+        return descriptors.size() == 1 ? descriptors.iterator().next()
+                : workspace.joinReferences(descriptors, "Ljava/lang/Object;", owner);
+    }
+
+    // 每次转存都按实际来源验证, 不用向下强转修补不相容的回边.
+    boolean acceptsLoopInput(String actual, String target) {
+        return workspace.accepts(actual, target);
     }
 
     // 归纳变量只能来自入口定义和唯一更新. 其他被循环覆盖的槽必须在每次使用前重新赋值.
@@ -357,6 +403,9 @@ final class DexTypedSsa {
                 require(!sources.isEmpty() && budget >= 0);
                 for (int source : sources) {
                     if (moves.containsKey(source)) {
+                        // 穿透复制前核对指令类别, 避免窄复制被追溯成完整宽值或异常对象.
+                        require(wideWrites.contains(source) == (DexTypedRegisters.width(use.type()) == 2));
+                        require(((words[source] & 255) >= 7) == (use.type().startsWith("L") || use.type().startsWith("[")));
                         pending.add(new Use(source, moves.get(source), use.type()));
                     } else if (constants.contains(source)) {
                         require(wideWrites.contains(source) == (DexTypedRegisters.width(use.type()) == 2));

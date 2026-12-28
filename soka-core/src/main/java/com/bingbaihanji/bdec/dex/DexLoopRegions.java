@@ -30,6 +30,9 @@ final class DexLoopRegions {
     private int row = 2;
     private int depth = 1;
     private int suffix;
+    // 捕获臂只接收各抛出点执行前的活跃值, 绝不能读取失败指令的目标寄存器.
+    private DexLoopCatch guard;
+    private Join exceptional;
 
     // 索引指令边界, 不在操作数字中寻找 goto 或分支.
     DexLoopRegions(DexCode code, DexTypedSsa ssa, DexTypedMethod method, String result, String header,
@@ -48,14 +51,23 @@ final class DexLoopRegions {
         }
     }
 
-    // 仅消费有完整退出路径的区域. 每条指令必须恰好归属一个语句或结构位置.
+    // 保护表保留原始指令区间, 不以 Java 的 try 词法范围反推 PC.
+    DexFrontend.Preview emitGuarded(DexTypedRegisters slots, DexLoopCatch plan) {
+        guard = plan;
+        return emit(slots, List.of(plan.loop()));
+    }
+
+    // 仅消费有完整退出路径的区域. 额外出口必须是由当前分支独占的内联返回.
     DexFrontend.Preview emit(DexTypedRegisters slots, List<DexNaturalLoops.Loop> loops) {
         for (var loop : loops) {
-            require(loop.exits().size() == 1);
-            int end = loop.exits().iterator().next();
+            int exit = normalExit(loop);
+            int end = guard == null ? exit : guard.handler().target();
             require(end > loop.header());
             for (int pc : nodes.keySet()) {
-                require(loop.body().contains(pc) == (pc >= loop.header() && pc < end));
+                if (loop.body().contains(pc) != (pc >= loop.header() && pc < end)) {
+                    require(loop.exits().contains(pc) && pc < end && pc > loop.header()
+                            && DexLoopCatch.isReturn(words[pc] & 255));
+                }
             }
             headers.put(loop.header(), loop);
         }
@@ -64,7 +76,12 @@ final class DexLoopRegions {
         lines.replaceAll((pc, line) -> Math.min(line, row - 1) + declarations.size());
         String source = header + String.join("", declarations) + body + "}\n";
         require(source.length() <= 65536);
-        return new DexFrontend.Preview(source, lines, structural, List.of());
+        return new DexFrontend.Preview(source, lines, structural, guard == null ? List.of() : List.of(guard.protection()));
+    }
+
+    // 主出口位于回跳指令之后, 其余内联返回必须在循环体内完整消费.
+    private static int normalExit(DexNaturalLoops.Loop loop) {
+        return loop.exits().stream().mapToInt(Integer::intValue).max().orElseThrow(IllegalArgumentException::new);
     }
 
     /** 内层分支只能跳向当前层的循环头或出口. */
@@ -77,15 +94,26 @@ final class DexLoopRegions {
         while (pc < end) {
             var nested = headers.remove(pc);
             if (nested != null) {
-                int exit = nested.exits().iterator().next();
+                int exit = normalExit(nested);
                 require(exit <= end);
                 state = loop(nested, exit, state);
                 pc = exit;
                 continue;
             }
+            if (words[pc] == 0) {
+                mark(pc++, true);
+                continue;
+            }
             int from = pc;
             while (pc < end && !headers.containsKey(pc)) {
                 var node = nodes.get(pc);
+                if (!node.handlers().isEmpty()) {
+                    if (pc != from) {
+                        break;
+                    }
+                    require(exceptional != null);
+                    exceptional.transfer(state);
+                }
                 int op = words[pc] & 255;
                 if (node.next().size() != 1 || op >= 0x28 && op <= 0x2a) {
                     break;
@@ -104,6 +132,13 @@ final class DexLoopRegions {
             var test = condition(pc);
             int target = test.target();
             mark(pc, false);
+            if (target == pc + 3 && target <= end && DexLoopCatch.isReturn(words[pc + 2] & 255)) {
+                open("if (" + DexPureChoice.predicate(state, test, true) + ") {");
+                append(method.segment(pc + 2, target, result, state.copy(), true));
+                close();
+                pc = target;
+                continue;
+            }
             if (frame != null && (target == frame.entry.pc || target == frame.exit.pc)) {
                 boolean again = target == frame.entry.pc;
                 open("if (" + DexPureChoice.predicate(state, test, false) + ") {");
@@ -140,13 +175,22 @@ final class DexLoopRegions {
 
     // 回边和出口各有独立的 PHI. 条件回边在本轮局部变量仍可见时求值.
     private DexTypedRegisters loop(DexNaturalLoops.Loop loop, int exit, DexTypedRegisters state) {
-        var tail = previous.get(exit);
+        int bodyEnd = guard == null ? exit : guard.handler().target();
+        var tail = previous.get(bodyEnd);
+        require(bodyEnd == exit || isGoto(tail.pc()));
         require(loop.latches().contains(tail.pc()) && tail.next().getLast() == loop.header());
-        var entry = new Join(loop.header(), exit, loop.header(), state);
-        var out = new Join(loop.header(), exit, exit, state);
+        var entry = new Join(loop.header(), bodyEnd, loop.header(), state);
+        var out = new Join(loop.header(), bodyEnd, exit, state);
         // 无跨轮活跃更新的自旋分支不属于此路径, 沿用原有拒绝策略.
         require(!entry.changes.isEmpty());
         entry.transfer(state);
+        if (guard != null) {
+            var handler = guard.handler();
+            exceptional = new Join(loop.header(), handler.end(), handler.target(), entry.state);
+            // Java 不分析异常发生前必经的赋值. 初始快照也必须有确切的入口定义.
+            exceptional.transfer(entry.state);
+            open("try {");
+        }
         open("while (true) {");
         var end = sequence(loop.header(), tail.pc(), entry.state.copy(), new Frame(entry, out));
         if (isGoto(tail.pc())) {
@@ -161,11 +205,34 @@ final class DexLoopRegions {
             entry.transfer(end);
         }
         close();
+        if (guard != null) {
+            emitCatch(exit, out);
+        }
         require(out.ready);
         return out.state;
     }
 
-    /** 仅为本区间内重定义且在目标处活跃的槽分配 PHI, 每个前驱均须提供同类型的值. */
+    // 独立处理器必须直线返回. 共用返回时只交付异常路径的值, 不复制返回指令.
+    private void emitCatch(int exit, Join out) {
+        var handler = guard.handler();
+        int pc = handler.target();
+        var saved = exceptional.state;
+        exceptional = null;
+        depth--;
+        open("} catch (" + DexTypes.sourceName(handler.type()) + " caught) {");
+        if (pc == exit) {
+            out.transfer(saved);
+        } else {
+            if ((words[pc] & 255) == 0x0d) {
+                saved.put(Short.toUnsignedInt(words[pc]) >>> 8, "L" + handler.type() + ";", "caught");
+                mark(pc++, true);
+            }
+            append(method.segment(pc, exit, result, saved, true));
+        }
+        close();
+    }
+
+    /** 仅为本区间内重定义且在目标处活跃的槽分配 PHI, 每个前驱均须提供可赋值的值. */
     private final class Join {
         private final int pc;
         private final int startPc;
@@ -189,8 +256,14 @@ final class DexLoopRegions {
             var copies = new ArrayList<String>();
             var pendingWrites = new HashSet<String>();
             for (int slot = changes.nextSetBit(0); slot >= 0; slot = changes.nextSetBit(slot + 1)) {
-                String type = incoming.descriptor(slot);
-                require(type.length() == 1);
+                String actual = incoming.descriptor(slot);
+                String type = ready ? state.descriptor(slot) : actual;
+                if (!ready && actual.length() > 1) {
+                    // 泛型循环不能只凭擦除结果声明 PHI, 避免把类型变量改写成 Object.
+                    require(code.signature().isEmpty());
+                    type = ssa.loopReference(pc, slot);
+                }
+                require(ssa.acceptsLoopInput(actual, type));
                 String javaType = DexTypedMethod.type(type);
                 if (!ready) {
                     String name = freshName();
@@ -198,7 +271,7 @@ final class DexLoopRegions {
                     state.put(slot, type, name);
                 }
                 String dest = state.read(slot, type);
-                String value = incoming.read(slot, type);
+                String value = incoming.read(slot, actual);
                 if (!dest.equals(value)) {
                     if (pendingWrites.contains(value)) {
                         String saved = freshName();

@@ -234,20 +234,13 @@ final class DexCodeReader {
         return declaration.signature();
     }
 
-    // 只接受本类唯一同名声明. 保留完整原型及分派证据, 不读取 code_item 或依赖方法体可反编译.
+    // 重载已按接收者路径核准. 用完整声明定位本 DEX 的 method_id, 不使用调用点索引或声明序号.
     String methodSignature(int entry, Metadata metadata, DexCode.Method method, int op) {
         int expected = dispatch(method.accessFlags(), false);
         require(op == expected || op == expected + 6);
-        int selected = -1;
-        var methods = metadata.node().methods();
-        for (int i = 0; i < methods.size(); i++) {
-            var candidate = methods.get(i);
-            if (candidate.name().equals(method.name())) {
-                require(selected == -1 && candidate.equals(method));
-                selected = metadata.methodIds().get(i);
-            }
-        }
-        require(selected >= 0);
+        int index = metadata.node().methods().indexOf(method);
+        require(index >= 0);
+        int selected = metadata.methodIds().get(index);
         var declaration = annotations(dex.getInt(entry + 20), selected);
         String signature = declaration.signature();
         require(!signature.isEmpty() && declaration.exceptions().isEmpty() && signature.indexOf('^') < 0);

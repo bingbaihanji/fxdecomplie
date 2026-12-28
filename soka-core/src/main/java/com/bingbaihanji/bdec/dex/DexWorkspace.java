@@ -2,6 +2,7 @@ package com.bingbaihanji.bdec.dex;
 
 import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
 
+import java.lang.constant.MethodTypeDesc;
 import java.lang.reflect.Modifier;
 import java.util.HashMap;
 import java.util.List;
@@ -23,6 +24,9 @@ final class DexWorkspace {
             "java/lang/RuntimeException", "java/lang/Exception",
             "java/lang/Exception", "java/lang/Throwable",
             "java/lang/Throwable", "java/lang/Object");
+    // 仅用于精确的 Number 赋值校验, 不向层级图注入方法或公共父类型.
+    private static final Set<String> BOXED_NUMBERS = Set.of("Ljava/lang/Integer;", "Ljava/lang/Long;",
+            "Ljava/lang/Short;", "Ljava/lang/Byte;", "Ljava/lang/Double;", "Ljava/lang/Float;");
     // 即使没有平台类路径, 也不能把 Object 的同名重载或覆盖当作唯一泛型候选.
     private static final Set<String> OBJECT_METHOD_NAMES = Set.of("getClass", "hashCode", "equals", "clone",
             "toString", "notify", "notifyAll", "wait", "finalize");
@@ -100,22 +104,39 @@ final class DexWorkspace {
         require(DexHierarchy.visibleType(owner, caller, type.flags()));
     }
 
-    // 限定为工作区内直接继承 Object 的普通类, 不从平台或继承链猜测泛型实参.
-    private DexCodeReader.Definition genericDefinition(String owner) {
-        var def = definition(owner).orElseThrow(IllegalArgumentException::new);
+    /** 签名中的类变量属于真实声明类, 不一定属于调用指令中的符号所有者. */
+    record GenericTarget(String owner, String signature) {}
+
+    // 只接受工作区中唯一的普通类, 不借用外部库或接口的擦除声明推断类型参数.
+    private DexHierarchy.Node genericClass(String owner) {
+        require(definition(owner).isPresent());
         var type = node(owner).orElseThrow(IllegalArgumentException::new);
-        require((type.flags() & ~(Modifier.PUBLIC | Modifier.FINAL)) == 0
-                && "java/lang/Object".equals(type.parent()) && type.interfaces().isEmpty());
-        return def;
+        require((type.flags() & ~(Modifier.PUBLIC | Modifier.FINAL)) == 0 && type.interfaces().isEmpty()
+                && type.parent() != null && !owner.equals(type.parent()));
+        return type;
     }
 
-    // 已确认的普通类没有 Signature 时返回空串, 缺失或重复的类不能视为无类型变量.
+    // 校验 class_def 的直接父边, 由调用方将该边与类签名中的父类型逐层对照.
+    String genericParent(String owner) {
+        try {
+            String parent = genericClass(owner).parent();
+            if (!"java/lang/Object".equals(parent)) {
+                int flags = genericClass(parent).flags();
+                require(!Modifier.isFinal(flags) && DexHierarchy.visibleType(parent, owner, flags));
+            }
+            return parent;
+        } catch (IndexOutOfBoundsException | java.nio.BufferUnderflowException invalid) {
+            throw new IllegalArgumentException(invalid);
+        }
+    }
+
+    // 无类签名时沿用非泛型读取路径, 仅对实际存在的 Signature 核准类种类.
     String classSignature(String owner) {
         try {
             var def = definition(owner).orElseThrow(IllegalArgumentException::new);
             String signature = def.reader().classSignature(def.entry());
             if (!signature.isEmpty()) {
-                genericDefinition(owner);
+                genericClass(owner);
             }
             return signature;
         } catch (IndexOutOfBoundsException | java.nio.BufferUnderflowException invalid) {
@@ -123,21 +144,51 @@ final class DexWorkspace {
         }
     }
 
-    // 先按完整原型核对声明可见性和静态性, 再从同一份工作区定义中读取原始方法签名.
-    String methodSignature(DexCode.Method target, String caller, int op) {
-        require(target != null && DexTypes.validName(target.name()) && !OBJECT_METHOD_NAMES.contains(target.name()));
-        String owner = target.owner();
+    // 符号引用和实际接收者必须解析到同一可访问声明, 不允许子类覆盖改变源码分派.
+    GenericTarget genericTarget(DexCode.Method target, String caller, int op, String receiverOwner) {
+        boolean stat = op == 0x71 || op == 0x77;
+        require(stat == (receiverOwner == null) && DexInvokeDecoder.validTarget(target, caller, stat,
+                op == 0x70 || op == 0x76) && !OBJECT_METHOD_NAMES.contains(target.name()));
         try {
-            var def = genericDefinition(owner);
-            boolean stat = op == 0x71 || op == 0x77;
-            var declaration = hierarchy.method(owner, target.name(), target.descriptor(), caller, stat)
+            var declaration = hierarchy.method(target.owner(), target.name(), target.descriptor(), caller, stat)
                     .orElseThrow(IllegalArgumentException::new);
-            require(owner.equals(declaration.owner()) && (target.accessFlags() == -1
-                    || target.accessFlags() == declaration.accessFlags()));
-            return def.reader().methodSignature(def.entry(), metadata.get(owner), declaration, op);
+            require(target.accessFlags() == -1 || target.equals(declaration));
+            String start = stat ? target.owner() : receiverOwner;
+            if (!start.equals(target.owner())) {
+                require(hierarchy.method(start, target.name(), target.descriptor(), caller, false)
+                        .filter(declaration::equals).isPresent());
+            }
+            verifyGenericPath(start, target.owner(), declaration);
+            String owner = declaration.owner();
+            var def = definition(owner).orElseThrow(IllegalArgumentException::new);
+            String signature = def.reader().methodSignature(def.entry(), metadata.get(owner), declaration, op);
+            return new GenericTarget(owner, signature);
         } catch (IndexOutOfBoundsException | java.nio.BufferUnderflowException invalid) {
             throw new IllegalArgumentException(invalid);
         }
+    }
+
+    // 层级解析已排除环. 必须先经过符号所有者再到声明类, 更远祖先也不能引入同元数候选.
+    private void verifyGenericPath(String start, String symbolic, DexCode.Method declaration) {
+        int arity = MethodTypeDesc.ofDescriptor(declaration.descriptor()).parameterCount();
+        boolean passedOwner = false;
+        boolean found = false;
+        for (String owner = start; !"java/lang/Object".equals(owner); owner = genericParent(owner)) {
+            passedOwner |= owner.equals(symbolic);
+            for (var method : genericClass(owner).methods()) {
+                if (!method.name().equals(declaration.name())) {
+                    continue;
+                }
+                // 可变参数会跨元数竞争, 桥接和合成方法也不能作为普通 Java 重载忽略.
+                require((method.accessFlags() & (AccessFlags.ACC_VARARGS | AccessFlags.ACC_BRIDGE
+                        | AccessFlags.ACC_SYNTHETIC)) == 0);
+                if (MethodTypeDesc.ofDescriptor(method.descriptor()).parameterCount() == arity) {
+                    require(passedOwner && !found && method.equals(declaration));
+                    found = true;
+                }
+            }
+        }
+        require(found);
     }
 
     // 仅当 DEX 中没有定义时补充已核对的平台继承边.
@@ -217,7 +268,16 @@ final class DexWorkspace {
 
     // SSA 使用点和源码实参采用同一条可赋值规则.
     boolean accepts(String actual, String expected) {
-        return actual.equals(expected) || linked && hierarchy.assignable(actual, expected);
+        if (actual.equals(expected) || linked && hierarchy.assignable(actual, expected)) {
+            return true;
+        }
+        if (!"Ljava/lang/Number;".equals(expected) || !BOXED_NUMBERS.contains(actual)) {
+            return false;
+        }
+        // 真实声明优先, 包括不兼容或损坏的声明. 不把该特例扩展到数组和引用汇合.
+        String owner = actual.substring(1, actual.length() - 1);
+        return definition(owner).isEmpty() && definition("java/lang/Number").isEmpty()
+                && !libraries.contains(owner) && !libraries.contains("java/lang/Number");
     }
 
     // 仅在工作区内合并不同的来源. 即使未提供平台声明, Object 根上界仍可由描述符证明.

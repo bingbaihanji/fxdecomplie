@@ -55,7 +55,7 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
         if (proto == null || classVariables == null || classVariables.size() > MAX_VARIABLES || customArity == null) {
             throw new IllegalArgumentException();
         }
-        var parser = new Parser(signature, customArity, checkOwner);
+        var parser = new Parser(signature, customArity, checkOwner, false);
         // 即使直接传入列表, 也不能绕过类签名的长度和标识符限制.
         int remaining = MAX_LENGTH - OBJECT.length() - 2;
         for (String name : classVariables) {
@@ -71,20 +71,47 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
 
     /** 空串表示无类签名. 其余仅接受无界形参和唯一的 Object 父类, 保留声明顺序. */
     static List<String> classVariables(String signature) {
-        var parser = new Parser(signature, owner -> -1, name -> {});
+        var parser = new Parser(signature, owner -> -1, name -> {}, false);
         if (signature.isEmpty()) {
             return List.of();
         }
         parser.expect('<');
-        do {
-            parser.addClassVariable(parser.declarationName());
-            parser.expectObject();
-        } while (!parser.take('>'));
+        parser.classDeclarations();
         parser.expectObject();
-        if (parser.index != signature.length()) {
+        parser.finish();
+        return List.copyOf(parser.bounds.keySet());
+    }
+
+    /** 当前子类的有序形参和直接父类的完整源码类型, 不替换上层变量. */
+    record Parent(List<String> variables, String source) {
+        // 隔离声明列表, 防止后续绑定改变形参顺序.
+        Parent {
+            variables = List.copyOf(variables);
+        }
+    }
+
+    /** 仅解析一个参数化父类. 自定义声明由调用方核准, 元数为零表示已确认非泛型. */
+    static Parent parent(String signature, String expectedParent, ToIntFunction<String> customArity,
+                         Consumer<String> verifyType) {
+        if (!DexTypes.validOwner(expectedParent) || customArity == null || verifyType == null
+                || expectedParent.equals("java/lang/Object") || INDEPENDENT_INTERFACES.contains(expectedParent)
+                || EXCLUSIVE_INTERFACES.contains(expectedParent) || expectedParent.equals("java/lang/Class")
+                || expectedParent.equals("java/util/Optional")) {
             throw new IllegalArgumentException();
         }
-        return List.copyOf(parser.bounds.keySet());
+        var parser = new Parser(signature, customArity, verifyType, true);
+        if (parser.take('<')) {
+            parser.classDeclarations();
+        }
+        // 直接比较原始内部名, 不把数组或擦除相同的变量当作父类.
+        parser.expect('L');
+        String owner = parser.owner();
+        if (!owner.equals(expectedParent)) {
+            throw new IllegalArgumentException();
+        }
+        String source = parser.classType(owner, 0).source();
+        parser.finish();
+        return new Parent(List.copyOf(parser.bounds.keySet()), source);
     }
 
     // 未加载 SDK 时只接受已核实的公开平台类型, 不推断未公开的实现类.
@@ -127,15 +154,27 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
         // 只查询当前解析请求提供的自定义声明.
         private final ToIntFunction<String> customArity;
         private final Consumer<String> checkOwner;
+        // 继承实参必须可直接参与后续替换, 不允许原始泛型或顶层通配符.
+        private final boolean parentSignature;
         // 类型变量不能遮蔽已输出的限定名首段或默认包类名.
         private final Set<String> roots = new HashSet<>();
 
         // 为当前签名建立独立的解析状态.
-        private Parser(String text, ToIntFunction<String> customArity, Consumer<String> checkOwner) {
+        private Parser(String text, ToIntFunction<String> customArity, Consumer<String> checkOwner,
+                       boolean parentSignature) {
             checkText(text);
             this.text = text;
             this.customArity = customArity;
             this.checkOwner = checkOwner;
+            this.parentSignature = parentSignature;
+        }
+
+        // 已消费左尖括号, 类形参只接受唯一且明确的 Object 上界.
+        private void classDeclarations() {
+            do {
+                addClassVariable(declarationName());
+                expectObject();
+            } while (!take('>'));
         }
 
         // 无界类形参不能遮蔽自身上界 java.lang.Object 的包名.
@@ -182,10 +221,15 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
             }
             expect(')');
             Type result = take('V') ? new Type("void", "V") : type(0);
+            finish();
+            return new DexGenericSignature(prefix, parameters, result.checked(proto.returnType()), bounds);
+        }
+
+        // 禁止尾随接口或其他未消费内容, 变量不能遮蔽源码限定名.
+        private void finish() {
             if (index != text.length() || bounds.keySet().stream().anyMatch(roots::contains)) {
                 throw new IllegalArgumentException();
             }
-            return new DexGenericSignature(prefix, parameters, result.checked(proto.returnType()), bounds);
         }
 
         // 按声明顺序绑定变量, 保留上界顺序以免改变擦除.
@@ -285,12 +329,18 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
             String source = DexTypes.sourceName(owner);
             if (take('<')) {
                 int count = arity(owner);
+                if (count == 0) {
+                    throw new IllegalArgumentException();
+                }
                 List<String> arguments = new ArrayList<>(count);
                 for (int i = 0; i < count; i++) {
-                    arguments.add(argument(depth + 1));
+                    // extends 的直接实参必须是具体引用类型, 其内部仍可出现通配符.
+                    arguments.add(parentSignature && depth == 0 ? type(1).source() : argument(depth + 1));
                 }
                 expect('>');
                 source += "<" + String.join(", ", arguments) + ">";
+            } else if (parentSignature && (depth == 0 || arity(owner) != 0)) {
+                throw new IllegalArgumentException();
             }
             expect(';');
             return new Type(source, "L" + owner + ";");
@@ -316,14 +366,14 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
         // 平台白名单优先, 不允许外部声明覆盖平台元数或扩大白名单.
         private int arity(String owner) {
             int known = platformArity(owner);
-            if (known > 0) {
+            if (known > 0 || publicPlatformType(owner)) {
                 return known;
             }
             if (owner.startsWith("java/") || owner.startsWith("javax/") || owner.startsWith("android/")) {
                 throw new IllegalArgumentException();
             }
             int count = customArity.applyAsInt(owner);
-            if (count < 1 || count > MAX_VARIABLES) {
+            if (count < 0 || count > MAX_VARIABLES) {
                 throw new IllegalArgumentException();
             }
             return count;

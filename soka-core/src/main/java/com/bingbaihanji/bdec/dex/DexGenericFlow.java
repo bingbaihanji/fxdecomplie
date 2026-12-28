@@ -47,9 +47,10 @@ final class DexGenericFlow {
                     flow.values.put(pc + 3, inferred);
                 } else {
                     // 不能让 javac 在 move-result 处提前插入转换. 在原 check-cast 处才收窄类型.
-                    require(call.result().equals("Ljava/lang/Object;"));
-                    declarations.put(pc, "java.lang.Object");
-                    flow.values.put(pc + 3, "java.lang.Object");
+                    require(call.result().equals("Ljava/lang/Object;") || call.result().equals("Ljava/lang/Number;"));
+                    String raw = DexTypedMethod.type(call.result());
+                    declarations.put(pc, raw);
+                    flow.values.put(pc + 3, raw);
                     casts.put(pc + 3, inferred);
                 }
             } else if (op == 0x1f) {

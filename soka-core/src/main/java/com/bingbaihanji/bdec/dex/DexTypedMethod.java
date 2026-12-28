@@ -140,11 +140,18 @@ final class DexTypedMethod {
             return DexPureChoice.negate(code, slots, result, text.toString());
         }
         ssa = new DexTypedSsa(code, owner, proto, workspace, signature, bindings);
+        boolean cyclic = ssa.graph().nodes().stream().anyMatch(node ->
+                node.next().stream().anyMatch(next -> next <= node.pc()));
         if (!code.handlers().isEmpty()) {
+            if (cyclic) {
+                var guard = DexLoopCatch.analyze(code, ssa.graph());
+                var live = ssa.loopInputs(words, code.registers());
+                return new DexLoopRegions(code, ssa, this, result, text.toString(), roots, live)
+                        .emitGuarded(slots, guard);
+            }
             return new DexTypedTry(code, result, this, text.toString(), ssa.graph()).emit(slots);
         }
-        if (!init && !clinit && ssa.graph().nodes().stream().anyMatch(node ->
-                node.next().stream().anyMatch(next -> next <= node.pc()))) {
+        if (!init && !clinit && cyclic) {
             return new DexCountedLoop(code, ssa, this, result, text.toString()).emit(slots, roots);
         }
         if (!init && !clinit && ssa.graph().nodes().stream().anyMatch(node -> node.next().size() == 2)) {
@@ -190,7 +197,9 @@ final class DexTypedMethod {
                 int slot = Short.toUnsignedInt(words[pc]) >>> 8;
                 String name = code.types().get(Short.toUnsignedInt(words[pc + 1]));
                 String type = name.startsWith("[") ? name : "L" + name + ";";
-                String input = slots.read(slot, "Ljava/lang/Object;");
+                String erased = slots.descriptor(slot);
+                require(erased.equals("Ljava/lang/Object;") || erased.equals("Ljava/lang/Number;"));
+                String input = slots.read(slot, erased);
                 bind(pc, slot, type, "(" + ssa.sourceType(pc) + ") " + input);
                 pc += 2;
             } else if (op == 0x22) {
@@ -350,11 +359,18 @@ final class DexTypedMethod {
         workspace.verifyCall(method, owner, op);
         // 限定名首段被参数或局部变量遮蔽时, Java 会将静态访问绑定为表达式.
         require(!stat || !method.owner().matches("(?:p|value)[0-9]+(?:/.*)?"));
-        String receiver = stat ? workspace.type("L" + method.owner() + ";")
-                : workspace.argument(slots, decoded.receiver(), "L" + method.owner() + ";");
+        String receiver;
+        if (stat) {
+            receiver = workspace.type("L" + method.owner() + ";");
+        } else if (ssa.sourceType(pc) != null && !method.owner().startsWith("java/")) {
+            // 已对照实际接收者核准整个声明链, 转为原始父类型反而会丢失类型实参.
+            receiver = slots.read(decoded.receiver(), slots.descriptor(decoded.receiver()));
+        } else {
+            receiver = workspace.argument(slots, decoded.receiver(), "L" + method.owner() + ";");
+        }
         var args = new ArrayList<String>();
         for (var arg : decoded.arguments()) {
-            // 已核对的泛型调用没有同名重载, 强制转 Object 会破坏 singletonList 的实参推断.
+            // 已核对的泛型调用没有同元数重载, 强制转 Object 会破坏 singletonList 的实参推断.
             args.add(ssa.sourceType(pc) == null ? workspace.argument(slots, arg.slot(), arg.type())
                     : slots.read(arg.slot(), slots.descriptor(arg.slot())));
         }

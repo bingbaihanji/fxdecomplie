@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -172,6 +173,66 @@ class NativeDexCandidateTest {
         }
     }
 
+    /** 逐指令核对循环提前退出、异常快照、双层清理和引用回边. */
+    @Test
+    void crossCheckProtectedAndReferenceLoops() throws Exception {
+        for (String mode : List.of("debug", "release")) {
+            verifyCandidate("GuardedLoop", mode, Set.of("<init>()V", "partial([II)I", "first([II)I", "fallback([III)I"));
+            var nested = verifyCandidate("NestedLoopExit", mode, Set.of("<init>()V", "until(II)I", "checked(II)I"));
+            var lines = nested.source().lines().toList();
+            for (String name : List.of("until", "checked")) {
+                String key = name + "(II)I";
+                var flow = CfgAnalyzer.dexMethod(read("NestedLoopExit", mode), "NestedLoopExit", name, "(II)I");
+                var rows = nested.lines().get(key);
+                for (String action : List.of("inner", "outer")) {
+                    // debug 的 nop 也可共用清理行, 只按原始调用统计副本数目.
+                    var calls = flow.instructions().stream().filter(i -> i.opcode().startsWith("invoke-static")
+                            && i.text().contains(action)).map(MethodFlow.Instruction::dexOffset).toList();
+                    assertEquals(3, calls.size(), mode + key + action);
+                    assertTrue(nested.structural().get(key).containsAll(calls));
+                    assertEquals(1, calls.stream().map(rows::get).distinct().count());
+                    assertTrue(lines.get(rows.get(calls.getFirst()) - 1).contains("NestedLoopProbe." + action + "("));
+                }
+            }
+            verifyCandidate("example/ReferenceLoop", mode, Set.of("<init>()V", "row([[I[I)[I",
+                    "last([Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                    "mixed([Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;",
+                    "present([Ljava/lang/String;)Ljava/lang/String;"));
+        }
+    }
+
+    /** 同元数重载阻止整类发布时, 其他独立方法仍可从四个 DEX 精确定位. */
+    @Test
+    void crossCheckInheritedGenericMappings(@TempDir Path dir) throws Exception {
+        String owner = "example/InheritedClient";
+        String unary = "(Lexample/GenericChild;Ljava/lang/Object;)Ljava/lang/Object;";
+        var methods = List.of("read(Lexample/GenericChild;)Ljava/lang/Object;", "choose" + unary, "fallback" + unary,
+                "text(Lexample/GenericChild;)Ljava/lang/String;", "number(Lexample/GenericChild;)Ljava/lang/Number;",
+                "bounded(Lexample/GenericChild;)Ljava/lang/Integer;");
+        for (String mode : List.of("debug", "release")) {
+            byte[] client = read(owner, mode);
+            var files = List.of(client, read("GenericChild", mode), read("GenericMiddle", mode), read("GenericBase", mode));
+            var assessment = DexFrontend.assessClass(files, owner);
+            assertTrue(assessment.preview().isEmpty());
+            assertEquals(List.of("ambiguous" + unary), assessment.unsupported());
+            var apk = dir.resolve(mode + ".apk");
+            writeApk(apk, files);
+            try (var workspace = ApkWorkspaceLoader.load(apk.toFile(), mode)) {
+                var ambiguous = CfgAnalyzer.dexMethod(client, owner, "ambiguous", unary);
+                assertTrue(BdecDecompiler.previewWorkspace(workspace, client, owner, "ambiguous", ambiguous).isEmpty());
+                for (String key : methods) {
+                    String name = key.substring(0, key.indexOf('('));
+                    var flow = CfgAnalyzer.dexMethod(client, owner, name, key.substring(name.length()));
+                    assertTrue(BdecDecompiler.preview(client, owner, name, flow).isEmpty(), key);
+                    var fragment = DexFrontend.decompileWorkspace(files, owner, key).orElseThrow();
+                    var preview = BdecDecompiler.previewWorkspace(workspace, client, owner, name, flow).orElseThrow();
+                    assertEquals(fragment.source().lines().toList(), preview.lines(), key);
+                    verifyRows(flow, owner, key, fragment.source(), fragment.lines(), fragment.structural(), preview);
+                }
+            }
+        }
+    }
+
     // 先核对整类的全部擦除原型, 再逐条对照宿主独立解码的指令和 CFG.
     private static DexFrontend.ClassPreview verifyCandidate(String owner, String mode, Set<String> methods)
             throws Exception {
@@ -195,15 +256,19 @@ class NativeDexCandidateTest {
     // 工作区预览走索引读取, 整类候选走完整文件列表, 两条路径共享独立的 CFG 校验.
     private static void verify(MethodFlow flow, String owner, String key, DexFrontend.ClassPreview whole,
                                BdecDecompiler.MethodPreview preview) {
+        verifyRows(flow, owner, key, whole.source(), whole.lines().get(key), whole.structural().get(key), preview);
+    }
+
+    // 只把精确来源传给行号反查, 折叠的结构指令仍应在 CFG 中找到所属基本块.
+    private static void verifyRows(MethodFlow flow, String owner, String key, String text, Map<Integer, Integer> rows,
+                                   Set<Integer> inferred, BdecDecompiler.MethodPreview preview) {
         String name = key.substring(0, key.indexOf('('));
         var graph = CfgAnalyzer.analyzeDex(owner, name, flow);
         var links = new CfgSourceMap(graph);
-        var rows = whole.lines().get(key);
-        var inferred = whole.structural().get(key);
-        var source = whole.source().lines().toList();
+        var source = text.lines().toList();
         var exact = rows.entrySet().stream().filter(e -> !inferred.contains(e.getKey()))
                 .map(e -> new DexDecompiler.Position(owner, key, e.getKey(), e.getValue() - 1)).toList();
-        links.addPositions(flow, owner, key, whole.source(), whole.source(), exact);
+        links.addPositions(flow, owner, key, text, text, exact);
         assertEquals(rows.size(), flow.instructions().size(), key);
         for (int i = 0; i < flow.instructions().size(); i++) {
             int pc = flow.instructions().get(i).dexOffset();
