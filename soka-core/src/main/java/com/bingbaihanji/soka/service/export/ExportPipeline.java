@@ -178,6 +178,7 @@ final class ExportPipeline {
             if (dex == null && bytes == null) {
                 throw new IllegalStateException("未找到类字节码: " + data.getFullPath());
             }
+            DecompilerTypeEnum engine = config.engine();
             String source = dex == null
                     ? sourceCache.load(data, bytes, config.engine(), config.engineOptions())
                     : sourceCache.loadDex(data, dex, config.engine(), config.engineOptions());
@@ -188,6 +189,7 @@ final class ExportPipeline {
                 var outcome = DecompilerRunner.run(data.getFullPath(), bytes, config.engine(), context,
                         active, 30, false, false, dex);
                 source = outcome.text();
+                engine = outcome.engine();
                 if (outcome.isFailure()) {
                     throw new IllegalStateException(firstLine(source));
                 }
@@ -195,13 +197,13 @@ final class ExportPipeline {
             String fullPath = data.getFullPath();
             String internalName = ClassNameUtil.normalizeInternalName(fullPath);
             String workspaceHash = commentScope == null ? "" : commentScope.workspaceHash();
-            source = RenameService.applyRenames(source, workspaceHash, internalName);
+            source = RenameService.applyRenames(source, workspaceHash, internalName, engine);
             if (commentScope != null && commentScope.enabled()) {
                 source = CommentExportDecorator.applyForClass(
                         source, data.getFullPath(), commentScope);
             }
             String javaPath = RenameService.renamedJavaPath(internalName, workspaceHash);
-            return new ExportService.ExportContent(javaPath,
+            return new ExportService.ExportContent(ExportService.sourcePath(engine, internalName, source, javaPath),
                     source.getBytes(StandardCharsets.UTF_8));
         }
 

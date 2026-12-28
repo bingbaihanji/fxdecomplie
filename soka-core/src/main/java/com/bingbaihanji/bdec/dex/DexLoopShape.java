@@ -15,7 +15,8 @@ enum DexLoopShape {
             return NONE;
         }
         return switch (words[1] & 255) {
-            case 0x21 -> descriptor.endsWith(")V") ? COMBINE : NONE;
+            case 0x21 -> descriptor.endsWith(")V") && words.length > 8 && (words[4] & 255) == 0x44
+                    && (words[6] & 255) == 0x44 && (words[8] & 255) == 0x71 ? COMBINE : NONE;
             case 0x35 -> descriptor.equals("([FIF)I") && words.length > 3 && (words[3] & 255) == 0x44
                     ? FLOAT_SEARCH : NONE;
             case 0x39 -> descriptor.equals("([Ljava/lang/CharSequence;Ljava/lang/CharSequence;)I")

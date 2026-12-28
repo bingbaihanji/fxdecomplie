@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.structuring;
 
+import com.bingbaihanji.bdec.util.ClassNames;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.FieldAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.InvocationExpr;
@@ -178,6 +179,10 @@ public final class IndyTranslator {
     static String simplifyClassName(String internalName) {
         if (internalName == null) {
             return null;
+        }
+        String alias = ClassNames.sourceInternalName(internalName);
+        if (!alias.equals(internalName)) {
+            return alias.substring(alias.lastIndexOf('/') + 1);
         }
         int slash = internalName.lastIndexOf('/');
         if (slash >= 0) {

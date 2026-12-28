@@ -1,0 +1,137 @@
+package com.bingbaihanji.bdec.dex;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+
+import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+
+/** 在擦除约束通过后按 SSA 定义传播源码类型. 不从使用点反推未经证明的类型实参. */
+final class DexGenericFlow {
+    private final DexExceptionSsa reaching;
+    private final Map<Integer, Integer> moves;
+    private final Map<Integer, String> values;
+    private int budget = 65_536;
+
+    private DexGenericFlow(DexExceptionSsa reaching, Map<Integer, Integer> moves, Map<Integer, String> parameters) {
+        this.reaching = reaching;
+        this.moves = moves;
+        values = new HashMap<>(parameters);
+    }
+
+    // 先处理调用的定义, 再核对每个返回点. 未求解的回边或不一致的 PHI 一律拒绝.
+    static Map<Integer, String> resolve(DexGenericSignature signature, DexExceptionGraph graph,
+                                        DexExceptionSsa reaching, short[] words, Map<Integer, String> parameters,
+                                        Map<Integer, DexTypedCall> calls, Map<Integer, Integer> moves,
+                                        Map<Integer, String> erased) {
+        var flow = new DexGenericFlow(reaching, moves, parameters);
+        var declarations = new HashMap<Integer, String>();
+        var casts = new HashMap<Integer, String>();
+        for (var node : graph.nodes()) {
+            int pc = node.pc();
+            int op = words[pc] & 255;
+            if (op == 0x12) {
+                if ("I".equals(erased.get(pc))) {
+                    flow.values.put(pc, "int");
+                } else if ((words[pc] & 0xf000) == 0) {
+                    flow.values.put(pc, "null");
+                }
+            } else if (calls.containsKey(pc)) {
+                var call = calls.get(pc);
+                String inferred = flow.infer(pc, op, call);
+                require(inferred.length() <= 8192 && pc + 3 < words.length && (words[pc + 3] & 255) == 0x0c);
+                if (matches(inferred, call.result(), signature)) {
+                    declarations.put(pc, inferred);
+                    flow.values.put(pc + 3, inferred);
+                } else {
+                    // 不能让 javac 在 move-result 处提前插入转换. 在原 check-cast 处才收窄类型.
+                    require(call.result().equals("Ljava/lang/Object;"));
+                    declarations.put(pc, "java.lang.Object");
+                    flow.values.put(pc + 3, "java.lang.Object");
+                    casts.put(pc + 3, inferred);
+                }
+            } else if (op == 0x1f) {
+                var sources = reaching.sources(pc, Short.toUnsignedInt(words[pc]) >>> 8);
+                require(sources.size() == 1);
+                String inferred = casts.get(sources.iterator().next());
+                require(inferred != null && matches(inferred, erased.get(pc), signature));
+                declarations.put(pc, inferred);
+                flow.values.put(pc, inferred);
+            }
+        }
+        for (var node : graph.nodes()) {
+            int pc = node.pc();
+            if ((words[pc] & 255) == 0x11) {
+                String value = flow.read(pc, Short.toUnsignedInt(words[pc]) >>> 8, true);
+                require(value.equals("null") || signature.result().equals(value));
+            }
+        }
+        return Map.copyOf(declarations);
+    }
+
+    // 校验平台调用的分派类别, 即使没有加载 SDK 也不能以 invokevirtual 调用接口.
+    private String infer(int pc, int op, DexTypedCall call) {
+        int dispatch = op >= 0x74 ? op - 6 : op;
+        int expected = switch (call.method().owner()) {
+            case "java/util/Collections" -> 0x71;
+            case "java/util/Optional" -> 0x6e;
+            default -> 0x72;
+        };
+        require(dispatch == expected);
+        String receiver = call.receiver() < 0 ? null : read(pc, call.receiver(), false);
+        var arguments = new ArrayList<String>();
+        for (var arg : call.arguments()) {
+            arguments.add(read(pc, arg.slot(), false));
+        }
+        return DexGenericCalls.infer(call.method(), receiver, arguments);
+    }
+
+    // 实参和接收者必须有唯一的源码类型. null 只可作为返回路径的中性元素.
+    private String read(int pc, int slot, boolean returning) {
+        var pending = new ArrayDeque<>(reaching.sources(pc, slot));
+        var seen = new HashSet<Integer>();
+        String type = null;
+        boolean nullable = false;
+        while (!pending.isEmpty()) {
+            require(--budget >= 0);
+            int source = pending.removeFirst();
+            if (!seen.add(source)) {
+                continue;
+            }
+            if (moves.containsKey(source)) {
+                pending.addAll(reaching.sources(source, moves.get(source)));
+                continue;
+            }
+            String actual = values.get(source);
+            require(actual != null);
+            if (actual.equals("null")) {
+                require(returning);
+                nullable = true;
+            } else {
+                require(type == null || type.equals(actual));
+                type = actual;
+            }
+        }
+        require(type != null || nullable);
+        return type == null ? "null" : type;
+    }
+
+    // 比较已解析类型的外层擦除, 数组维数不能被内层泛型参数中的数组混淆.
+    private static boolean matches(String source, String descriptor, DexGenericSignature signature) {
+        int end = source.length();
+        while (end >= 2 && source.startsWith("[]", end - 2)) {
+            end -= 2;
+        }
+        int dimensions = (source.length() - end) / 2;
+        String base = source.substring(0, end);
+        String bound = signature.bounds().get(base);
+        if (bound != null) {
+            return descriptor.equals("[".repeat(dimensions) + bound);
+        }
+        int bracket = base.indexOf('<');
+        String raw = bracket < 0 ? base : base.substring(0, bracket);
+        return DexTypedMethod.type(descriptor).equals(raw + "[]".repeat(dimensions));
+    }
+}

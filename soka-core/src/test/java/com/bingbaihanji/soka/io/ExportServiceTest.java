@@ -2,11 +2,14 @@ package com.bingbaihanji.soka.io;
 
 import com.bingbaihanji.soka.api.decompiler.ClassBytecodeProvider;
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
+import com.bingbaihanji.soka.model.comment.CommentScope;
 import com.bingbaihanji.soka.model.export.ExportConfig;
 import com.bingbaihanji.soka.model.export.ExportResult;
 import com.bingbaihanji.soka.model.workspace.FileTreeModel;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
+import com.bingbaihanji.soka.rename.RenameEntry;
+import com.bingbaihanji.soka.rename.RenameService;
 import com.bingbaihanji.soka.service.export.ExportService;
 import com.bingbaihanji.soka.service.export.ExportSourceCache;
 import com.bingbaihanji.soka.service.index.WorkspaceIndexBuilder;
@@ -15,11 +18,14 @@ import org.junit.jupiter.api.io.TempDir;
 
 import javax.tools.JavaCompiler;
 import javax.tools.ToolProvider;
+import java.lang.classfile.ClassFile;
+import java.lang.constant.ClassDesc;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -355,6 +361,95 @@ class ExportServiceTest {
             assertEquals("ok", new String(zipFile.getInputStream(entry).readAllBytes(),
                     StandardCharsets.UTF_8));
             assertFalse(entries.hasMoreElements());
+        }
+    }
+
+    // 使用真实内部名提供字节码, 标记类和同包合法类不能共用一个查找键.
+    private static ClassBytecodeProvider d8Classes() {
+        ClassFile factory = ClassFile.of();
+        int flags = ClassFile.ACC_PUBLIC | ClassFile.ACC_SUPER;
+        byte[] marker = factory.build(ClassDesc.of("com.example.Foo-IA"),
+                builder -> builder.withFlags(flags | ClassFile.ACC_FINAL | ClassFile.ACC_SYNTHETIC));
+        byte[] regular = factory.build(ClassDesc.of("com.example.Foo__D8_IA"), builder -> builder.withFlags(flags));
+        return Map.of("com/example/Foo-IA", marker, "com/example/Foo__D8_IA", regular)::get;
+    }
+
+    // 通过真实 bdec 反编译并写入目录, 两个声明必须与各自的文件名精确匹配.
+    @Test
+    void bdecDirectorySeparatesD8MarkerAndReservedName() throws Exception {
+        Path out = tempDir.resolve("d8-out");
+        var config = new ExportConfig(out, DecompilerTypeEnum.BDEC, ExportConfig.Format.DIR,
+                ExportConfig.ConflictPolicy.OVERWRITE, false);
+        var nodes = List.of(classNode("Foo-IA"), classNode("Foo__D8_IA"));
+        ExportResult result = ExportService.exportAll(nodes, config, d8Classes(), null, null, null);
+
+        assertEquals(2, result.successCount(), result.errors().toString());
+        Path pkg = out.resolve("com/example");
+        assertFalse(Files.exists(pkg.resolve("Foo-IA.java")));
+        for (String name : List.of("Foo__D8_IA", "Foo__D8_IA_")) {
+            String source = Files.readString(pkg.resolve(name + ".java"));
+            assertTrue(source.matches("(?s).*\\bclass\\s+" + name + "\\b.*"), source);
+        }
+    }
+
+    @Test
+    void directoryOverwriteReportsRenameCollisionWithD8Alias() throws Exception {
+        Path out = tempDir.resolve("d8-conflict");
+        var config = new ExportConfig(out, DecompilerTypeEnum.BDEC, ExportConfig.Format.DIR,
+                ExportConfig.ConflictPolicy.OVERWRITE, false);
+        var scope = new CommentScope("d8-conflict", "default");
+        RenameService.setRootDir(tempDir);
+        assertTrue(RenameService.save(scope.workspaceHash(),
+                new RenameEntry("class", "com/example/Bar", "Bar", "Foo__D8_IA", "")));
+        var nodes = List.of(classNode("Foo-IA"), classNode("Bar"));
+        ExportSourceCache cache = (node, bytes, engine, options) -> node.getFullPath().endsWith("Bar.class")
+                ? "package com.example; public class Bar {}"
+                : "package com.example; public final class Foo__D8_IA {}";
+        Path file = out.resolve("com/example/Foo__D8_IA.java");
+        Files.createDirectories(file.getParent());
+        Files.writeString(file, "old");
+        var result = ExportService.exportAll(nodes, config, name -> new byte[]{1}, scope, null, null, cache);
+        assertEquals(1, result.successCount(), result.errors().toString());
+        assertEquals(1, result.errors().size());
+        assertTrue(result.errors().getFirst().contains("Foo__D8_IA.java"));
+        assertTrue(Files.readString(file).contains("final class Foo__D8_IA"));
+    }
+
+    // 缓存命中时仍需对标记类和占用保留名的合法类各编码一次.
+    @Test
+    void bdecCachedZipUsesD8SourceNames() throws Exception {
+        assertCachedD8Zip(DecompilerTypeEnum.BDEC, "Foo__D8_IA.java", "Foo__D8_IA_.java");
+    }
+
+    // 即使插件缓存的声明恰好与 bdec 别名相同, 也不能套用 bdec 的路径规则.
+    @Test
+    void pluginCachedZipKeepsOriginalD8Names() throws Exception {
+        assertCachedD8Zip(VINEFLOWER, "Foo-IA.java", "Foo__D8_IA.java");
+    }
+
+    // 按原始节点路径查询缓存, 用独有注释确认 ZIP 写入的确实是缓存源码.
+    private void assertCachedD8Zip(DecompilerTypeEnum engine, String markerFile, String regularFile) throws Exception {
+        Path zip = tempDir.resolve("d8.zip");
+        var config = new ExportConfig(zip, engine, ExportConfig.Format.ZIP,
+                ExportConfig.ConflictPolicy.OVERWRITE, false);
+        String marker = "// 标记类缓存\npackage com.example; public final class Foo__D8_IA {}";
+        String regular = "// 普通类缓存\npackage com.example; public class Foo__D8_IA_ {}";
+        var sources = Map.of("com/example/Foo-IA.class", marker, "com/example/Foo__D8_IA.class", regular);
+        ExportSourceCache cache = (node, bytes, requested, options) ->
+                engine.equals(requested) ? sources.get(node.getFullPath()) : null;
+        var nodes = List.of(classNode("Foo-IA"), classNode("Foo__D8_IA"));
+        ExportResult result = ExportService.exportAll(nodes, config, d8Classes(), null, null, null, cache);
+
+        assertEquals(2, result.successCount(), result.errors().toString());
+        try (ZipFile archive = new ZipFile(zip.toFile())) {
+            assertEquals(2, archive.size());
+            for (var expected : Map.of(markerFile, marker, regularFile, regular).entrySet()) {
+                var entry = archive.getEntry("com/example/" + expected.getKey());
+                assertNotNull(entry, expected.getKey());
+                try (var input = archive.getInputStream(entry)) {
+                    assertArrayEquals(expected.getValue().getBytes(StandardCharsets.UTF_8), input.readAllBytes());
+                }
+            }
         }
     }
 

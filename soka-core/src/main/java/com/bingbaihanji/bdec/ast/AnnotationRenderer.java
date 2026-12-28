@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.ast;
 
+import com.bingbaihanji.bdec.util.ClassNames;
 import com.bingbaihanji.bdec.bytecode.model.AnnotationEntry;
 import com.bingbaihanji.bdec.bytecode.model.TypeAnnotationEntry;
 import com.bingbaihanji.bdec.bytecode.model.TypePathElement;
@@ -24,7 +25,7 @@ public final class AnnotationRenderer {
     /** 渲染注解为源码行,如 "@Retention(RetentionPolicy.RUNTIME)".
      *  @param simpleName 内部名 → 简单名解析器(内部类友好名解析) */
     public static String render(AnnotationEntry ann, Function<String, String> simpleName) {
-        String typeName = simpleName.apply(ann.typeName());
+        String typeName = simpleName.apply(ClassNames.sourceInternalName(ann.typeName()));
         StringBuilder sb = new StringBuilder("@").append(typeName);
         if (!ann.pairs().isEmpty()) {
             sb.append('(');
@@ -79,8 +80,8 @@ public final class AnnotationRenderer {
             case Long l -> String.valueOf(l) + "L";
             case Float f -> String.valueOf(f) + "f";
             case Double d -> String.valueOf(d);
-            case AnnotationEntry.EnumValue ev -> simpleName.apply(ev.typeName()) + "." + ev.constName();
-            case AnnotationEntry.ClassValue cv -> simpleName.apply(cv.internalName()) + ".class";
+            case AnnotationEntry.EnumValue ev -> simpleName.apply(ClassNames.sourceInternalName(ev.typeName())) + "." + ev.constName();
+            case AnnotationEntry.ClassValue cv -> simpleName.apply(ClassNames.sourceInternalName(cv.internalName())) + ".class";
             case AnnotationEntry nested -> render(nested, simpleName);
             case java.util.List<?> list -> {
                 StringBuilder sb = new StringBuilder("{");

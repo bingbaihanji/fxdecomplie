@@ -219,6 +219,7 @@ public final class SearchController {
                 CodeCacheKey classCacheKey = dex == null
                         ? CacheKeys.forClass(view.workspace(), classBytes, cls.internalName(), engine, engineOptions)
                         : CacheKeys.forDex(view.workspace(), dex.sha256(), cls.internalName(), engine, engineOptions);
+                var sourceEngine = engine;
                 String source = owner.cacheManager().decompileCache()
                         .load(classCacheKey).orElse(null);
                 if (DecompilerRunner.isFailureOutput(source)) {
@@ -227,12 +228,13 @@ public final class SearchController {
                             cls.fullPath(), classBytes, engine, context,
                             () -> !Thread.currentThread().isInterrupted(), 30, false, false, dex);
                     source = outcome.text();
+                    sourceEngine = outcome.engine();
                     completed &= outcome.cacheable() && engine.equals(outcome.engine());
                 }
                 if (!DecompilerRunner.isFailureOutput(source)) {
                     // 快照保存与已打开标签一致的显示源码（重命名已应用）
                     fullSourceCache.put(cls.fullPath(),
-                            RenameService.applyRenames(source, workspaceHash, cls.internalName()));
+                            RenameService.applyRenames(source, workspaceHash, cls.internalName(), sourceEngine));
                 }
             }
         }

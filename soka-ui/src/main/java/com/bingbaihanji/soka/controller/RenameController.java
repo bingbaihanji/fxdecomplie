@@ -116,7 +116,8 @@ public final class RenameController {
                         baseEntry.type(), baseEntry.className(), oldName, newName,
                         baseEntry.desc());
         String currentRenamedSource = RenameService
-                .applySingleRename(text, visibleEntry, codeTab.getOpenFile().fullPath(), wsHash);
+                .applySingleRename(text, visibleEntry, codeTab.getOpenFile().fullPath(), wsHash,
+                        codeTab.getOpenFile().engine());
         if (Objects.equals(currentRenamedSource, text)
                 && allowVisibleIdentifierFallback(visibleEntry)) {
             currentRenamedSource = RenameService
@@ -143,7 +144,8 @@ public final class RenameController {
         boolean saved = RenameService.save(wsHash,
                 entry);
         String postSaveSource = RenameService
-                .applySingleRename(text, visibleEntry, codeTab.getOpenFile().fullPath(), wsHash);
+                .applySingleRename(text, visibleEntry, codeTab.getOpenFile().fullPath(), wsHash,
+                        codeTab.getOpenFile().engine());
         if (Objects.equals(postSaveSource, text)
                 && allowVisibleIdentifierFallback(visibleEntry)) {
             postSaveSource = RenameService
@@ -322,18 +324,18 @@ public final class RenameController {
                 String renamedSource;
                 if (visibleEntry == null) {
                     renamedSource = RenameService
-                            .applyRenames(currentVisibleSource, workspaceHash, openFile.fullPath());
+                            .applyRenames(currentVisibleSource, workspaceHash, openFile.fullPath(), openFile.engine());
                 } else if (RenameService.TYPE_CLASS
                         .equals(visibleEntry.type())) {
                     // 类重命名:仅通过 applySingleRename 应用(有包上下文检查)
                     // 不使用 replaceVisibleIdentifier(会按简单名全局替换导致跨包误匹配)
                     renamedSource = RenameService
                             .applySingleRename(currentVisibleSource, visibleEntry,
-                                    openFile.fullPath(), workspaceHash);
+                                    openFile.fullPath(), workspaceHash, openFile.engine());
                 } else {
                     renamedSource = RenameService
                             .applySingleRename(currentVisibleSource, visibleEntry,
-                                    openFile.fullPath(), workspaceHash);
+                                    openFile.fullPath(), workspaceHash, openFile.engine());
                     if (Objects.equals(renamedSource, currentVisibleSource)
                             && allowVisibleIdentifierFallback(visibleEntry)) {
                         renamedSource = RenameService

@@ -1034,6 +1034,14 @@ public final class IrBuilder {
             }
         }
         var store = IrInstruction.fieldStore(nextId(), obj, val, offset, blockId, fieldName);
+        // 保留跨类静态写入的声明类, 否则源码会误写当前类的同名字段. 本类空白 final 不加限定符.
+        if (op == Opcode.PUTSTATIC && selfClass != null) {
+            String owner = ConstantPoolResolver.resolveFieldDeclaringClass(insn, cp);
+            if (owner != null && !owner.equals(selfClass.internalName())) {
+                store.addAnnotation(SemanticAnnotation.of(SemanticTag.DECLARING_CLASS,
+                        SemanticAnnotation.KEY_DECLARING_CLASS, owner));
+            }
+        }
         if (JavaType.BOOLEAN.equals(fieldType)) {
             store.addAnnotation(SemanticAnnotation.of(SemanticTag.BOOLEAN_FIELD));
         }

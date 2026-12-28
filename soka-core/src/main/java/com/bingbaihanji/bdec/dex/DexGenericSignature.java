@@ -10,15 +10,27 @@ import java.util.Map;
 import java.util.Set;
 
 /** 已按 DEX 方法原型核对擦除的泛型声明片段, 所有类名均使用源码全名. */
-record DexGenericSignature(String prefix, List<String> parameters, String result) {
+record DexGenericSignature(String prefix, List<String> parameters, String result, Map<String, String> bounds) {
     // 限制元数据总量和递归层数, 数组维数单独按描述符上限检查.
     private static final int MAX_LENGTH = 8192;
     private static final int MAX_DEPTH = 16;
     private static final int MAX_DIMENSIONS = 255;
 
-    // 固定参数快照, 防止调用方改变已核对的顺序.
+    // 这些接口没有相互冲突的成员或泛型父接口, 可与 Object 或 Number 一同作为上界.
+    private static final Set<String> INDEPENDENT_INTERFACES = Set.of(
+            "java/io/Serializable", "java/lang/Cloneable", "java/lang/Runnable", "java/lang/Comparable");
+    // 其余已知接口只取一个, 不推断继承实参或默认方法是否兼容.
+    private static final Set<String> EXCLUSIVE_INTERFACES = Set.of(
+            "java/lang/CharSequence", "java/lang/AutoCloseable", "java/io/Closeable",
+            "java/lang/Iterable", "java/util/Collection", "java/util/List", "java/util/Set", "java/util/Queue",
+            "java/util/Deque", "java/util/Iterator", "java/util/Comparator", "java/util/Map", "java/util/stream/Stream",
+            "java/util/function/Supplier", "java/util/function/Consumer", "java/util/function/Predicate",
+            "java/util/function/Function");
+
+    // 固定已核对的参数顺序和变量擦除表.
     DexGenericSignature {
         parameters = List.copyOf(parameters);
+        bounds = Map.copyOf(bounds);
     }
 
     /** 只接受能完整解析且逐项匹配原型的方法签名, 其余抛出 IllegalArgumentException. */
@@ -70,10 +82,10 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
             if (index != text.length() || bounds.keySet().stream().anyMatch(roots::contains)) {
                 throw new IllegalArgumentException();
             }
-            return new DexGenericSignature(prefix, parameters, result.checked(proto.returnType()));
+            return new DexGenericSignature(prefix, parameters, result.checked(proto.returnType()), bounds);
         }
 
-        // 只允许一个显式类上界, 不把空类界, 接口界或变量界猜成 Object.
+        // 按声明顺序绑定变量, 保留上界顺序以免改变擦除.
         private String declarations() {
             List<String> declarations = new ArrayList<>();
             do {
@@ -85,21 +97,56 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
                 if (!DexTypes.validName(name) || !DexTypes.validOwner(name) || bounds.containsKey(name)) {
                     throw new IllegalArgumentException();
                 }
-                expect('L');
-                String owner = owner();
-                expect(';');
-                bounds.put(name, "L" + owner + ";");
-                declarations.add(owner.equals("java/lang/Object") ? name
-                        : name + " extends " + DexTypes.sourceName(owner));
+                declarations.add(declaration(name));
             } while (!take('>'));
             return "<" + String.join(", ", declarations) + ">";
         }
 
+        // 已消费变量名后的第一个冒号. 双冒号表示没有类界, 不能补入 Object.
+        private String declaration(String name) {
+            var parts = new ArrayList<String>();
+            if (!take(':')) {
+                expect('L');
+                String owner = owner();
+                expect(';');
+                if (INDEPENDENT_INTERFACES.contains(owner) || EXCLUSIVE_INTERFACES.contains(owner)) {
+                    throw new IllegalArgumentException();
+                }
+                bounds.put(name, "L" + owner + ";");
+                if (!take(':')) {
+                    return owner.equals("java/lang/Object") ? name : name + " extends " + DexTypes.sourceName(owner);
+                }
+                // 只有核实过继承关系的类才能追加接口, 此时显式 Object 也必须输出.
+                if (!owner.equals("java/lang/Object") && !owner.equals("java/lang/Number")) {
+                    throw new IllegalArgumentException();
+                }
+                parts.add(DexTypes.sourceName(owner));
+            }
+
+            var interfaces = new HashSet<String>();
+            boolean hasExclusive = false;
+            do {
+                expect('L');
+                String owner = owner();
+                // 按擦除判重, 即使实参不同也不能重复同一接口.
+                if (!interfaces.add(owner)) {
+                    throw new IllegalArgumentException();
+                }
+                if (!INDEPENDENT_INTERFACES.contains(owner)) {
+                    if (hasExclusive || !EXCLUSIVE_INTERFACES.contains(owner)) {
+                        throw new IllegalArgumentException();
+                    }
+                    hasExclusive = true;
+                }
+                // 先绑定最左上界, 再解析 Comparable<T> 等实参中的自引用.
+                bounds.putIfAbsent(name, "L" + owner + ";");
+                parts.add(classType(owner, 0).source());
+            } while (take(':'));
+            return name + " extends " + String.join(" & ", parts);
+        }
+
         // 迭代消费数组前缀, 泛型实参只能是引用类型, 包括基本类型数组.
         private Type type(int depth) {
-            if (depth > MAX_DEPTH) {
-                throw new IllegalArgumentException();
-            }
             int dimensions = 0;
             while (take('[')) {
                 if (++dimensions > MAX_DIMENSIONS) {
@@ -109,7 +156,7 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
             char tag = next();
             Type element = switch (tag) {
                 case 'T' -> variable();
-                case 'L' -> classType(depth);
+                case 'L' -> classType(owner(), depth);
                 default -> {
                     if ((depth > 0 && dimensions == 0) || "ZBCSIJFD".indexOf(tag) < 0) {
                         throw new IllegalArgumentException();
@@ -137,20 +184,36 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
         }
 
         // 参数化类只在源码中保留实参, 擦除仍使用原始内部名.
-        private Type classType(int depth) {
-            String owner = owner();
+        private Type classType(String owner, int depth) {
             String source = DexTypes.sourceName(owner);
             if (take('<')) {
                 int count = arity(owner);
                 List<String> arguments = new ArrayList<>(count);
                 for (int i = 0; i < count; i++) {
-                    arguments.add(type(depth + 1).source());
+                    arguments.add(argument(depth + 1));
                 }
                 expect('>');
                 source += "<" + String.join(", ", arguments) + ">";
             }
             expect(';');
             return new Type(source, "L" + owner + ";");
+        }
+
+        // 只有实参位置允许通配符, 带界通配符仍按同一层的引用类型校验.
+        private String argument(int depth) {
+            if (depth > MAX_DEPTH) {
+                throw new IllegalArgumentException();
+            }
+            if (take('*')) {
+                return "?";
+            }
+            if (take('+')) {
+                return "? extends " + type(depth).source();
+            }
+            if (take('-')) {
+                return "? super " + type(depth).source();
+            }
+            return type(depth).source();
         }
 
         // 原型不含泛型元数, 仅接受已知实参数量且没有额外上界约束的常用类型.

@@ -138,6 +138,8 @@ public final class TypeNameRenderer {
         if (internal == null) {
             return "Object";
         }
+        boolean marker = internal.endsWith("-IA");
+        internal = ClassNames.sourceInternalName(internal);
         String dotted = internal.replace('/', '.');
         String rawSimple = internal.substring(internal.lastIndexOf('/') + 1);
 
@@ -150,7 +152,7 @@ public final class TypeNameRenderer {
         }
 
         // 匿名类($ 后跟数字)不可作为源码类型名导入,防御性原样输出
-        if (ClassNames.isAnonymousClassName(rawSimple)) {
+        if (!marker && ClassNames.isAnonymousClassName(rawSimple)) {
             return rawSimple;
         }
 
@@ -161,10 +163,10 @@ public final class TypeNameRenderer {
         }
 
         // import Outer.Inner 引入的是 Inner, 不是 Outer. 仅当该嵌套名确实导入时缩写.
-        if (rawSimple.contains("$") && importedFqns != null && importedFqns.contains(dotted.replace('$', '.'))) {
+        if (!marker && rawSimple.contains("$") && importedFqns != null && importedFqns.contains(dotted.replace('$', '.'))) {
             return rawSimple.substring(rawSimple.lastIndexOf('$') + 1);
         }
-        String simple = rawSimple.replace('$', '.');
+        String simple = marker ? rawSimple : rawSimple.replace('$', '.');
 
         // 同包类型无需导入
         int lastSlash = internal.lastIndexOf('/');
@@ -174,7 +176,7 @@ public final class TypeNameRenderer {
             return simple;
         }
 
-        String fq = dotted.replace('$', '.');
+        String fq = marker ? dotted : dotted.replace('$', '.');
         // 收集模式:短名渲染并收集全限定名 import
         if (collected != null) {
             collected.add(fq);

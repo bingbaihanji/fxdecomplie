@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.structuring;
 
+import com.bingbaihanji.bdec.util.ClassNames;
 import com.bingbaihanji.bdec.ast.expr.Expression;
 import com.bingbaihanji.bdec.ast.expr.FieldAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.LitExpr;
@@ -91,6 +92,11 @@ public final class ExpressionTranslator {
                 // 须解析为类型名再渲染,否则输出非法的 "[I.class" 且其 VarExpr
                 // 会被 SourceCleanup 误当未声明变量生成 "int [I = 0;".
                 if (s.startsWith("[")) {
+                    int component = s.lastIndexOf('[') + 1;
+                    if (s.startsWith("L", component) && s.endsWith(";")) {
+                        String raw = s.substring(component + 1, s.length() - 1);
+                        s = s.substring(0, component + 1) + ClassNames.sourceInternalName(raw) + ";";
+                    }
                     JavaType arrType = TypeResolver.parseFieldType(s);
                     if (arrType != null) {
                         return new FieldAccessExpr(new VarExpr(arrType.displayName()),
@@ -144,6 +150,10 @@ public final class ExpressionTranslator {
     public static String simplifyClassName(String internalName) {
         if (internalName == null) {
             return null;
+        }
+        String alias = ClassNames.sourceInternalName(internalName);
+        if (!alias.equals(internalName)) {
+            return alias.substring(alias.lastIndexOf('/') + 1);
         }
         int slash = internalName.lastIndexOf('/');
         if (slash >= 0) {

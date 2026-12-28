@@ -288,7 +288,7 @@ public class AstBuilder {
         Set<String> imports = new LinkedHashSet<>();
 
         // 获取简单类名
-        String simpleName = simpleName(classFile.internalName(), classFile.innerClasses());
+        String simpleName = ClassNames.sourceInternalName(simpleName(classFile.internalName(), classFile.innerClasses()));
 
         // 检测当前类是否为非静态内部类(在过滤合成字段之前检查).
         // 若为内部类,在构建构造函数时需去除编译器合成的外围实例引用参数.
@@ -732,7 +732,10 @@ public class AstBuilder {
             // 两个外部接口都名为 Listener 时, 使用限定名并保留签名中的泛型参数.
             String suffix = TypeReferenceUtil.nestedSimpleName(ifName);
             if (interfaceCounts.get(suffix) > 1 || simpleName.equals(suffix)) {
-                String qualified = ifName.replace('/', '.').replace('$', '.');
+                String qualified = ClassNames.sourceInternalName(ifName).replace('/', '.');
+                if (!ifName.endsWith("-IA")) {
+                    qualified = qualified.replace('$', '.');
+                }
                 qualifiedInterfaces.add(qualified);
                 int generic = simple.indexOf('<');
                 simple = qualified + (generic >= 0 ? simple.substring(generic) : "");

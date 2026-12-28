@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.ast.rewrite;
 
+import com.bingbaihanji.bdec.util.ClassNames;
 import com.bingbaihanji.bdec.DecompileContext;
 import com.bingbaihanji.bdec.ast.AnnotationRenderer;
 import com.bingbaihanji.bdec.ast.AstNode;
@@ -387,6 +388,10 @@ public class MethodRefRewriter implements RewriteRule {
         private static String simpleName(String internalName) {
             if (internalName == null) {
                 return null;
+            }
+            String alias = ClassNames.sourceInternalName(internalName);
+            if (!alias.equals(internalName)) {
+                return alias.substring(alias.lastIndexOf('/') + 1);
             }
             int slash = internalName.lastIndexOf('/');
             String s = slash >= 0 ? internalName.substring(slash + 1) : internalName;

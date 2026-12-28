@@ -2,6 +2,7 @@ package com.bingbaihanji.bdec;
 
 import com.bingbaihanji.bdec.decompiler.diagnostic.DecompilerDiagnostic;
 import com.bingbaihanji.bdec.decompiler.diagnostic.DiagnosticLevel;
+import com.bingbaihanji.bdec.util.ClassNames;
 
 import java.io.BufferedInputStream;
 import java.io.File;
@@ -186,7 +187,7 @@ public final class BdecCli {
             }
 
             System.out.println("Decompiled: " + name + " → " +
-                    outputDir.resolve(name.replace('/', File.separatorChar) + ".java"));
+                    outputDir.resolve(ClassNames.sourceInternalName(name).replace('/', File.separatorChar) + ".java"));
             if (summary != null) {
                 summary.printSummary(1);
             }
@@ -258,7 +259,7 @@ public final class BdecCli {
         // 不再单独输出带 $ 的文件(那是非法类名).loader 从映射按内部名惰性读.
         for (Map.Entry<String, byte[]> entry : classBytes.entrySet()) {
             String internalName = entry.getKey();
-            if (internalName.indexOf('$') >= 0) {
+            if (internalName.indexOf('$') >= 0 && !internalName.endsWith("-IA")) {
                 continue; // 跳过内部/匿名类,由外层内联
             }
             try {
@@ -308,7 +309,7 @@ public final class BdecCli {
      * @throws IOException 当文件写入失败时抛出
      */
     private static void writeJavaFile(Path outputDir, String internalName, String source) throws IOException {
-        Path outPath = outputDir.resolve(internalName.replace('/', File.separatorChar) + ".java");
+        Path outPath = outputDir.resolve(ClassNames.sourceInternalName(internalName).replace('/', File.separatorChar) + ".java");
         Files.createDirectories(outPath.getParent());
         Files.writeString(outPath, source);
     }

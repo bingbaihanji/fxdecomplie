@@ -12,6 +12,7 @@ import com.bingbaihanji.bdec.BdecEngine;
 import com.bingbaihanji.bdec.BdecResult;
 import com.bingbaihanji.bdec.decompiler.diagnostic.DiagnosticLevel;
 import com.bingbaihanji.bdec.dex.DexFrontend;
+import com.bingbaihanji.bdec.util.ClassNames;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -43,6 +44,11 @@ public final class BdecDecompiler implements Decompiler {
 
     // 引擎诊断不再被空监听器丢弃.
     private static final Logger log = LoggerFactory.getLogger(BdecDecompiler.class);
+
+    /** 只供源码展示和导出使用. 依赖查找, 缓存和位置映射仍以原始内部名为键. */
+    public static String sourceInternalName(String internalName) {
+        return ClassNames.sourceInternalName(internalName);
+    }
 
     /** 独立方法预览, 按可执行指令序号索引片段内的零基行. 不能用作整类 SourceMap. */
     public record MethodPreview(List<String> lines, List<Integer> rows, Set<Integer> structural) {

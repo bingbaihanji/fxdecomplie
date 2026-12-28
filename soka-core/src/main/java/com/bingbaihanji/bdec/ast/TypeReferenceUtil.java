@@ -39,7 +39,10 @@ public final class TypeReferenceUtil {
      * 匿名类({@code X$1})保持原样(数字后缀非合法类型名).
      */
     public static String nestedSimpleName(String internal) {
-        String simple = simpleName(internal);
+        String simple = ClassNames.sourceInternalName(simpleName(internal));
+        if (internal.endsWith("-IA")) {
+            return simple;
+        }
         int lastDollar = simple.lastIndexOf('$');
         if (lastDollar >= 0 && !ClassNames.isAnonymousClassName(simple)) {
             return simple.substring(lastDollar + 1);
@@ -97,7 +100,8 @@ public final class TypeReferenceUtil {
                     sb.append(nestedSimpleName(internal != null ? internal : "Object"));
                 } else {
                     // 泛型实参:沿用字段类型的短名 + import 收集约定
-                    if (!ClassNames.isAnonymousClassName(simple)) {
+                    simple = ClassNames.sourceInternalName(simple);
+                    if (internal != null && !internal.endsWith("-IA") && !ClassNames.isAnonymousClassName(simple)) {
                         simple = simple.replace('$', '.');
                     }
                     sb.append(simple);
@@ -244,6 +248,8 @@ public final class TypeReferenceUtil {
             case CLASS -> {
                 String internalName = type.internalName();
                 if (internalName != null) {
+                    boolean marker = internalName.endsWith("-IA");
+                    internalName = ClassNames.sourceInternalName(internalName);
                     String simple = simpleName(internalName);
                     // 当前类的嵌套类型(如 ArraySet$Itr)同类内按简单名引用即可,
                     // 不需 import——且可能为 private(从外部导入报"私有访问"错误).
@@ -253,10 +259,10 @@ public final class TypeReferenceUtil {
                         String dotted = internalName.replace('/', '.');
                         // 对命名内部类将 $ 转换为 .(如 Map$Entry → Map.Entry),
                         // 但跳过匿名类(如 TestClass2$1——数字开头的"名称"非法)
-                        if (ClassNames.isAnonymousClassName(simple)) {
+                        if (!marker && ClassNames.isAnonymousClassName(simple)) {
                             return; // 匿名类不导入
                         }
-                        if (!dotted.contains("$$ExternalSynthetic")) {
+                        if (!marker && !dotted.contains("$$ExternalSynthetic")) {
                             dotted = dotted.replace('$', '.');
                         }
                         imports.add(dotted);

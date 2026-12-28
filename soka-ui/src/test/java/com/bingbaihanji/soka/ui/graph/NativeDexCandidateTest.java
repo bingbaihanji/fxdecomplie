@@ -80,6 +80,62 @@ class NativeDexCandidateTest {
         }
     }
 
+    /** 两版数组循环都要区分读取, 格式化调用, 写回和步长, 仅回跳属于结构位置. */
+    @Test
+    void crossCheckArrayFlowMappings() throws Exception {
+        String labels = "labels([FLjava/text/DecimalFormat;)[Ljava/lang/String;";
+        var methods = Set.of("<init>()V", "format(FLjava/text/DecimalFormat;)Ljava/lang/String;", labels,
+                "copy([I[I)V", "scale([FF)[F", "reverseStep([II)V");
+        for (String mode : List.of("debug", "release")) {
+            var whole = verifyCandidate("ArrayFlow", mode, methods);
+            var rows = whole.lines().get(labels);
+            var source = whole.source().lines().toList();
+            // aget, invoke-direct 和 aput-object 不能共行, 只有 move-result-object 与调用共享精确行.
+            assertEquals(Set.of(17), whole.structural().get(labels), mode);
+            assertTrue(rows.get(5) < rows.get(7) && rows.get(7) < rows.get(9), mode);
+            assertTrue(rows.get(12) < rows.get(13) && rows.get(13) < rows.get(15), mode);
+            assertEquals(rows.get(9), rows.get(12), mode);
+            assertTrue(source.get(rows.get(7) - 1).strip().endsWith("];"), mode);
+            assertTrue(source.get(rows.get(9) - 1).contains(".format("), mode);
+            assertTrue(source.get(rows.get(13) - 1).contains("] = "), mode);
+            assertTrue(source.get(rows.get(15) - 1).strip().endsWith("++;"), mode);
+        }
+    }
+
+    /** 泛型擦除后的 check-cast 必须独占精确行, 不能归到 get 调用或返回语句. */
+    @Test
+    void crossCheckGenericCallMappings() throws Exception {
+        String text = "text(Ljava/util/List;I)Ljava/lang/String;";
+        var methods = Set.of("<init>()V", "first(Ljava/util/List;I)Ljava/lang/Object;", text,
+                "upper(Ljava/util/List;I)Ljava/lang/Number;", "wrap(Ljava/lang/Object;)Ljava/util/List;",
+                "lookup(Ljava/util/Map;Ljava/lang/Object;)Ljava/lang/Object;",
+                "next(Ljava/util/List;)Ljava/lang/Object;");
+        for (String mode : List.of("debug", "release")) {
+            var whole = verifyCandidate("GenericCalls", mode, methods);
+            var rows = whole.lines().get(text);
+            var source = whole.source().lines().toList();
+            assertTrue(whole.structural().get(text).isEmpty(), mode);
+            assertEquals(rows.get(0), rows.get(3), mode);
+            assertTrue(rows.get(3) < rows.get(4) && rows.get(4) < rows.get(6), mode);
+            assertTrue(source.get(rows.get(0) - 1).contains(".get("), mode);
+            assertTrue(source.get(rows.get(4) - 1).contains("(java.lang.String)"), mode);
+            assertTrue(source.get(rows.get(6) - 1).strip().startsWith("return "), mode);
+        }
+    }
+
+    // 先核对整类的全部擦除原型, 再逐条对照宿主独立解码的指令和 CFG.
+    private static DexFrontend.ClassPreview verifyCandidate(String owner, String mode, Set<String> methods)
+            throws Exception {
+        byte[] bytes = read(owner, mode);
+        var candidate = DexFrontend.assessClass(List.of(bytes), owner);
+        var whole = candidate.preview().orElseThrow(() -> new AssertionError(owner + "-" + mode + ": " + candidate));
+        assertEquals(methods, whole.lines().keySet(), owner + "-" + mode);
+        for (String key : methods) {
+            verify(bytes, owner, key, whole);
+        }
+        return whole;
+    }
+
     private static void verify(byte[] bytes, String owner, String key, DexFrontend.ClassPreview whole) throws Exception {
         String name = key.substring(0, key.indexOf('('));
         var flow = CfgAnalyzer.dexMethod(bytes, owner, name, key.substring(name.length()));

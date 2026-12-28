@@ -1,5 +1,6 @@
 package com.bingbaihanji.soka.rename;
 
+import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.soka.model.workspace.FileTreeModel;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
@@ -57,6 +58,31 @@ class RenameServiceTest {
         assertTrue(renamed.contains("this.count = amount"));
         assertTrue(renamed.contains("execute(input)"));
         assertTrue(renamed.contains("void other(int input)"));
+    }
+
+    @Test
+    void bdecAliasesKeepMarkerAndReservedClassRenamesSeparate() {
+        String ws = "d8-rename";
+        RenameService.setRootDir(tempDir);
+        var real = new RenameEntry("class", "sample/Foo__D8_IA", "Foo__D8_IA", "Bar", "");
+        assertTrue(RenameService.save(ws, real));
+        String marker = "package sample; class Foo__D8_IA { Foo__D8_IA_ value; }";
+        String renamed = "package sample; class Foo__D8_IA { Bar value; }";
+        var bdec = DecompilerTypeEnum.BDEC;
+        assertEquals(renamed, RenameService.applyRenames(marker, ws, "sample/Foo-IA.class", bdec));
+        assertEquals(renamed, RenameService.applySingleRename(marker,
+                new RenameEntry("class", real.className(), "Foo__D8_IA_", "Bar", ""),
+                "sample/Foo-IA", ws, bdec));
+        String source = "package sample; class Foo__D8_IA_ { String text = \"Foo__D8_IA_\"; }";
+        assertEquals("package sample; class Bar { String text = \"Foo__D8_IA_\"; }",
+                RenameService.applyRenames(source, ws, real.className(), bdec));
+        assertEquals("class Bar {}", RenameService.applyRenames("class Foo__D8_IA {}", ws,
+                real.className(), DecompilerTypeEnum.of("plugin", "1")));
+        assertEquals(java.util.List.of(real), RenameService.loadAll(ws));
+        assertTrue(RenameService.save(ws, new RenameEntry("class", "sample/Foo-IA", "Foo-IA", "Marker", "")));
+        assertEquals("package sample; class Marker { Bar value; }",
+                RenameService.applyRenames(marker, ws, "sample/Foo-IA", bdec));
+        assertEquals("sample/Marker.java", RenameService.renamedJavaPath("sample/Foo-IA", ws));
     }
 
     @Test

@@ -7,7 +7,28 @@ package com.bingbaihanji.bdec.util;
  */
 public final class ClassNames {
 
+    private static final String D8_ALIAS = "__D8_IA";
+
     private ClassNames() {
+    }
+
+    /**
+     * 只对原始类名的末段编码一次, 不改描述符, 位置键或字面量. D8 的 -IA 标记类是独立的顶层类型.
+     * 已占用别名及其尾随下划线序列统一再追加一个下划线, 因此无须依赖类的发现顺序.
+     */
+    public static String sourceInternalName(String internal) {
+        if (internal.endsWith("-IA")) {
+            int end = internal.length() - 3;
+            String stem = internal.substring(internal.lastIndexOf('/') + 1, end);
+            if (javax.lang.model.SourceVersion.isIdentifier(stem)) {
+                return internal.substring(0, end) + D8_ALIAS;
+            }
+        }
+        int end = internal.length();
+        while (end > 0 && internal.charAt(end - 1) == '_') {
+            end--;
+        }
+        return internal.startsWith(D8_ALIAS, end - D8_ALIAS.length()) ? internal + "_" : internal;
     }
 
     /**

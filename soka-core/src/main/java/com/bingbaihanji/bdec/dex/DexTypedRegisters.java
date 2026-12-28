@@ -100,6 +100,14 @@ final class DexTypedRegisters {
         return units;
     }
 
+    // 循环临时写入可能破坏已有宽值, 从循环入口同时移除被覆盖的首槽和尾槽.
+    void invalidate(int slot) {
+        if (slot > 0 && starts[slot - 1] != null && starts[slot - 1].width() == 2) {
+            starts[slot - 1] = null;
+        }
+        starts[slot] = null;
+    }
+
     // 读取已定义的起始槽, 拒绝从宽值中间取数.
     private Value valueAt(int slot) {
         if (slot < 0 || slot >= starts.length || starts[slot] == null) {

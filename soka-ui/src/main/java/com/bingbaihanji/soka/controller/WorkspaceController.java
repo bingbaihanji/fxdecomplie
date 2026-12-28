@@ -175,7 +175,9 @@ public final class WorkspaceController {
 
         FileChooser chooser = new FileChooser();
         chooser.setTitle(I18nUtil.getString("dialog.saveFile.title"));
-        chooser.setInitialFileName(codeTab.getOpenFile().className() + ".java");
+        var opened = codeTab.getOpenFile();
+        chooser.setInitialFileName(ExportService.sourcePath(opened.engine(), opened.fullPath(), opened.sourceCode(),
+                opened.className() + ".java"));
         chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("Java Source", "*.java"));
         File file = chooser.showSaveDialog(owner.stage());
         if (file == null) {

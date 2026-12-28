@@ -5,6 +5,8 @@ import com.bingbaihanji.soka.model.export.ExportConfig;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * 目录导出写入器:逐项写文件,冲突策略由文件系统状态决定.
@@ -13,6 +15,9 @@ import java.nio.file.Path;
  * @date 2026-10-29
  */
 final class DirExportSink implements ExportSink {
+
+    // OVERWRITE 可覆盖磁盘旧文件, 但不能用同批次的第二份源码静默覆盖第一份.
+    private final Set<Path> writtenSources = new HashSet<>();
 
     private final Path outputDir;
 
@@ -36,8 +41,16 @@ final class DirExportSink implements ExportSink {
         if (target == null) {
             return false;
         }
+        boolean track = conflictPolicy == ExportConfig.ConflictPolicy.OVERWRITE
+                && ExportConflictResolver.extension(target.getFileName().toString()).equalsIgnoreCase(".java");
+        if (track && writtenSources.contains(target)) {
+            throw new IOException("同批源码导出路径冲突: " + content.relativePath());
+        }
         try {
             Files.write(target, content.bytes());
+            if (track) {
+                writtenSources.add(target);
+            }
         } catch (IOException e) {
             try {
                 Files.deleteIfExists(target);

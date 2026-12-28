@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.structuring;
 
+import com.bingbaihanji.bdec.util.ClassNames;
 import com.bingbaihanji.bdec.ast.expr.ArrayAccessExpr;
 import com.bingbaihanji.bdec.ast.expr.AssignExpr;
 import com.bingbaihanji.bdec.ast.expr.BinExpr;
@@ -274,9 +275,21 @@ public final class ExprTranslator {
         };
     }
 
-    // D8 生成的 $$ExternalSynthetic... 是顶层类名, 不能按嵌套类截断.
-    private static int nestedSeparator(String simple) {
-        return simple.contains("$$ExternalSynthetic") ? -1 : simple.lastIndexOf('$');
+    // 静态访问的简单名会优先绑定同名字段或局部变量. 对转义类型保留包限定符.
+    private static String staticOwnerName(String internal) {
+        String alias = ClassNames.sourceInternalName(internal);
+        return alias.equals(internal) ? ownerName(internal) : alias.replace('/', '.');
+    }
+
+    // 静态成员和构造器共用类型别名. D8 独立合成类名中的 $ 不是嵌套分隔符.
+    private static String ownerName(String internal) {
+        String simple = ClassNames.sourceInternalName(internal.substring(internal.lastIndexOf('/') + 1));
+        if (internal.endsWith("-IA") || simple.contains("$$ExternalSynthetic")) {
+            return simple;
+        }
+        int split = simple.lastIndexOf('$') + 1;
+        return split > 0 && split < simple.length() && Character.isJavaIdentifierStart(simple.charAt(split))
+                ? simple.substring(split) : simple;
     }
 
     // 无调试表的异常路径会先把引用槽清零. 后续赋值均为同一引用类型时恢复该类型.
@@ -418,15 +431,7 @@ public final class ExprTranslator {
                         String dc = dcAnn.getString(
                                 com.bingbaihanji.bdec.semantic.SemanticAnnotation.KEY_DECLARING_CLASS);
                         if (dc != null) {
-                            int lastSlash = dc.lastIndexOf('/');
-                            String simple = lastSlash >= 0
-                                    ? dc.substring(lastSlash + 1) : dc;
-                            // 内部类/内部枚举(如 EnumSwitchCheck$Color 的静态字段 RED):
-                            // 源码中用其简单名引用(Color.RED),不能保留 $ 二进名.
-                            int lastDollar = nestedSeparator(simple);
-                            obj = new VarExpr(lastDollar >= 0 && lastDollar + 1 < simple.length()
-                                    && Character.isJavaIdentifierStart(simple.charAt(lastDollar + 1))
-                                    ? simple.substring(lastDollar + 1) : simple);
+                            obj = new VarExpr(staticOwnerName(dc));
                         }
                     }
                 }
@@ -461,7 +466,10 @@ public final class ExprTranslator {
                     // 不能因目标不是简单变量就丢弃对象表达式.
                     lhs = new FieldAccessExpr(ops.valueToExpr(obj), fName);
                 } else {
-                    lhs = new FieldAccessExpr(null, fName);
+                    var declaring = insn.getAnnotation(SemanticTag.DECLARING_CLASS);
+                    String owner = declaring == null ? null : declaring.getString(
+                            com.bingbaihanji.bdec.semantic.SemanticAnnotation.KEY_DECLARING_CLASS);
+                    lhs = new FieldAccessExpr(owner == null ? null : new VarExpr(staticOwnerName(owner)), fName);
                 }
                 Expression rhs = val != null ? ops.valueToExpr(val) : new VarExpr("varUnresolved");
                 if (insn.hasTag(SemanticTag.BOOLEAN_FIELD)) {
@@ -643,15 +651,7 @@ public final class ExprTranslator {
                             String targetClass = ann.getString(
                                     com.bingbaihanji.bdec.semantic.SemanticAnnotation.KEY_TARGET_CLASS);
                             if (targetClass != null) {
-                                int lastSlash = targetClass.lastIndexOf('/');
-                                String simple = lastSlash >= 0
-                                        ? targetClass.substring(lastSlash + 1)
-                                        : targetClass;
-                                // 嵌套类字节码名 Outer$Inner → 源码简单名 Inner
-                                //(AstBuilder 已为嵌套类型收集 import),避免保留 $ 二进名.
-                                int lastDollar = nestedSeparator(simple);
-                                mName = lastDollar >= 0
-                                        ? simple.substring(lastDollar + 1) : simple;
+                                mName = ownerName(targetClass);
                             }
                         }
                     }
@@ -663,20 +663,7 @@ public final class ExprTranslator {
                         String dc = dcAnn.getString(
                                 com.bingbaihanji.bdec.semantic.SemanticAnnotation.KEY_DECLARING_CLASS);
                         if (dc != null) {
-                            // 静态调用目标:顶层类取包分隔后的简单名(com/foo/Bar → Bar);
-                            // 嵌套类/嵌套枚举(com/foo/Outer$Inner 或默认包的
-                            // Outer$Inner,如 EnumBinName$Color)取最后一个 $ 之后的段
-                            // (→ Inner/Color).同一编译单元内嵌套类型以简单名可见,
-                            // 与下方 FIELD_LOAD 的静态字段目标处理保持同一约定;
-                            // 跨文件嵌套类(如 java/util/Map$Entry)理论上需
-                            // Outer.Inner + import,此处先按同编译单元简单名处理.
-                            // 匿名类($ 后跟数字)不适用此场景(源码无法对匿名类做静态调用).
-                            int lastSlash = dc.lastIndexOf('/');
-                            String simple = lastSlash >= 0
-                                    ? dc.substring(lastSlash + 1) : dc;
-                            int lastDollar = nestedSeparator(simple);
-                            target = new VarExpr(lastDollar >= 0
-                                    ? simple.substring(lastDollar + 1) : simple);
+                            target = new VarExpr(staticOwnerName(dc));
                         }
                     }
                     argStart = 0; // 所有操作数均为参数(无接收者)

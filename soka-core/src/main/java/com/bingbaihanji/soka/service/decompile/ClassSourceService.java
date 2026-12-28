@@ -164,7 +164,7 @@ public final class ClassSourceService {
         }
         String workspaceHash = CommentScope.workspaceHash(workspace);
         String source = !failure && request.applyRenames()
-                ? RenameService.applyRenames(rawSource, workspaceHash, internalName)
+                ? RenameService.applyRenames(rawSource, workspaceHash, internalName, engine)
                 : rawSource;
         if (request.includeComments() && !failure) {
             CommentScope scope = new CommentScope(workspaceHash,

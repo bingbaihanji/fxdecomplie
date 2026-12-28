@@ -141,7 +141,10 @@ record DexExceptionGraph(List<Node> nodes) {
         if (DexNumeric.width(op) != 0) {
             return DexNumeric.width(op);
         }
-        if (DexCondition.supports(op) || DexFloatCompare.supports(op) || op >= 0x52 && op <= 0x5f) {
+        if (DexArrayOp.width(op) != 0) {
+            return DexArrayOp.width(op);
+        }
+        if (op == 0xd8 || DexCondition.supports(op) || DexFloatCompare.supports(op) || op >= 0x52 && op <= 0x5f) {
             return 2;
         }
         if (isInvoke(op)) {
@@ -150,7 +153,7 @@ record DexExceptionGraph(List<Node> nodes) {
         return switch (op) {
             case 0, 1, 4, 7, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12,
                     0x1d, 0x1e, 0x27, 0x28, 0xb3, 0xb4 -> 1;
-            case 2, 5, 8, 0x13, 0x15, 0x16, 0x19, 0x1a, 0x1c, 0x22, 0x29, 0x93, 0x94,
+            case 2, 5, 8, 0x13, 0x15, 0x16, 0x19, 0x1a, 0x1c, 0x1f, 0x22, 0x29, 0x93, 0x94,
                     0xd3, 0xd4, 0xdb, 0xdc -> 2;
             case 3, 6, 9, 0x14, 0x17, 0x1b, 0x2a -> 3;
             case 0x18 -> 5;
@@ -164,6 +167,10 @@ record DexExceptionGraph(List<Node> nodes) {
         int registers = code.registers();
         if (DexNumeric.width(op) != 0) {
             DexNumeric.read(words, pc, registers);
+            return;
+        }
+        if (DexArrayOp.width(op) != 0) {
+            DexArrayOp.read(words, pc, registers);
             return;
         }
         if (DexFloatCompare.supports(op)) {
@@ -208,7 +215,7 @@ record DexExceptionGraph(List<Node> nodes) {
             case 0x12 -> require((a & 15) < limit);
             case 0x93, 0x94 -> require(a < limit && (words[pc + 1] & 255) < limit
                     && Short.toUnsignedInt(words[pc + 1]) >>> 8 < limit);
-            case 0xdb, 0xdc -> require(a < limit && (words[pc + 1] & 255) < limit);
+            case 0xd8, 0xdb, 0xdc -> require(a < limit && (words[pc + 1] & 255) < limit);
             default -> require(a < limit);
         }
     }
@@ -226,9 +233,9 @@ record DexExceptionGraph(List<Node> nodes) {
     // 只为当前白名单中可能抛错的操作码查询异常表.
     static boolean canThrow(int op) {
         return switch (op) {
-            case 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x22, 0x27, 0x93, 0x94, 0xb3, 0xb4,
+            case 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x22, 0x27, 0x93, 0x94, 0xb3, 0xb4,
                     0xd3, 0xd4, 0xdb, 0xdc -> true;
-            default -> isInvoke(op) || op >= 0x52 && op <= 0x5f;
+            default -> DexArrayOp.width(op) != 0 || isInvoke(op) || op >= 0x52 && op <= 0x5f;
         };
     }
 

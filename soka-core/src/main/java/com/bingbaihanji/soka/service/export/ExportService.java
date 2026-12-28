@@ -2,12 +2,15 @@ package com.bingbaihanji.soka.service.export;
 
 import com.bingbaihanji.soka.api.decompiler.ClassBytecodeProvider;
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
+import com.bingbaihanji.soka.api.util.ClassNameUtil;
+import com.bingbaihanji.soka.decompiler.BdecDecompiler;
 import com.bingbaihanji.soka.model.comment.CommentScope;
 import com.bingbaihanji.soka.model.export.ExportConfig;
 import com.bingbaihanji.soka.model.export.ExportResult;
 import com.bingbaihanji.soka.model.workspace.FileTreeModel;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
+import com.bingbaihanji.soka.rename.JavaSourceScanner;
 import com.bingbaihanji.soka.service.index.WorkspaceIndexBuilder;
 import com.bingbaihanji.soka.service.decompile.DecompilerRunner;
 import org.slf4j.Logger;
@@ -22,6 +25,7 @@ import java.util.Objects;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
+import java.util.regex.Pattern;
 
 /**
  * 导出服务支持单文件保存 批量导出到目录和 ZIP 归档
@@ -33,8 +37,29 @@ public final class ExportService {
 
     private static final Logger log = LoggerFactory.getLogger(ExportService.class);
 
+    private static final Pattern TYPE_DECLARATION = Pattern.compile(
+            "\\b(?:class|interface|enum|record)\\s+([\\p{javaJavaIdentifierStart}][\\p{javaJavaIdentifierPart}]*)");
+
     private ExportService() {
         throw new AssertionError("utility class");
+    }
+
+    /** 只有最终源码仍声明 bdec 别名时才修正文件名, 不覆盖项目重命名和其他引擎的结果. */
+    public static String sourcePath(DecompilerTypeEnum engine, String classPath, String source, String proposed) {
+        if (!DecompilerTypeEnum.BDEC.equals(engine)) {
+            return proposed;
+        }
+        String internal = ClassNameUtil.normalizeInternalName(classPath);
+        String alias = BdecDecompiler.sourceInternalName(internal);
+        if (internal.equals(alias)) {
+            return proposed;
+        }
+        String simple = alias.substring(alias.lastIndexOf('/') + 1);
+        var declaration = TYPE_DECLARATION.matcher(JavaSourceScanner.maskCommentsAndStrings(source));
+        if (!declaration.find() || !declaration.group(1).equals(simple)) {
+            return proposed;
+        }
+        return proposed.substring(0, proposed.lastIndexOf('/') + 1) + simple + ".java";
     }
 
     /**

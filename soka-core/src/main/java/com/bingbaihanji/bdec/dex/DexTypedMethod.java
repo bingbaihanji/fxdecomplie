@@ -99,6 +99,7 @@ final class DexTypedMethod {
             String descriptor = arg.descriptorString();
             String param = named ? debug.get(params.size()) : "p" + params.size();
             String sourceType = signature == null ? workspace.type(descriptor) : signature.parameters().get(params.size());
+            roots.add(param);
             params.add(sourceType + " " + param);
             slots.put(slot, descriptor, param);
             slot += DexTypedRegisters.width(descriptor);
@@ -135,6 +136,10 @@ final class DexTypedMethod {
         if (!code.handlers().isEmpty()) {
             return new DexTypedTry(code, result, this, text.toString(), ssa.graph()).emit(slots);
         }
+        if (!init && !clinit && ssa.graph().nodes().stream().anyMatch(node ->
+                node.next().stream().anyMatch(next -> next <= node.pc()))) {
+            return new DexCountedLoop(code, ssa, this, result, text.toString()).emit(slots, roots);
+        }
         if (!init && !clinit && ssa.graph().nodes().stream().anyMatch(node -> node.next().size() == 2)) {
             if (DexPureChoice.supports(words, ssa.graph())) {
                 return DexPureChoice.emit(code, slots, result, text.toString(), ssa, workspace);
@@ -167,6 +172,20 @@ final class DexTypedMethod {
             if (op >= 1 && op <= 9) {
                 structural.add(pc);
                 pc += slots.move(words, pc);
+            } else if (ssa.array(pc) != null) {
+                array(pc, ssa.array(pc));
+                pc += DexArrayOp.width(op);
+            } else if (op == 0xd8) {
+                String input = slots.read(words[pc + 1] & 255, "I");
+                bind(pc, Short.toUnsignedInt(words[pc]) >>> 8, "I", input + " + " + (words[pc + 1] >> 8));
+                pc += 2;
+            } else if (op == 0x1f) {
+                int slot = Short.toUnsignedInt(words[pc]) >>> 8;
+                String name = code.types().get(Short.toUnsignedInt(words[pc + 1]));
+                String type = name.startsWith("[") ? name : "L" + name + ";";
+                String input = slots.read(slot, "Ljava/lang/Object;");
+                bind(pc, slot, type, "(" + ssa.sourceType(pc) + ") " + input);
+                pc += 2;
             } else if (op == 0x22) {
                 pc += allocate(pc);
             } else if (op == 0x1a) {
@@ -192,6 +211,32 @@ final class DexTypedMethod {
             }
         }
         require(pc == end);
+    }
+
+    // 数组读取独立绑定, 不把可能抛错的求值移到调用或写回之后.
+    private void array(int pc, DexArrayOp op) {
+        if (op.op() == 0x23) {
+            String type = code.types().get(Short.toUnsignedInt(words[pc + 1]));
+            int dimensions = type.lastIndexOf('[') + 1;
+            String base = workspace.type(type.substring(dimensions));
+            String size = slots.read(op.index(), "I");
+            bind(pc, op.value(), type, "new " + base + "[" + size + "]" + "[]".repeat(dimensions - 1));
+            return;
+        }
+        String type = slots.descriptor(op.array());
+        require(type.startsWith("["));
+        String target = slots.read(op.array(), type);
+        if (op.op() == 0x21) {
+            bind(pc, op.value(), "I", target + ".length");
+            return;
+        }
+        String element = op.component(type);
+        String access = target + "[" + slots.read(op.index(), "I") + "]";
+        if (op.store()) {
+            statement(access + " = " + workspace.argument(slots, op.value(), element));
+        } else {
+            bind(pc, op.value(), element, access);
+        }
     }
 
     // 返回指令需要核准槽宽和精确类型.
@@ -302,7 +347,9 @@ final class DexTypedMethod {
                 : workspace.argument(slots, decoded.receiver(), "L" + method.owner() + ";");
         var args = new ArrayList<String>();
         for (var arg : decoded.arguments()) {
-            args.add(workspace.argument(slots, arg.slot(), arg.type()));
+            // 已核对的泛型调用没有同名重载, 强制转 Object 会破坏 singletonList 的实参推断.
+            args.add(ssa.sourceType(pc) == null ? workspace.argument(slots, arg.slot(), arg.type())
+                    : slots.read(arg.slot(), slots.descriptor(arg.slot())));
         }
         String call = receiver + "." + method.name() + "(" + String.join(", ", args) + ")";
         String result = decoded.result();
@@ -365,7 +412,8 @@ final class DexTypedMethod {
     private void bind(int pc, int slot, String descriptor, String expression) {
         String name = "value" + pc;
         slots.put(slot, descriptor, name);
-        statement(workspace.type(descriptor) + " " + name + " = " + expression);
+        String inferred = ssa.sourceType(pc);
+        statement((inferred == null ? workspace.type(descriptor) : inferred) + " " + name + " = " + expression);
     }
 
     // 语句与片段行表同步推进.

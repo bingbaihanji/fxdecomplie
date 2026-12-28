@@ -539,7 +539,7 @@ public final class JavaSourceScanner {
         int lineStart = source.lastIndexOf('\n', start);
         lineStart = lineStart < 0 ? 0 : lineStart + 1;
         String prefix = source.substring(lineStart, start).stripLeading();
-        return prefix.startsWith("package ");
+        return prefix.startsWith("package ") && prefix.indexOf(';') < 0;
     }
 
     static boolean isClassDeclarationName(String source, int start, int end) {

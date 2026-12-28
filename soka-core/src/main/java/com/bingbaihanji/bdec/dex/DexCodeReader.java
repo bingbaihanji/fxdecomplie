@@ -127,6 +127,17 @@ final class DexCodeReader {
             return reader.findMethod(entry, key.substring(0, split), MethodTypeDesc.ofDescriptor(key.substring(split)));
         }
 
+        // 只核验原始 class_def, 不把来源字符串或 synthetic 位单独当作 D8 空标记类的证明.
+        boolean isEmptyD8Marker() {
+            var dex = reader.dex;
+            int flags = AccessFlags.ACC_PUBLIC | AccessFlags.ACC_FINAL | AccessFlags.ACC_SYNTHETIC;
+            return dex.getInt(entry + 4) == flags
+                    && reader.typeMatches(dex.getInt(entry + 8), "Ljava/lang/Object;")
+                    && dex.getInt(entry + 12) == 0
+                    && reader.stringMatches(dex.getInt(entry + 16), "D8$$SyntheticClass")
+                    && dex.getInt(entry + 20) == 0 && dex.getInt(entry + 24) == 0 && dex.getInt(entry + 28) == 0;
+        }
+
         DexClassLayout layout() {
             return reader.layout(entry);
         }
@@ -641,8 +652,18 @@ final class DexCodeReader {
             if (width == 0 || width > units.length - pc) {
                 break;
             }
-            if (op == 0x22) {
+            if (op == 0x1f && units.length <= 512) {
+                int id = Short.toUnsignedInt(units[pc + 1]);
+                String descriptor = typeText(id);
+                require(DexTypes.validType(descriptor));
+                allocations.put(id, descriptor.startsWith("[") ? descriptor : classOwner(id));
+            } else if (op == 0x22) {
                 allocations.computeIfAbsent(Short.toUnsignedInt(units[pc + 1]), this::classOwner);
+            } else if (op == 0x23 && units.length <= 512) {
+                int id = Short.toUnsignedInt(units[pc + 1]);
+                String descriptor = typeText(id);
+                require(descriptor.startsWith("[") && DexTypes.validType(descriptor));
+                allocations.put(id, descriptor);
             } else if (op == 0x1a && units.length <= 512) {
                 int index = Short.toUnsignedInt(units[pc + 1]);
                 String value = memberText(index, 4096);
@@ -709,6 +730,9 @@ final class DexCodeReader {
         if (DexNumeric.width(op) != 0) {
             return DexNumeric.width(op);
         }
+        if (DexArrayOp.width(op) != 0) {
+            return DexArrayOp.width(op);
+        }
         if (DexCondition.supports(op) || DexFloatCompare.supports(op)) {
             return 2;
         }
@@ -717,8 +741,7 @@ final class DexCodeReader {
             case 7, 8, 9 -> op - 6; // move-object*
             case 0x0d, 0x1d, 0x1e, 0x27 -> 1; // move-exception, monitor-*, throw
             case 0x53, 0x55, 0x56, 0x57, 0x58, 0x5a, 0x5c, 0x5d, 0x5e, 0x5f -> 2;
-            case 0x21 -> 1; // array-length
-            case 0x1a, 0x22, 0x46 -> 2; // const-string, new-instance, aget-object
+            case 0x1a, 0x1f, 0x22 -> 2; // const-string, check-cast, new-instance
             case 0x0a, 0x0b, 0x0c, 0x0e, 0x0f, 0x10, 0x11 -> 1; // move-result*, return*
             case 0x28, 0x29, 0x2a -> op - 0x28 + 1; // goto*
             case 0x2b, 0x2c -> 3; // switch

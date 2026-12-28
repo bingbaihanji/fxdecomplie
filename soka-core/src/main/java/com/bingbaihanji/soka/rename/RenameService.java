@@ -1,6 +1,8 @@
 package com.bingbaihanji.soka.rename;
 
+import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.soka.constants.RenameTypes;
+import com.bingbaihanji.soka.decompiler.BdecDecompiler;
 import com.bingbaihanji.soka.model.workspace.CodeMetadata;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
 
@@ -127,12 +129,42 @@ public final class RenameService {
      * @return 替换后的源码
      */
     public static String applyRenames(String sourceCode, String wsHash, String className) {
+        return applyRenames(sourceCode, wsHash, className, null);
+    }
+
+    /** 仅对实际使用 bdec 的源码转换匹配名称, 不修改存储键和字节码元数据. */
+    public static String applyRenames(String sourceCode, String wsHash, String className,
+                                      DecompilerTypeEnum engine) {
         if (sourceCode == null || wsHash == null || wsHash.isBlank()) {
             return sourceCode;
         }
+        return applySourceRenames(sourceCode, RenameRepository.loadAll(wsHash), className, engine);
+    }
+
+    private static String applySourceRenames(String source, List<RenameEntry> entries, String className,
+                                             DecompilerTypeEnum engine) {
+        if (entries.isEmpty()) {
+            return source;
+        }
         String currentClass = RenameNameResolver.normalizeInternalName(className);
-        List<RenameEntry> entries = RenameRepository.loadAll(wsHash);
-        return RenameSourceApplier.applyRenames(sourceCode, entries, currentClass);
+        if (DecompilerTypeEnum.BDEC.equals(engine)) {
+            currentClass = BdecDecompiler.sourceInternalName(currentClass);
+            entries = entries.stream().map(RenameService::bdecSourceEntry).toList();
+        }
+        return RenameSourceApplier.applyRenames(source, entries, currentClass);
+    }
+
+    private static RenameEntry bdecSourceEntry(RenameEntry entry) {
+        String owner = BdecDecompiler.sourceInternalName(entry.className());
+        if (owner.equals(entry.className())) {
+            return entry;
+        }
+        // 单次重命名可能已携带可见名, 只转换以原始类名为键的条目.
+        String oldName = entry.oldName();
+        if (TYPE_CLASS.equals(entry.type()) && oldName.equals(RenameNameResolver.visibleClassLeaf(entry.className()))) {
+            oldName = RenameNameResolver.simpleClassName(owner);
+        }
+        return new RenameEntry(entry.type(), owner, oldName, entry.newName(), entry.desc());
     }
 
     /**
@@ -243,13 +275,18 @@ public final class RenameService {
     /** 对当前已显示的别名源码做一次直接替换,并使用已保存映射辅助方法作用域匹配 */
     public static String applySingleRename(String sourceCode, RenameEntry entry,
                                            String className, String workspaceHash) {
+        return applySingleRename(sourceCode, entry, className, workspaceHash, null);
+    }
+
+    /** 在当前引擎的可见名称空间内刷新已打开的源码. */
+    public static String applySingleRename(String sourceCode, RenameEntry entry, String className,
+                                           String workspaceHash, DecompilerTypeEnum engine) {
         if (sourceCode == null || entry == null) {
             return sourceCode;
         }
         List<RenameEntry> entries = new ArrayList<>(RenameRepository.loadAll(workspaceHash));
         entries.add(RenameRepository.normalize(entry));
-        String currentClass = RenameNameResolver.normalizeInternalName(className);
-        return RenameSourceApplier.applyRenames(sourceCode, entries, currentClass);
+        return applySourceRenames(sourceCode, entries, className, engine);
     }
 
     /** 按 Java 标识符边界强制替换源码中的可见名称,跳过注释和字符串 */

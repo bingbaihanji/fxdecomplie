@@ -324,7 +324,7 @@ public final class EngineController {
                 var positions = DecompilerRunner.dexSourceMap(context.workspace(), path, engine, options,
                         method.owner(), key, flow);
                 positions.ifPresent(map -> {
-                    String generated = RenameService.applyRenames(map.source(), context.workspaceHash(), ownerName);
+                    String generated = RenameService.applyRenames(map.source(), context.workspaceHash(), ownerName, engine);
                     links.addPositions(flow, method.owner(), key, source, generated, map.positions());
                 });
             } catch (RuntimeException | LinkageError ex) {

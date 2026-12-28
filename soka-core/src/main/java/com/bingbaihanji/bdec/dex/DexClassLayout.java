@@ -22,11 +22,13 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
 
     // 先验证唯一声明, 再为整类共享解析上下文.
     static Assessment assess(List<byte[]> files, String owner, DexClassPath libraries) {
+        boolean marker = owner != null && owner.endsWith("-IA");
         if (libraries == null || files == null || files.isEmpty() || files.size() > 64 || owner == null || owner.length() > 512
-                || !DexTypes.validOwner(owner) || !owner.chars().allMatch(c -> c >= 32 && c < 127)) {
+                || !DexTypes.validOwner(marker ? owner.substring(0, owner.length() - 3) : owner)
+                || !owner.chars().allMatch(c -> c >= 32 && c < 127)) {
             return reject(Status.INVALID_INPUT);
         }
-        if (owner.contains("$")) {
+        if (!marker && owner.contains("$")) {
             return reject(Status.UNSUPPORTED_CLASS);
         }
         DexCodeReader.Definition found = null;
@@ -41,13 +43,20 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
                         return reject(Status.DUPLICATE);
                     }
                     found = definition.get();
+                    // 仅对已核验的空标记类区分不支持与非法输入, 原始查找键和方法入口均不变化.
+                    if (marker && !found.isEmptyD8Marker()) {
+                        return reject(Status.INVALID_INPUT);
+                    }
                 }
             }
         } catch (IllegalArgumentException | IndexOutOfBoundsException | BufferUnderflowException invalid) {
             return reject(Status.INVALID_INPUT);
         }
         if (found == null) {
-            return reject(Status.NOT_FOUND);
+            return reject(marker ? Status.INVALID_INPUT : Status.NOT_FOUND);
+        }
+        if (marker) {
+            return reject(Status.UNSUPPORTED_CLASS);
         }
         try {
             return found.layout().assemble(owner, new DexWorkspace(files, libraries));
