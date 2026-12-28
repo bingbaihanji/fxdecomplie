@@ -3,11 +3,13 @@ package com.bingbaihanji.bdec.dex;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.ToIntFunction;
 
 /** 已按 DEX 方法原型核对擦除的泛型声明片段, 所有类名均使用源码全名. */
 record DexGenericSignature(String prefix, List<String> parameters, String result, Map<String, String> bounds) {
@@ -15,6 +17,9 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
     private static final int MAX_LENGTH = 8192;
     private static final int MAX_DEPTH = 16;
     private static final int MAX_DIMENSIONS = 255;
+    // 类和方法共享变量预算, 外部声明的元数也须在分配实参列表前检查.
+    private static final int MAX_VARIABLES = 16;
+    private static final String OBJECT = "Ljava/lang/Object;";
 
     // 这些接口没有相互冲突的成员或泛型父接口, 可与 Object 或 Number 一同作为上界.
     private static final Set<String> INDEPENDENT_INTERFACES = Set.of(
@@ -35,12 +40,70 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
 
     /** 只接受能完整解析且逐项匹配原型的方法签名, 其余抛出 IllegalArgumentException. */
     static DexGenericSignature parse(String signature, MethodTypeDesc proto) {
-        // 与 DEX 读取器的可打印 ASCII 范围一致, 不猜测含 $ 的二进制名.
-        if (proto == null || signature == null || signature.length() > MAX_LENGTH
-                || !signature.chars().allMatch(c -> c > ' ' && c < 127 && c != '$')) {
+        return parse(signature, proto, List.of(), owner -> -1);
+    }
+
+    /** 类变量只参与擦除和名称校验, 自定义类型的元数由调用方按内部名核准. */
+    static DexGenericSignature parse(String signature, MethodTypeDesc proto, List<String> classVariables,
+                                     ToIntFunction<String> customArity) {
+        return parse(signature, proto, classVariables, customArity, name -> {});
+    }
+
+    // 解析工作区签名时, 包括被擦除的嵌套类型也必须对调用方可见.
+    static DexGenericSignature parse(String signature, MethodTypeDesc proto, List<String> classVariables,
+                                     ToIntFunction<String> customArity, Consumer<String> checkOwner) {
+        if (proto == null || classVariables == null || classVariables.size() > MAX_VARIABLES || customArity == null) {
             throw new IllegalArgumentException();
         }
-        return new Parser(signature).method(proto);
+        var parser = new Parser(signature, customArity, checkOwner);
+        // 即使直接传入列表, 也不能绕过类签名的长度和标识符限制.
+        int remaining = MAX_LENGTH - OBJECT.length() - 2;
+        for (String name : classVariables) {
+            if (name == null || name.length() > remaining - OBJECT.length() - 1) {
+                throw new IllegalArgumentException();
+            }
+            remaining -= name.length() + OBJECT.length() + 1;
+            checkText(name);
+            parser.addClassVariable(name);
+        }
+        return parser.method(proto);
+    }
+
+    /** 空串表示无类签名. 其余仅接受无界形参和唯一的 Object 父类, 保留声明顺序. */
+    static List<String> classVariables(String signature) {
+        var parser = new Parser(signature, owner -> -1, name -> {});
+        if (signature.isEmpty()) {
+            return List.of();
+        }
+        parser.expect('<');
+        do {
+            parser.addClassVariable(parser.declarationName());
+            parser.expectObject();
+        } while (!parser.take('>'));
+        parser.expectObject();
+        if (parser.index != signature.length()) {
+            throw new IllegalArgumentException();
+        }
+        return List.copyOf(parser.bounds.keySet());
+    }
+
+    // 未加载 SDK 时只接受已核实的公开平台类型, 不推断未公开的实现类.
+    static boolean publicPlatformType(String owner) {
+        return Parser.platformArity(owner) > 0 || INDEPENDENT_INTERFACES.contains(owner)
+                || EXCLUSIVE_INTERFACES.contains(owner) || switch (owner) {
+            case "java/lang/Object", "java/lang/Number", "java/lang/String", "java/lang/Integer", "java/lang/Long",
+                    "java/lang/Double", "java/lang/Float", "java/lang/Boolean", "java/lang/Short", "java/lang/Byte",
+                    "java/lang/Character", "java/lang/Void" -> true;
+            default -> false;
+        };
+    }
+
+    // 与 DEX 读取器的可打印 ASCII 范围一致, 不猜测含 $ 的二进制名.
+    private static void checkText(String text) {
+        if (text == null || text.length() > MAX_LENGTH
+                || !text.chars().allMatch(c -> c > ' ' && c < 127 && c != '$')) {
+            throw new IllegalArgumentException();
+        }
     }
 
     /** 同步保留源码和擦除描述符, 避免从渲染后的类型反推原型. */
@@ -54,19 +117,59 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
         }
     }
 
-    /** 单次解析的游标和方法级变量表, 不借用外部类的类型变量. */
+    /** 单次解析的游标和变量表, 先绑定类变量再解析方法声明. */
     private static final class Parser {
         // 原始签名和下一个未消费字符的位置.
         private final String text;
         private int index;
-        // 类型变量到上界描述符的映射.
-        private final Map<String, String> bounds = new HashMap<>();
+        // 按声明顺序保存类型变量到上界描述符的映射.
+        private final Map<String, String> bounds = new LinkedHashMap<>();
+        // 只查询当前解析请求提供的自定义声明.
+        private final ToIntFunction<String> customArity;
+        private final Consumer<String> checkOwner;
         // 类型变量不能遮蔽已输出的限定名首段或默认包类名.
         private final Set<String> roots = new HashSet<>();
 
-        // 为当前方法建立独立的解析状态.
-        private Parser(String text) {
+        // 为当前签名建立独立的解析状态.
+        private Parser(String text, ToIntFunction<String> customArity, Consumer<String> checkOwner) {
+            checkText(text);
             this.text = text;
+            this.customArity = customArity;
+            this.checkOwner = checkOwner;
+        }
+
+        // 无界类形参不能遮蔽自身上界 java.lang.Object 的包名.
+        private void addClassVariable(String name) {
+            checkVariable(name);
+            if (name.equals("java")) {
+                throw new IllegalArgumentException();
+            }
+            bounds.put(name, OBJECT);
+        }
+
+        // 类上界和父类必须逐字匹配 Object, 不接受具有相同擦除的其他签名.
+        private void expectObject() {
+            if (!text.startsWith(OBJECT, index)) {
+                throw new IllegalArgumentException();
+            }
+            index += OBJECT.length();
+        }
+
+        // 消费到第一个冒号, 保留后续界限交给对应的声明解析器.
+        private String declarationName() {
+            int start = index;
+            while (!take(':')) {
+                next();
+            }
+            return text.substring(start, index - 1);
+        }
+
+        // 同时拒绝重复形参和方法形参对类形参的遮蔽.
+        private void checkVariable(String name) {
+            if (bounds.size() >= MAX_VARIABLES || bounds.containsKey(name)
+                    || !DexTypes.validName(name) || !DexTypes.validOwner(name)) {
+                throw new IllegalArgumentException();
+            }
         }
 
         // 按原型限定参数数量, 返回类型之后不允许异常签名或其他尾随内容.
@@ -89,14 +192,8 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
         private String declarations() {
             List<String> declarations = new ArrayList<>();
             do {
-                int start = index;
-                while (!take(':')) {
-                    next();
-                }
-                String name = text.substring(start, index - 1);
-                if (!DexTypes.validName(name) || !DexTypes.validOwner(name) || bounds.containsKey(name)) {
-                    throw new IllegalArgumentException();
-                }
+                String name = declarationName();
+                checkVariable(name);
                 declarations.add(declaration(name));
             } while (!take('>'));
             return "<" + String.join(", ", declarations) + ">";
@@ -216,8 +313,24 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
             return type(depth).source();
         }
 
-        // 原型不含泛型元数, 仅接受已知实参数量且没有额外上界约束的常用类型.
-        private static int arity(String owner) {
+        // 平台白名单优先, 不允许外部声明覆盖平台元数或扩大白名单.
+        private int arity(String owner) {
+            int known = platformArity(owner);
+            if (known > 0) {
+                return known;
+            }
+            if (owner.startsWith("java/") || owner.startsWith("javax/") || owner.startsWith("android/")) {
+                throw new IllegalArgumentException();
+            }
+            int count = customArity.applyAsInt(owner);
+            if (count < 1 || count > MAX_VARIABLES) {
+                throw new IllegalArgumentException();
+            }
+            return count;
+        }
+
+        // 白名单内的平台类型均为公开类型, 其余类型不能仅凭包名前缀放行.
+        private static int platformArity(String owner) {
             return switch (owner) {
                 case "java/lang/Class", "java/lang/Iterable", "java/lang/Comparable", "java/util/Collection",
                         "java/util/List", "java/util/ArrayList", "java/util/LinkedList", "java/util/Set",
@@ -227,7 +340,7 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
                         "java/util/function/Predicate" -> 1;
                 case "java/util/Map", "java/util/HashMap", "java/util/LinkedHashMap",
                         "java/util/function/Function" -> 2;
-                default -> throw new IllegalArgumentException();
+                default -> 0;
             };
         }
 
@@ -241,6 +354,7 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
             if (!DexTypes.validOwner(owner)) {
                 throw new IllegalArgumentException();
             }
+            checkOwner.accept(owner);
             int slash = owner.indexOf('/');
             roots.add(slash < 0 ? owner : owner.substring(0, slash));
             return owner;

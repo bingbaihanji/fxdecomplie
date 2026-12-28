@@ -23,6 +23,9 @@ final class DexWorkspace {
             "java/lang/RuntimeException", "java/lang/Exception",
             "java/lang/Exception", "java/lang/Throwable",
             "java/lang/Throwable", "java/lang/Object");
+    // 即使没有平台类路径, 也不能把 Object 的同名重载或覆盖当作唯一泛型候选.
+    private static final Set<String> OBJECT_METHOD_NAMES = Set.of("getClass", "hashCode", "equals", "clone",
+            "toString", "notify", "notifyAll", "wait", "finalize");
     // 可跨请求共享的外部类声明, 独立于工作区字节和寄存器状态.
     private final DexClassPath libraries;
     private final Function<String, List<byte[]>> candidates;
@@ -85,6 +88,56 @@ final class DexWorkspace {
             }).node());
         }
         return libraries.node(owner).or(() -> platformType(owner));
+    }
+
+    // 泛型实参可能仅存在于注解中, 不能用方法本身的可见性代替它的可见性.
+    void verifySignatureType(String owner, String caller) {
+        if (owner.equals(caller) || DexGenericSignature.publicPlatformType(owner)) {
+            return;
+        }
+        require(owner.contains("/") || !caller.contains("/"));
+        var type = node(owner).orElseThrow(IllegalArgumentException::new);
+        require(DexHierarchy.visibleType(owner, caller, type.flags()));
+    }
+
+    // 限定为工作区内直接继承 Object 的普通类, 不从平台或继承链猜测泛型实参.
+    private DexCodeReader.Definition genericDefinition(String owner) {
+        var def = definition(owner).orElseThrow(IllegalArgumentException::new);
+        var type = node(owner).orElseThrow(IllegalArgumentException::new);
+        require((type.flags() & ~(Modifier.PUBLIC | Modifier.FINAL)) == 0
+                && "java/lang/Object".equals(type.parent()) && type.interfaces().isEmpty());
+        return def;
+    }
+
+    // 已确认的普通类没有 Signature 时返回空串, 缺失或重复的类不能视为无类型变量.
+    String classSignature(String owner) {
+        try {
+            var def = definition(owner).orElseThrow(IllegalArgumentException::new);
+            String signature = def.reader().classSignature(def.entry());
+            if (!signature.isEmpty()) {
+                genericDefinition(owner);
+            }
+            return signature;
+        } catch (IndexOutOfBoundsException | java.nio.BufferUnderflowException invalid) {
+            throw new IllegalArgumentException(invalid);
+        }
+    }
+
+    // 先按完整原型核对声明可见性和静态性, 再从同一份工作区定义中读取原始方法签名.
+    String methodSignature(DexCode.Method target, String caller, int op) {
+        require(target != null && DexTypes.validName(target.name()) && !OBJECT_METHOD_NAMES.contains(target.name()));
+        String owner = target.owner();
+        try {
+            var def = genericDefinition(owner);
+            boolean stat = op == 0x71 || op == 0x77;
+            var declaration = hierarchy.method(owner, target.name(), target.descriptor(), caller, stat)
+                    .orElseThrow(IllegalArgumentException::new);
+            require(owner.equals(declaration.owner()) && (target.accessFlags() == -1
+                    || target.accessFlags() == declaration.accessFlags()));
+            return def.reader().methodSignature(def.entry(), metadata.get(owner), declaration, op);
+        } catch (IndexOutOfBoundsException | java.nio.BufferUnderflowException invalid) {
+            throw new IllegalArgumentException(invalid);
+        }
     }
 
     // 仅当 DEX 中没有定义时补充已核对的平台继承边.

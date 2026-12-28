@@ -220,6 +220,12 @@ final class DexHierarchy {
         return Optional.of(match);
     }
 
+    // 成员解析和泛型嵌套实参共享顶层类型可见性规则.
+    static boolean visibleType(String owner, String caller, int flags) {
+        int access = flags & VISIBILITY;
+        return owner.equals(caller) || access == ACC_PUBLIC || access == 0 && samePackage(owner, caller);
+    }
+
     // 包名必须完整相等, 不能用共同前缀代替.
     private static boolean samePackage(String left, String right) {
         int length = left.lastIndexOf('/') + 1;
@@ -311,8 +317,7 @@ final class DexHierarchy {
 
         // 没有内部类访问上下文时, 不推断私有或受保护类型的外部可见性.
         private boolean visible(String owner, String caller) {
-            int access = nodes.get(owner).flags() & VISIBILITY;
-            return owner.equals(caller) || access == ACC_PUBLIC || access == 0 && samePackage(owner, caller);
+            return visibleType(owner, caller, nodes.get(owner).flags());
         }
 
         // 跨包 protected 实例要求 owner 是 caller 或其子类, 包级成员不能跨包继承后再恢复.

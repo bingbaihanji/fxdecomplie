@@ -151,7 +151,7 @@ final class DexCodeReader {
     }
 
     /** 只为实际查到的类型解码声明, 不读取无关方法体或把局部索引暴露给其他 DEX. */
-    record Metadata(DexHierarchy.Node node, int singleField) {}
+    record Metadata(DexHierarchy.Node node, int singleField, List<Integer> methodIds) {}
 
     // 父类型及接口使用内部名. class_data 的四组索引分别累加, 预算先于分配检查.
     Metadata metadata(int entry) {
@@ -169,6 +169,8 @@ final class DexCodeReader {
         }
         var members = new ArrayList<DexHierarchy.Member>();
         var calls = new ArrayList<DexCode.Method>();
+        // 注解目录按本文件的 method_id 寻址, 不能用调用方 DEX 的索引或声明序号代替.
+        var methodIds = new ArrayList<Integer>();
         int single = -1;
         int data = dex.getInt(entry + 24);
         if (data != 0) {
@@ -207,9 +209,49 @@ final class DexCodeReader {
                 textBudget -= name.length() + descriptor.length();
                 require(textBudget >= 0);
                 calls.add(new DexCode.Method(owner, name, descriptor, access));
+                methodIds.add(id);
             }
         }
-        return new Metadata(new DexHierarchy.Node(flags, parent, List.copyOf(interfaces), calls, members), single);
+        var node = new DexHierarchy.Node(flags, parent, List.copyOf(interfaces), calls, members);
+        return new Metadata(node, single, List.copyOf(methodIds));
+    }
+
+    // 只读取类注解集合. D8 可省略目录或写入空集合, 两者都不代表声明了类型变量.
+    String classSignature(int entry) {
+        int directory = dex.getInt(entry + 20);
+        if (directory == 0) {
+            return "";
+        }
+        checkData(directory, 16);
+        require(directory % 4 == 0);
+        int set = dex.getInt(directory);
+        if (set == 0) {
+            return "";
+        }
+        checkData(set, 4);
+        var declaration = readAnnotations(set, false);
+        require(declaration.exceptions().isEmpty());
+        return declaration.signature();
+    }
+
+    // 只接受本类唯一同名声明. 保留完整原型及分派证据, 不读取 code_item 或依赖方法体可反编译.
+    String methodSignature(int entry, Metadata metadata, DexCode.Method method, int op) {
+        int expected = dispatch(method.accessFlags(), false);
+        require(op == expected || op == expected + 6);
+        int selected = -1;
+        var methods = metadata.node().methods();
+        for (int i = 0; i < methods.size(); i++) {
+            var candidate = methods.get(i);
+            if (candidate.name().equals(method.name())) {
+                require(selected == -1 && candidate.equals(method));
+                selected = metadata.methodIds().get(i);
+            }
+        }
+        require(selected >= 0);
+        var declaration = annotations(dex.getInt(entry + 20), selected);
+        String signature = declaration.signature();
+        require(!signature.isEmpty() && declaration.exceptions().isEmpty() && signature.indexOf('^') < 0);
+        return signature;
     }
 
     // 仅在该类唯一定义所属的字节缓冲区中定位回调.

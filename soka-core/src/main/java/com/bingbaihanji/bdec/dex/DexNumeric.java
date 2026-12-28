@@ -6,13 +6,14 @@ import javax.lang.model.SourceVersion;
 
 /** 数值指令的寄存器和类型约束. 一元转换的 right 为 -1, 二元运算的两侧共用 input. */
 record DexNumeric(int dest, String result, int left, String input, int right, String operator, int width) {
-    // 只识别数值转换, long 加减乘和浮点运算, 宽度以 16 位指令单元计.
+    // 只识别数值转换, int 和 long 加减乘和浮点运算, 宽度以 16 位指令单元计.
     static int width(int op) {
-        if ((op >= 0x81 && op <= 0x8f) || (op >= 0xbb && op <= 0xbd)
-                || (op >= 0xc6 && op <= 0xcf)) {
+        if ((op >= 0x81 && op <= 0x8f) || (op >= 0xb0 && op <= 0xb2)
+                || (op >= 0xbb && op <= 0xbd) || (op >= 0xc6 && op <= 0xcf)) {
             return 1;
         }
-        return (op >= 0x9b && op <= 0x9d) || (op >= 0xa6 && op <= 0xaf) ? 2 : 0;
+        return (op >= 0x90 && op <= 0x92) || (op >= 0x9b && op <= 0x9d)
+                || (op >= 0xa6 && op <= 0xaf) ? 2 : 0;
     }
 
     // 解码前检查指令范围, 解码后按各自描述符检查完整的寄存器区间.
@@ -68,13 +69,17 @@ record DexNumeric(int dest, String result, int left, String input, int right, St
         return new DexNumeric(dest, result, source, input, -1, cast, 1);
     }
 
-    // 两种编码归一到 23x 操作码, long 不接管可能抛出算术异常的除法和取余.
+    // 两种编码归一到 23x 操作码, 整数不接管可能抛出算术异常的除法和取余.
     private static DexNumeric binary(int op, int dest, int left, int right, int units) {
-        String type = op <= 0x9d ? "J" : op < 0xab ? "F" : "D";
+        String type = switch (op) {
+            case 0x90, 0x91, 0x92 -> "I";
+            case 0x9b, 0x9c, 0x9d -> "J";
+            default -> op < 0xab ? "F" : "D";
+        };
         String operator = switch (op) {
-            case 0x9b, 0xa6, 0xab -> "+";
-            case 0x9c, 0xa7, 0xac -> "-";
-            case 0x9d, 0xa8, 0xad -> "*";
+            case 0x90, 0x9b, 0xa6, 0xab -> "+";
+            case 0x91, 0x9c, 0xa7, 0xac -> "-";
+            case 0x92, 0x9d, 0xa8, 0xad -> "*";
             case 0xa9, 0xae -> "/";
             case 0xaa, 0xaf -> "%";
             default -> throw new IllegalArgumentException("非法二元数值操作码: " + op);
@@ -82,9 +87,16 @@ record DexNumeric(int dest, String result, int left, String input, int right, St
         return new DexNumeric(dest, type, left, type, right, operator, units);
     }
 
-    // 严格按输入描述符从左到右读取, 不折叠同槽运算或改写浮点运算顺序.
+    // SSA 只在 int-to-float 的使用点允许有符号 short 提升, 不改变定义本身的类型.
+    static boolean acceptsShortPromotion(int op, String actual, String expected) {
+        return op == 0x82 && "S".equals(actual) && "I".equals(expected);
+    }
+
+    // 从左到右读取旧定义, 不折叠同槽运算或改写浮点运算顺序.
     String expression(DexTypedRegisters slots) {
-        String first = operand(slots.read(left, input));
+        // int-to-float 是唯一输入为 I 且输出为 F 的指令. short 的全部取值均可精确表示为 float.
+        boolean promote = input.equals("I") && result.equals("F") && slots.descriptor(left).equals("S");
+        String first = operand(slots.read(left, promote ? "S" : input));
         if (right == -1) {
             return operator + " " + first;
         }

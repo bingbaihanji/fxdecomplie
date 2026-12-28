@@ -25,7 +25,7 @@ final class DexGenericFlow {
     static Map<Integer, String> resolve(DexGenericSignature signature, DexExceptionGraph graph,
                                         DexExceptionSsa reaching, short[] words, Map<Integer, String> parameters,
                                         Map<Integer, DexTypedCall> calls, Map<Integer, Integer> moves,
-                                        Map<Integer, String> erased) {
+                                        Map<Integer, String> erased, DexGenericBindings bindings) {
         var flow = new DexGenericFlow(reaching, moves, parameters);
         var declarations = new HashMap<Integer, String>();
         var casts = new HashMap<Integer, String>();
@@ -40,7 +40,7 @@ final class DexGenericFlow {
                 }
             } else if (calls.containsKey(pc)) {
                 var call = calls.get(pc);
-                String inferred = flow.infer(pc, op, call);
+                String inferred = flow.infer(pc, op, call, bindings);
                 require(inferred.length() <= 8192 && pc + 3 < words.length && (words[pc + 3] & 255) == 0x0c);
                 if (matches(inferred, call.result(), signature)) {
                     declarations.put(pc, inferred);
@@ -53,9 +53,8 @@ final class DexGenericFlow {
                     casts.put(pc + 3, inferred);
                 }
             } else if (op == 0x1f) {
-                var sources = reaching.sources(pc, Short.toUnsignedInt(words[pc]) >>> 8);
-                require(sources.size() == 1);
-                String inferred = casts.get(sources.iterator().next());
+                // move-object 不改变转换来源. 多个前驱仅在推断结果完全一致时合并.
+                String inferred = flow.read(pc, Short.toUnsignedInt(words[pc]) >>> 8, false, casts);
                 require(inferred != null && matches(inferred, erased.get(pc), signature));
                 declarations.put(pc, inferred);
                 flow.values.put(pc, inferred);
@@ -72,24 +71,33 @@ final class DexGenericFlow {
     }
 
     // 校验平台调用的分派类别, 即使没有加载 SDK 也不能以 invokevirtual 调用接口.
-    private String infer(int pc, int op, DexTypedCall call) {
+    private String infer(int pc, int op, DexTypedCall call, DexGenericBindings bindings) {
         int dispatch = op >= 0x74 ? op - 6 : op;
         int expected = switch (call.method().owner()) {
             case "java/util/Collections" -> 0x71;
             case "java/util/Optional" -> 0x6e;
             default -> 0x72;
         };
-        require(dispatch == expected);
+
         String receiver = call.receiver() < 0 ? null : read(pc, call.receiver(), false);
         var arguments = new ArrayList<String>();
         for (var arg : call.arguments()) {
             arguments.add(read(pc, arg.slot(), false));
         }
+        if (!call.method().owner().startsWith("java/")) {
+            return bindings.infer(call.method(), op, receiver, arguments);
+        }
+        require(dispatch == expected);
         return DexGenericCalls.infer(call.method(), receiver, arguments);
     }
 
     // 实参和接收者必须有唯一的源码类型. null 只可作为返回路径的中性元素.
     private String read(int pc, int slot, boolean returning) {
+        return read(pc, slot, returning, values);
+    }
+
+    // 转换证明和普通源码类型共享同一套复制链与 PHI 遍历预算.
+    private String read(int pc, int slot, boolean returning, Map<Integer, String> evidence) {
         var pending = new ArrayDeque<>(reaching.sources(pc, slot));
         var seen = new HashSet<Integer>();
         String type = null;
@@ -104,7 +112,7 @@ final class DexGenericFlow {
                 pending.addAll(reaching.sources(source, moves.get(source)));
                 continue;
             }
-            String actual = values.get(source);
+            String actual = evidence.get(source);
             require(actual != null);
             if (actual.equals("null")) {
                 require(returning);

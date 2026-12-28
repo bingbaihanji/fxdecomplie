@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -33,7 +34,11 @@ final class DexCountedLoop {
     // 只接管连续的单回边区间. 多个 break 可汇到同一个后继, continue 必须经过更新点.
     DexFrontend.Preview emit(DexTypedRegisters slots, Set<String> reserved) {
         var loops = DexNaturalLoops.analyze(ssa.graph());
-        require(loops.size() == 1);
+        require(!loops.isEmpty());
+        var live = ssa.loopInputs(words, code.registers());
+        if (loops.size() != 1 || !simple(loops.getFirst(), live)) {
+            return new DexLoopRegions(code, ssa, method, result, text.toString(), reserved, live).emit(slots, loops);
+        }
         var loop = loops.getFirst();
         require(loop.latches().size() == 1 && loop.exits().size() == 1);
         int latch = loop.latches().iterator().next();
@@ -105,6 +110,41 @@ final class DexCountedLoop {
         append(method.segment(exit, words.length, result, slots, true), false);
         require(lines.size() == ssa.graph().nodes().size());
         return new DexFrontend.Preview(text.append("}\n").toString(), lines, structural, List.of());
+    }
+
+    // 保留已有的单计数器输出和行表. 嵌套, 多回边, 额外 PHI 或内部汇合单独结构化.
+    private boolean simple(DexNaturalLoops.Loop loop, Map<Integer, BitSet> live) {
+        if (loop.latches().size() != 1 || loop.exits().size() != 1) {
+            return false;
+        }
+        int step = loop.latches().iterator().next() - 2;
+        if (!loop.body().contains(step) || (words[step] & 255) != 0xd8) {
+            return false;
+        }
+        int index = Short.toUnsignedInt(words[step]) >>> 8;
+        // do-while 内定义的最后一次值可能只在出口活跃, 不能沿用循环前快照.
+        int exit = loop.exits().iterator().next();
+        var outputs = ssa.overwritten(loop.header(), exit);
+        outputs.and(live.get(exit));
+        outputs.clear(index);
+        if (!outputs.isEmpty()) {
+            return false;
+        }
+        var inputs = live.get(loop.header());
+        for (int slot = inputs.nextSetBit(0); slot >= 0; slot = inputs.nextSetBit(slot + 1)) {
+            if (slot != index && ssa.hasCarriedValue(loop.header(), slot)) {
+                return false;
+            }
+        }
+        for (var node : ssa.graph().nodes()) {
+            if (node.next().size() == 2 && node.pc() != step + 2) {
+                int target = node.next().getLast();
+                if (target != step && !loop.exits().contains(target)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     // 条件的目标由图核准, 末尾比较允许回边.

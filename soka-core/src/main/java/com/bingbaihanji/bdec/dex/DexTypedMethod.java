@@ -79,13 +79,20 @@ final class DexTypedMethod {
             slots.put(slot++, "L" + owner + ";", "this");
         }
         String result = proto.returnType().descriptorString();
-        var signature = code.signature().isEmpty() ? null : DexGenericSignature.parse(code.signature(), proto);
+        DexGenericSignature signature = null;
+        var bindings = code.signature().isEmpty() ? null : new DexGenericBindings(workspace, owner);
+        if (bindings != null) {
+            var variables = Modifier.isStatic(flags) ? java.util.List.<String>of() : bindings.variables(owner);
+            signature = bindings.parse(code.signature(), proto, variables);
+        }
         require(signature == null || !init && !clinit && code.handlers().isEmpty() && kind(result) == 2);
         var params = new ArrayList<String>();
         // 调试名不能隐藏生成的临时变量或静态调用限定名, 有冲突时整组回退.
         var debug = code.parameterNames();
         var roots = new HashSet<String>();
         code.methods().values().forEach(m -> roots.add(m.owner().split("/", 2)[0]));
+        // 泛型形参也可能遮蔽静态调用的首段, 此时换用调试参数名无法消除歧义.
+        require(signature == null || java.util.Collections.disjoint(roots, signature.bounds().keySet()));
         var loop = init || clinit || !code.handlers().isEmpty() ? DexLoopShape.NONE
                 : DexLoopShape.detect(words, proto.descriptorString());
         roots.addAll(loop.reserved());
@@ -132,7 +139,7 @@ final class DexTypedMethod {
         if (!init && !clinit && code.handlers().isEmpty() && (words[0] & 255) == 0xdf) {
             return DexPureChoice.negate(code, slots, result, text.toString());
         }
-        ssa = new DexTypedSsa(code, owner, proto, workspace, signature);
+        ssa = new DexTypedSsa(code, owner, proto, workspace, signature, bindings);
         if (!code.handlers().isEmpty()) {
             return new DexTypedTry(code, result, this, text.toString(), ssa.graph()).emit(slots);
         }

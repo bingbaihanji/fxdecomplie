@@ -4,6 +4,7 @@ import java.lang.constant.MethodTypeDesc;
 import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -31,23 +32,30 @@ final class DexTypedSsa {
 
     // 输入使用负编号, 与到达定义表一致. 未使用的常量不猜测引用或浮点类型.
     DexTypedSsa(DexCode code, String owner, MethodTypeDesc proto, DexWorkspace workspace) {
-        this(code, owner, proto, workspace, null);
+        this(code, owner, proto, workspace, null, null);
     }
 
     // 泛型输入按定义编号绑定, 不能因两者擦除相同而把不同的类型变量视为相等.
     DexTypedSsa(DexCode code, String owner, MethodTypeDesc proto, DexWorkspace workspace,
-                DexGenericSignature signature) {
+                DexGenericSignature signature, DexGenericBindings bindings) {
         graph = DexExceptionGraph.read(code);
         var parameters = new HashMap<Integer, String>();
         var wideInputs = new HashSet<Integer>();
         int slot = code.registers() - code.inputs();
         if (!Modifier.isStatic(code.accessFlags())) {
+            if (signature != null) {
+                // this 也有独立的输入定义, 不占用显式形参的序号.
+                var variables = bindings.variables(owner);
+                String arguments = variables.isEmpty() ? "" : "<" + String.join(", ", variables) + ">";
+                parameters.put(-1 - slot, DexTypes.sourceName(owner) + arguments);
+            }
             types.put(-1 - slot++, "L" + owner + ";");
         }
+        int parameterIndex = 0;
         for (var param : proto.parameterList()) {
             String type = param.descriptorString();
             if (signature != null) {
-                parameters.put(-1 - slot, signature.parameters().get(parameters.size()));
+                parameters.put(-1 - slot, signature.parameters().get(parameterIndex++));
             }
             types.put(-1 - slot, type);
             int width = DexTypedRegisters.width(type);
@@ -72,7 +80,7 @@ final class DexTypedSsa {
         resolveArrays();
         solve(reaching, workspace, owner, words);
         sourceTypes = signature == null ? Map.of() : DexGenericFlow.resolve(signature, graph, reaching, words,
-                parameters, calls, moves, types);
+                parameters, calls, moves, types, bindings);
     }
 
     // 不改变寄存器的擦除类型, 仅给源码局部变量提供已证明的声明.
@@ -227,6 +235,76 @@ final class DexTypedSsa {
         }
     }
 
+    // 只为正常边循环计算活跃入口. move 和条件本身没有固定类型, 不能只看类型约束表.
+    Map<Integer, BitSet> loopInputs(short[] words, int registers) {
+        var live = new HashMap<Integer, BitSet>();
+        for (var node : graph.nodes()) {
+            int pc = node.pc();
+            require(node.handlers().isEmpty());
+            var reads = new BitSet(registers);
+            live.put(pc, reads);
+            if (moves.containsKey(pc)) {
+                reads.set(moves.get(pc));
+            }
+            if (DexCondition.supports(words[pc] & 255)) {
+                var test = DexCondition.readSigned(words, pc, registers).orElseThrow(IllegalArgumentException::new);
+                reads.set(test.left());
+                if (test.right() >= 0) {
+                    reads.set(test.right());
+                }
+            }
+        }
+        for (var use : uses) {
+            live.get(use.pc()).set(use.slot());
+        }
+        // 从空集单调扩张, 只杀掉当前指令覆盖的首槽. 通过到达定义另行核准宽值完整性.
+        int budget = 65536;
+        boolean changed;
+        do {
+            changed = false;
+            for (var node : graph.nodes().reversed()) {
+                require(--budget >= 0);
+                int pc = node.pc();
+                var next = new BitSet(registers);
+                for (int target : node.next()) {
+                    next.or(live.get(target));
+                }
+                if (writes.containsKey(pc)) {
+                    next.clear(writes.get(pc));
+                }
+                var current = live.get(pc);
+                next.andNot(current);
+                if (!next.isEmpty()) {
+                    current.or(next);
+                    changed = true;
+                }
+            }
+        } while (changed);
+        return live;
+    }
+
+    // 区间内有可能被写入的寄存器字, 含宽写入的尾槽.
+    BitSet overwritten(int start, int end) {
+        var changed = new BitSet();
+        writes.forEach((pc, slot) -> {
+            if (pc >= start && pc < end) {
+                changed.set(slot, slot + (wideWrites.contains(pc) ? 2 : 1));
+            }
+        });
+        return changed;
+    }
+
+    // 仅为真正跨轮的算术更新切换到区域发射器, 不把任意同槽常量重定义当作归纳变量.
+    boolean hasCarriedValue(int header, int slot) {
+        var sources = reaching.sources(header, slot);
+        return sources.stream().anyMatch(pc -> pc >= header && !constants.contains(pc));
+    }
+
+    // 入口上缺失定义或存在宽度冲突时, 不能生成 Java 局部变量.
+    void verifyLive(int pc, int slot) {
+        require(!reaching.sources(pc, slot).isEmpty());
+    }
+
     // 归纳变量只能来自入口定义和唯一更新. 其他被循环覆盖的槽必须在每次使用前重新赋值.
     void enterLoop(DexNaturalLoops.Loop loop, int update, int index, DexTypedRegisters slots) {
         var definitions = reaching.sources(loop.header(), index);
@@ -286,7 +364,8 @@ final class DexTypedSsa {
                         require(prior == null || prior.equals(use.type()));
                     } else {
                         String actual = types.get(source);
-                        require(actual != null && workspace.accepts(actual, use.type()));
+                        require(actual != null && (workspace.accepts(actual, use.type())
+                                || DexNumeric.acceptsShortPromotion(words[root.pc()] & 255, actual, use.type())));
                         if (actual.startsWith("L") || actual.startsWith("[")) {
                             references.add(actual);
                         }

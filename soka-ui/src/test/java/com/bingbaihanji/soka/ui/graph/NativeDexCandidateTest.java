@@ -2,6 +2,7 @@ package com.bingbaihanji.soka.ui.graph;
 
 import com.bingbaihanji.bdec.dex.DexFrontend;
 import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
+import com.bingbaihanji.soka.bytecode.MethodFlow;
 import com.bingbaihanji.soka.decompiler.BdecDecompiler;
 import com.bingbaihanji.soka.service.android.ApkWorkspaceLoader;
 import org.junit.jupiter.api.Test;
@@ -123,6 +124,54 @@ class NativeDexCandidateTest {
         }
     }
 
+    /** 多计数器, 共享更新点, 嵌套归约和分支合流的行表必须与 Smali 一致. */
+    @Test
+    void crossCheckLoopCarriedValues() throws Exception {
+        var methods = Set.of("<init>()V", "sum([I)I", "sumFloat([F)F", "fill([I)V", "clamp([I)V",
+                "sumNested([[I)I", "adjust([I)V");
+        for (String mode : List.of("debug", "release")) {
+            var whole = verifyCandidate("LoopCarry", mode, methods);
+            assertFalse(whole.structural().get("sumNested([[I)I").isEmpty(), mode);
+        }
+    }
+
+    /** 工作区按需加载第二个 DEX. 不向单文件预览泄漏依赖或借用整类候选的行号. */
+    @Test
+    void crossCheckGenericWorkspaceMappings(@TempDir Path dir) throws Exception {
+        String owner = "example/GenericClient";
+        String text = "text(Lexample/GenericBox;)Ljava/lang/String;";
+        var methods = Set.of("<init>()V", "read(Lexample/GenericBox;)Ljava/lang/Object;", text,
+                "identity(Ljava/lang/Object;)Ljava/lang/Object;", "wrap(Ljava/lang/Object;)Ljava/util/List;",
+                "first(Ljava/util/List;)Ljava/lang/Object;", "chain(Ljava/lang/Object;)Ljava/lang/Object;");
+        for (String mode : List.of("debug", "release")) {
+            byte[] client = read(owner, mode);
+            byte[] box = read("GenericBox", mode);
+            var files = List.of(client, box);
+            var whole = DexFrontend.assessClass(files, owner).preview().orElseThrow();
+            assertEquals(methods, whole.lines().keySet());
+            assertTrue(DexFrontend.assessClass(files, "example/GenericBox").preview().isEmpty());
+            var apk = dir.resolve(mode + ".apk");
+            writeApk(apk, files);
+            try (var workspace = ApkWorkspaceLoader.load(apk.toFile(), mode)) {
+                for (String key : methods) {
+                    String name = key.substring(0, key.indexOf('('));
+                    var flow = CfgAnalyzer.dexMethod(client, owner, name, key.substring(name.length()));
+                    if (!name.equals("<init>")) {
+                        assertTrue(BdecDecompiler.preview(client, owner, name, flow).isEmpty(), key);
+                    }
+                    var fragment = DexFrontend.decompileWorkspace(files, owner, key).orElseThrow();
+                    var preview = BdecDecompiler.previewWorkspace(workspace, client, owner, name, flow).orElseThrow();
+                    assertEquals(fragment.source().lines().toList(), preview.lines(), key);
+                    verify(flow, owner, key, whole, preview);
+                }
+            }
+            var rows = whole.lines().get(text);
+            assertEquals(rows.get(0), rows.get(3));
+            assertTrue(rows.get(3) < rows.get(4) && rows.get(4) < rows.get(6));
+            assertTrue(whole.source().lines().toList().get(rows.get(4) - 1).contains("(java.lang.String)"));
+        }
+    }
+
     // 先核对整类的全部擦除原型, 再逐条对照宿主独立解码的指令和 CFG.
     private static DexFrontend.ClassPreview verifyCandidate(String owner, String mode, Set<String> methods)
             throws Exception {
@@ -140,6 +189,13 @@ class NativeDexCandidateTest {
         String name = key.substring(0, key.indexOf('('));
         var flow = CfgAnalyzer.dexMethod(bytes, owner, name, key.substring(name.length()));
         var preview = BdecDecompiler.preview(bytes, owner, name, flow).orElseThrow(() -> new AssertionError(key));
+        verify(flow, owner, key, whole, preview);
+    }
+
+    // 工作区预览走索引读取, 整类候选走完整文件列表, 两条路径共享独立的 CFG 校验.
+    private static void verify(MethodFlow flow, String owner, String key, DexFrontend.ClassPreview whole,
+                               BdecDecompiler.MethodPreview preview) {
+        String name = key.substring(0, key.indexOf('('));
         var graph = CfgAnalyzer.analyzeDex(owner, name, flow);
         var links = new CfgSourceMap(graph);
         var rows = whole.lines().get(key);
@@ -206,13 +262,7 @@ class NativeDexCandidateTest {
             var flow = CfgAnalyzer.dexMethod(main, owner, "viaTag", descriptor);
             for (int count : List.of(2, 3)) {
                 var apk = dir.resolve(mode + count + ".apk");
-                try (var zip = new ZipOutputStream(Files.newOutputStream(apk))) {
-                    for (int i = 1; i <= count; i++) {
-                        zip.putNextEntry(new ZipEntry(i == 1 ? "classes.dex" : "classes" + i + ".dex"));
-                        zip.write(i == 1 ? main : deps);
-                        zip.closeEntry();
-                    }
-                }
+                writeApk(apk, count == 2 ? List.of(main, deps) : List.of(main, deps, deps));
                 var workspace = ApkWorkspaceLoader.load(apk.toFile(), mode);
                 try (workspace) {
                     var result = BdecDecompiler.previewWorkspace(workspace, main, owner, "viaTag", flow);
@@ -237,6 +287,17 @@ class NativeDexCandidateTest {
                 for (String key : whole.lines().keySet()) {
                     verify(bytes, owner, key, whole);
                 }
+            }
+        }
+    }
+
+    // 按 APK 的实际命名顺序写入单独的 DEX 条目.
+    private static void writeApk(Path apk, List<byte[]> files) throws Exception {
+        try (var zip = new ZipOutputStream(Files.newOutputStream(apk))) {
+            for (int i = 0; i < files.size(); i++) {
+                zip.putNextEntry(new ZipEntry(i == 0 ? "classes.dex" : "classes" + (i + 1) + ".dex"));
+                zip.write(files.get(i));
+                zip.closeEntry();
             }
         }
     }

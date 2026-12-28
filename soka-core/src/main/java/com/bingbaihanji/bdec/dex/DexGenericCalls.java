@@ -73,7 +73,7 @@ final class DexGenericCalls {
     }
 
     // 只投影直接读取的这一层, 不改写嵌套类型内部的通配符.
-    private static String readable(String type) {
+    static String readable(String type) {
         if (type.equals("?") || type.startsWith(SUPER)) {
             return "java.lang.Object";
         }
@@ -81,7 +81,7 @@ final class DexGenericCalls {
     }
 
     // 校验源码引用类型的结构并提取最外层实参, 类型变量的声明已由签名解析器核准.
-    private static List<String> parameters(String type, int depth) {
+    static List<String> parameters(String type, int depth) {
         require(type != null && !type.isEmpty() && type.length() <= MAX_LENGTH && depth <= MAX_DEPTH);
         require(depth != 0 || type.chars().allMatch(c -> c >= 32 && c < 127));
         int end = type.length();
