@@ -3,11 +3,17 @@ package com.bingbaihanji.soka.ui.graph;
 import com.bingbaihanji.bdec.dex.DexFrontend;
 import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
 import com.bingbaihanji.soka.decompiler.BdecDecompiler;
+import com.bingbaihanji.soka.service.android.ApkWorkspaceLoader;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -91,6 +97,53 @@ class NativeDexCandidateTest {
         }
     }
 
+    /** 用真实 APK 工作区的延迟读取路径校验分离 DEX, 同名类冲突和关闭后的回退. */
+    @Test
+    void resolveAcrossDexOnlyInUniqueActiveWorkspace(@TempDir Path dir) throws Exception {
+        String owner = "sample/Across";
+        String descriptor = "(Lsample/AcrossChild;)I";
+        for (String mode : List.of("debug", "release")) {
+            byte[] main = read("Across", mode);
+            byte[] deps = read("AcrossDeps", mode);
+            var flow = CfgAnalyzer.dexMethod(main, owner, "viaTag", descriptor);
+            for (int count : List.of(2, 3)) {
+                var apk = dir.resolve(mode + count + ".apk");
+                try (var zip = new ZipOutputStream(Files.newOutputStream(apk))) {
+                    for (int i = 1; i <= count; i++) {
+                        zip.putNextEntry(new ZipEntry(i == 1 ? "classes.dex" : "classes" + i + ".dex"));
+                        zip.write(i == 1 ? main : deps);
+                        zip.closeEntry();
+                    }
+                }
+                var workspace = ApkWorkspaceLoader.load(apk.toFile(), mode);
+                try (workspace) {
+                    var result = BdecDecompiler.previewWorkspace(workspace, main, owner, "viaTag", flow);
+                    assertEquals(count == 2, result.isPresent());
+                    if (result.isPresent()) {
+                        assertTrue(result.get().lines().stream().anyMatch(line -> line.contains("(sample.AcrossTag)")));
+                        assertEquals(flow.instructions().size(), result.get().rows().size());
+                    }
+                }
+                assertTrue(BdecDecompiler.previewWorkspace(workspace, main, owner, "viaTag", flow).isEmpty());
+            }
+        }
+    }
+
+    /** 让宿主独立解码异常区间, 捕获回调和各类清理出口, 不依赖同一套编解码自证. */
+    @Test
+    void crossCheckExceptionAndCaptureMappings() throws Exception {
+        for (String mode : List.of("debug", "release")) {
+            for (String owner : List.of("Guarded", "Recover", "LoopExit", "sample/Deferred")) {
+                byte[] bytes = read(owner, mode);
+                var whole = DexFrontend.assessClass(List.of(bytes), owner).preview().orElseThrow();
+                for (String key : whole.lines().keySet()) {
+                    verify(bytes, owner, key, whole);
+                }
+            }
+        }
+    }
+
+    // 加载受控 DEX 样本.
     private static byte[] read(String owner, String mode) throws Exception {
         String simple = owner.substring(owner.lastIndexOf('/') + 1);
         try (var input = NativeDexCandidateTest.class.getResourceAsStream("/dex/" + simple + "-" + mode + ".dex")) {

@@ -150,3 +150,44 @@ M6.4b 验收 (2026-12-28): 仅统计 diting 的 bingbaihanji/spectrum/ 下 `(I*)
 - [ ] 以 `OpenSourceLicensesDialog.show(Context)` 为对照扩展调用和复杂构造器, 分析受检异常、嵌套 try、异常路径与循环 break/continue 交叉及更复杂的资源清理.
 - [ ] 从多 DEX 唯一类定位扩展到跨 DEX 类型层次、成员、泛型和重载解析. 证明捕获变量来源后再恢复匿名类, 逐项处理内部类、接口、注解与静态字段.
 - [ ] 长时间多工作区内存与取消测试, 双通道对照源码、行为及 CFG 正反查后逐类放行. 无法证明时继续回退.
+
+## M6.7 与 M6.8: 跨 DEX 解析和异常控制流 (2026-12-28)
+
+独立 bdec 的各组改动先合并审查, 只用暂存快照做完整 Maven 验收, 不带入本地其他 JVM 改动. 宿主验证暴露的问题先回独立库修复, 再同步原文件和样本.
+
+| 阶段 | bdec master | 通过 | 变更 |
+| --- | --- | ---: | --- |
+| M6.7 | `c45be68` | 584 | 按请求解析唯一类定义, 校验父类、接口、数组赋值、成员可见性、隐藏、桥方法与重载. 相邻构造合并, 单捕获 Runnable 和方法级 Throws. |
+| M6.8 | `285a59f` | 594 | 整数循环的 break/continue 和清理重抛, 一层类型捕获与多层 finally, 类型化调用的有序 catch、空值回退和共享出口. 支持宿主按索引读取依赖. |
+| 整类复验 | `07f101f` | 594 | 仅放行可还原的系统 Throws 声明, 按方法索引归属. D8 的空类注解集合和无集合等效, 非空类注解、字段和参数注解仍拒绝. |
+| 跨 DEX 复验 | `ba6ab28` | 595 | 补齐已核对的 Comparable、Cloneable 和 Serializable 接口边, 不捏造泛型成员. 修正保护区内条件返回的缩进. |
+
+- `DexWorkspace` 不跨调用保留工作区或原始字节. 宿主只在索引完整、无重名且工作区有效时使用, 主 DEX 复用已读输入, 其余条目每次预览合计最多 64 MiB. 异常表、指令地址或共享行校验失败仍保留原始 CFG 与 Smali. 不更改插件 SPI 或生产整类引擎选择.
+- 只补充本机 Android 35 平台库核对过的少量类型边, 包括 WebView 到 View 的父链及异常父链. 仅将 SharedPreferences.Editor、Resources.NotFoundException、PackageManager.NameNotFoundException、WindowManager.BadTokenException 这四个已核对的 SDK 成员类型从二进制名改为源码名. 不通用替换 `$`.
+- `DexTypedTry` 在单个连续保护区内交汇各次调用之前的寄存器定义, 不把未完成的调用结果带入 catch. 多层清理和整数循环由独立识别器验证正常、提前退出、异常替换和重抛路径. 无法完整消费指令或证明清理顺序时拒绝.
+- 受控样本沿用 `javac --release 17 -g` 与 D8 36.0.0 两种模式. Across 主类与依赖分别打成 Across 和 AcrossDeps, 复编验证重载结果为 11 和 22 而非 -1. Deferred 验证回调延迟执行. 两版合计 LoopExit 640 组、Recover 576 组行为对照, Guarded 24 组返回值、异常和副作用轨迹断言. 宿主另用真实 APK 加载器构造分离 DEX、重复定义和关闭场景, 交叉检查方法和整类位置.
+
+### diting 源码对照
+
+- `OpenSourceLicensesDialog.show(Context)` 两版均保留同一 WebView, 依次加载 assets、设置标题和 View、交给 GlassDialogs.show. 清理只在回调内执行 `stopLoading()`、`loadUrl("about:blank")`、`destroy()`. 标题保留整数 2131820771, 独立核对资源表为 `0x7f1100e3` (`pref_openSourceLicenses_title`). 复编后和原始编译产物的 `javap -p -c` 对比, 外层类 12 项、匿名类 9 项关键指令顺序一致, 不代表字节级等同. 没有执行 APK.
+- debug 多 DEX 路径曾比单文件少 `SettingsFragments$Audio.getSupportedSampleRates()` 一项. 追踪到 ListPreference 的父链经 Preference 实现了 APK 不携带的 Comparable. 补充平台接口边, 不绕过有歧义或不完整的继承图.
+
+### Soka 最终 JAR 复验 (bdec `ba6ab28`)
+
+按工作区路径遍历 diting 的 `bingbaihanji/spectrum/` 包及子包. 位置按指令而非源码行统计, 精确列包括合法的 invoke / move-result 共享行, 不含结构推断. 与 M6.6 按二进制类名和完整签名比较, 旧预览无丢失.
+
+| APK | 原生方法预览 | 新增 | `(I*)I` | 预览基本块 | 精确位置 | 结构推断 | 整类候选 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| debug, 8 DEX | 185 / 693 | 29 | 32 / 32 | 259 | 761 | 147 | 4 / 134 |
+| release, 1 DEX | 184 / 700 | 28 | 32 / 32 | 243 | 719 | 118 | 4 / 135 |
+
+- 两版均对 35 份手写源码副本替换 183 个方法并复编通过. 未匹配 `R.<init>()V`, debug 另有 `SettingsFragments$Audio.getSupportedSampleRatesForNative()[I` 不在当前手写源码中. 两版整数子集各 11 份副本单独替换 32 个方法也均通过. 源码匹配和复编不等于行为等价.
+- 96 MiB 堆静态扫描整类候选, 两版均为 ArrayMath、OpenSourceLicensesDialog、PackageInfoUtil 和 PreferenceValueReader, 都通过独立复编. 生产整类仍走原链路, 原生前端只在 CFG 方法预览和整类候选评估中使用.
+- bdec 独立库 595 项 (含原生 DEX 213 项), Soka 12 模块 Maven `clean package` 497 项和 Python 3 项通过. JavaFX 受控样本的构造、finally、catch、精确调用和 Smali 跳转通过. 既有整类定位 300 和 38 个基本块无遗漏, 反查 674 对. 四组 JVM 对照共 224 份源码无差异, P0 无新增, 各版 7 个 `-IA` 非法 Java 名问题仍在.
+- 用最终 JAR 的 JavaFX 窗口分别打开两版 APK, 在 `show(Context)` 上触发右键 CFG. 点击 B0 定位到 Java 的 `new WebView(...)`, 从原生片段的 WebView、Runnable、show 和 setView 反查均命中 B0. 切换 Smali 选中整块 0..14, 光标在块首, 不是在片段中最后点选的调用处.
+
+### 后续放行条件
+
+- [ ] 用可复用的平台声明索引替代少量固定边, 验证外部成员、受检异常、泛型签名替换、桥方法以及多捕获匿名类.
+- [ ] 扩展非连续保护区、非直线处理器和更复杂的嵌套资源清理, 对比正常、异常和 suppressed 顺序.
+- [ ] 补充长期多工作区内存和取消压力测试, 在更多整类样本满足编译、行为和双向定位门槛后再考虑默认接管.

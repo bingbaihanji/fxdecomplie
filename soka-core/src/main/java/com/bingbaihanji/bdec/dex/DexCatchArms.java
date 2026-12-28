@@ -74,9 +74,20 @@ final class DexCatchArms {
 
     // Java 不允许重复捕获, 也不允许更早的父类遮蔽当前类型.
     private static void checkTypes(List<DexCode.Handler> handlers) {
+        require(handlers.stream().noneMatch(h -> h.type().contains("$") || h.type().equals("java/lang/Exception")));
+        checkTyped(handlers);
+    }
+
+    // 类型化路径还可表达 Exception 和已验证的 SDK 成员异常.
+    static void checkTyped(List<DexCode.Handler> handlers) {
         var previous = new ArrayList<Class<? extends Throwable>>();
         for (var handler : handlers) {
-            var type = UNCHECKED.stream().filter(c -> c.getName().replace('.', '/').equals(handler.type()))
+            if ("android/view/WindowManager$BadTokenException".equals(handler.type())) {
+                require(previous.stream().noneMatch(parent -> parent.isAssignableFrom(RuntimeException.class)));
+                continue;
+            }
+            Class<? extends Throwable> type = "java/lang/Exception".equals(handler.type()) ? Exception.class
+                    : UNCHECKED.stream().filter(c -> c.getName().replace('.', '/').equals(handler.type()))
                     .findFirst().orElseThrow(IllegalArgumentException::new);
             require(previous.stream().noneMatch(parent -> parent.isAssignableFrom(type)));
             previous.add(type);

@@ -11,6 +11,27 @@ final class DexTypes {
         throw new AssertionError();
     }
 
+    // 只使用 Android SDK 已核对的公开成员类型. 未证明的 $ 可能是顶层名称本身的一部分.
+    static String sourceName(String owner) {
+        if (owner.contains("$")) {
+            return switch (owner) {
+                case "android/content/SharedPreferences$Editor", "android/content/res/Resources$NotFoundException",
+                        "android/content/pm/PackageManager$NameNotFoundException", "android/view/WindowManager$BadTokenException"
+                        -> owner.replace('/', '.').replace('$', '.');
+                default -> throw new IllegalArgumentException();
+            };
+        }
+        return owner.replace('/', '.');
+    }
+
+    // 读取器当前只保留可打印 ASCII, 不能将未解码的 MUTF-8 当作 Java 字面量.
+    static String quote(String value) {
+        if (value == null || !value.chars().allMatch(c -> c >= 32 && c < 127)) {
+            throw new IllegalArgumentException();
+        }
+        return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    }
+
     // 成员名必须能直接作为 Java 标识符, 不接受构造器和关键字.
     static boolean validName(String name) {
         return name != null && SourceVersion.isIdentifier(name) && !SourceVersion.isKeyword(name);

@@ -12,12 +12,16 @@ import com.bingbaihanji.bdec.BdecEngine;
 import com.bingbaihanji.bdec.BdecResult;
 import com.bingbaihanji.bdec.decompiler.diagnostic.DiagnosticLevel;
 import com.bingbaihanji.bdec.dex.DexFrontend;
+import com.bingbaihanji.soka.model.workspace.Workspace;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +29,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.CancellationException;
+import java.util.function.Supplier;
 
 /**
  * bdec 反编译引擎适配器
@@ -67,11 +72,60 @@ public final class BdecDecompiler implements Decompiler {
 
     /** 两个解码器必须在每条指令的 code-unit 地址上达成一致. 否则只保留原图和 Smali. */
     public static Optional<MethodPreview> preview(byte[] dex, String owner, String name, MethodFlow flow) {
-        if (flow.instructions().isEmpty()) {
+        return verified(owner, name, flow, () -> DexFrontend.decompile(dex, owner, name + flow.descriptor()));
+    }
+
+    /** CFG 使用已校验的主 DEX, 其他类经当前工作区索引按需读取, 不跨预览缓存字节. */
+    public static Optional<MethodPreview> previewWorkspace(Workspace workspace, byte[] dex, String owner,
+                                                          String name, MethodFlow flow) {
+        if (workspace.isClosed() || workspace.androidInfo().filter(info -> !info.duplicateClasses().isEmpty()).isPresent()
+                || workspace.dexInfos().stream().mapToLong(info -> info.classCount()).sum()
+                != workspace.androidClasses().size()) {
+            return Optional.empty();
+        }
+        if (workspace.dexInfos().size() <= 1) {
+            return preview(dex, owner, name, flow);
+        }
+        return verified(owner, name, flow, () -> {
+            var source = workspace.dexInput(owner).orElseThrow(CancellationException::new);
+            var loaded = new HashMap<String, byte[]>();
+            loaded.put(source.entryName(), dex);
+            var sizes = new HashMap<String, Long>();
+            for (var info : workspace.dexInfos()) {
+                if (sizes.put(info.entryName(), info.size()) != null) {
+                    return Optional.empty();
+                }
+            }
+            var result = DexFrontend.decompileIndexed(type -> workspace.dexInput(type).map(input ->
+                    loaded.computeIfAbsent(input.entryName(), entry -> {
+                        // 限制每次预览中的附加解压量. 超预算或读取失败时保留原始 CFG 和 Smali.
+                        long size = sizes.getOrDefault(entry, -1L);
+                        long total = loaded.values().stream().mapToLong(bytes -> bytes.length).sum();
+                        if (size < 0 || size > 64L * 1024 * 1024 - (total - dex.length)) {
+                            throw new IllegalArgumentException("DEX 依赖超过预览预算");
+                        }
+                        try {
+                            byte[] bytes = input.source().read();
+                            if (bytes.length != size) {
+                                throw new IllegalArgumentException("DEX 依赖长度变化");
+                            }
+                            return bytes;
+                        } catch (IOException failure) {
+                            throw new UncheckedIOException(failure);
+                        }
+                    })), owner, name + flow.descriptor());
+            return workspace.isClosed() ? Optional.empty() : result;
+        });
+    }
+
+    // 单文件和多文件预览共用逐指令校验, 不放宽异常表或共享行映射约束.
+    private static Optional<MethodPreview> verified(String owner, String name, MethodFlow flow,
+                                                     Supplier<Optional<DexFrontend.Preview>> decode) {
+        if (flow.instructions().isEmpty() || Thread.currentThread().isInterrupted()) {
             return Optional.empty();
         }
         try {
-            return DexFrontend.decompile(dex, owner, name + flow.descriptor()).flatMap(fragment -> {
+            return decode.get().flatMap(fragment -> {
                 // 两侧独立解析的有序异常表必须逐项相同, 包括半开区间, 入口和 catch-all.
                 var protections = fragment.protections().stream().map(h ->
                         new MethodFlow.Handler(h.start(), h.end(), h.target(), h.type())).toList();

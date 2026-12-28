@@ -18,7 +18,7 @@ import java.util.function.Function;
 /** 请求内的类声明快照. 按需读取各方法, 不缓存原始字节或已释放的工作区. */
 record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Function<Method, DexCode> reader) {
     record Field(String name, String descriptor, int flags) {}
-    record Method(String key, int flags, int offset, MethodTypeDesc proto) {}
+    record Method(String key, int flags, int offset, MethodTypeDesc proto, List<String> exceptions) {}
 
     static Assessment assess(List<byte[]> files, String owner) {
         if (files == null || files.isEmpty() || files.size() > 64 || owner == null || owner.length() > 512
@@ -49,7 +49,7 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
             return reject(Status.NOT_FOUND);
         }
         try {
-            return found.layout().assemble(owner);
+            return found.layout().assemble(owner, new DexWorkspace(files));
         } catch (IllegalArgumentException | IndexOutOfBoundsException | BufferUnderflowException invalid) {
             return reject(Status.UNSUPPORTED_CLASS);
         }
@@ -60,7 +60,7 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
     }
 
     // 方法片段先独立验证, 然后统一平移行号. 所有方法完整才发布, 不混拼另一条转换链的行号.
-    private Assessment assemble(String owner) {
+    private Assessment assemble(String owner, DexWorkspace workspace) {
         int split = owner.lastIndexOf('/');
         var text = new StringBuilder();
         if (split >= 0) {
@@ -80,7 +80,7 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
             if (Thread.currentThread().isInterrupted()) {
                 return reject(Status.CANCELLED);
             }
-            var result = DexFrontend.decodeMethod(reader.apply(method), owner, method.key);
+            var result = DexFrontend.decodeMethod(reader.apply(method), owner, method.key, workspace);
             if (result.isEmpty()) {
                 rejected.add(method.key);
                 continue;

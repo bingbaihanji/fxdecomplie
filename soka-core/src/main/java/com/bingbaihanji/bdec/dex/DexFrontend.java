@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.Optional;
+import java.util.function.Function;
 
 /** 原生 DEX 方法前端. 直接读取 code_item, 不转换为 class, 不与 JVM 偏移混用. */
 public final class DexFrontend {
@@ -49,10 +50,46 @@ public final class DexFrontend {
         if (key == null || key.length() > 4096 || Thread.currentThread().isInterrupted()) {
             return Optional.empty();
         }
-        return DexCodeReader.read(dex, owner, key).flatMap(code -> decodeMethod(code, owner, key));
+        return DexCodeReader.read(dex, owner, key)
+                .flatMap(code -> decodeMethod(code, owner, key, new DexWorkspace(List.of(dex))));
     }
 
+    /** 跨 DEX 预览, 同名类重复或依赖无法证明时不输出猜测的源码. */
+    public static Optional<Preview> decompileWorkspace(List<byte[]> files, String owner, String key) {
+        if (files == null || files.size() > 64 || files.stream().anyMatch(java.util.Objects::isNull)) {
+            return Optional.empty();
+        }
+        return preview(new DexWorkspace(files), owner, key);
+    }
+
+    /**
+     * 已有完整唯一类索引时按内部名延迟取 DEX. 无此保证时应使用 decompileWorkspace 做全量查重.
+     * 缺失类返回空, 读取错误须抛出异常, 不能将损坏的依赖当成外部 API.
+     */
+    public static Optional<Preview> decompileIndexed(Function<String, Optional<byte[]>> index, String owner, String key) {
+        return index == null ? Optional.empty() : preview(new DexWorkspace(index), owner, key);
+    }
+
+    // 不把工作区或原始字节保存在返回值中.
+    private static Optional<Preview> preview(DexWorkspace workspace, String owner, String key) {
+        if (key == null || key.length() > 4096 || owner == null || owner.length() > 512) {
+            return Optional.empty();
+        }
+        try {
+            return workspace.definition(owner).flatMap(definition -> definition.read(owner, key))
+                    .flatMap(code -> decodeMethod(code, owner, key, workspace));
+        } catch (IllegalArgumentException | IndexOutOfBoundsException | java.nio.BufferUnderflowException invalid) {
+            return Optional.empty();
+        }
+    }
+
+    // 无 DEX 上下文的受控指令仅使用已提供的声明.
     static Optional<Preview> decodeMethod(DexCode code, String owner, String key) {
+        return decodeMethod(code, owner, key, new DexWorkspace(List.of()));
+    }
+
+    // 原始签名贯穿两种方法路径, 不使用短名称推测重载.
+    static Optional<Preview> decodeMethod(DexCode code, String owner, String key, DexWorkspace workspace) {
         int split = key.indexOf('(');
         String name = key.substring(0, split);
         int flags = code.accessFlags();
@@ -64,13 +101,24 @@ public final class DexFrontend {
         }
         String descriptor = key.substring(split);
         if (!descriptor.matches("\\(I*\\)I")) {
-            return DexTypedMethod.emit(code, owner, name, descriptor);
+            return DexTypedMethod.emit(code, owner, name, descriptor, workspace);
+        }
+        // 整数 AST 尚不能表达 throws 声明, 不能悄悄丢弃.
+        if (!code.exceptions().isEmpty()) {
+            return Optional.empty();
         }
         String params = key.substring(split + 1, key.length() - 2);
         String[] names = new String[params.length()];
         Arrays.setAll(names, i -> "p" + i);
         if (!code.handlers().isEmpty() || !code.types().isEmpty()) {
-            return DexProtectedEmitter.emit(code, owner, name, names);
+            // 优先保留既有已验证方案. 新结构必须独立消费完整 CFG, 不拼接失败路径的部分源码.
+            var original = DexProtectedEmitter.emit(code, owner, name, names);
+            if (original.isPresent() || code.handlers().stream().noneMatch(h -> h.type() == null)) {
+                return original;
+            }
+            return code.handlers().stream().allMatch(h -> h.type() == null)
+                    ? DexLoopFinally.emit(code, owner, name, names)
+                    : DexCatchFinally.emit(code, owner, name, names);
         }
         return DexRegisterIr.decode(code, names, owner).flatMap(program -> emit(flags, name, names, program));
     }

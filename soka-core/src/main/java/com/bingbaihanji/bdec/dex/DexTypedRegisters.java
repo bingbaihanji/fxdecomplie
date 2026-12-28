@@ -23,6 +23,16 @@ final class DexTypedRegisters {
         return result;
     }
 
+    // 异常边和正常汇合点只能沿用所有路径均未被覆盖的定义, 包括宽值的高半槽.
+    void retain(DexTypedRegisters other) {
+        for (int i = 0; i < starts.length; i++) {
+            if (starts[i] != other.starts[i]) {
+                starts[i] = null;
+            }
+        }
+    }
+
+    // 读取当前版本的声明类型.
     String descriptor(int slot) {
         return valueAt(slot).descriptor();
     }

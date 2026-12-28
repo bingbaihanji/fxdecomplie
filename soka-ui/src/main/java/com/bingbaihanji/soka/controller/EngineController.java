@@ -316,7 +316,7 @@ public final class EngineController {
         var links = new CfgSourceMap(graph);
         var engine = context.openFile().engine();
         var preview = DecompilerTypeEnum.BDEC.equals(engine)
-                ? BdecDecompiler.preview(dex, method.owner(), method.name(), flow)
+                ? BdecDecompiler.previewWorkspace(context.workspace(), dex, method.owner(), method.name(), flow)
                 : Optional.<BdecDecompiler.MethodPreview>empty();
         if (!source.isBlank() && !DecompilerRunner.isFailureOutput(source)) {
             try {

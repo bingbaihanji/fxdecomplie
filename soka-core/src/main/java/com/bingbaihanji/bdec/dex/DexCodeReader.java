@@ -101,6 +101,9 @@ final class DexCodeReader {
     private int classEntry(String owner) {
         int match = -1;
         for (int i = 0; i < classes.size; i++) {
+            if ((i & 255) == 0) {
+                require(!Thread.currentThread().isInterrupted());
+            }
             int entry = classes.at(i);
             int ownerId = dex.getInt(entry);
             if (!typeMatches(ownerId, owner)) {
@@ -114,6 +117,16 @@ final class DexCodeReader {
 
     // 多 DEX 必须先确定唯一定义, 不允许第一个成功的预览掩盖后面的重复定义.
     record Definition(DexCodeReader reader, int entry) {
+        // 复用已验证的类位置, 只在此 DEX 中读取方法体.
+        Optional<DexCode> read(String owner, String key) {
+            int split = key.indexOf('(');
+            if (split <= 0 || !ascii(owner) || !ascii(key) || !DexTypes.validName(key.substring(0, split))
+                    && !key.startsWith("<init>(") && !key.equals("<clinit>()V")) {
+                return Optional.empty();
+            }
+            return reader.findMethod(entry, key.substring(0, split), MethodTypeDesc.ofDescriptor(key.substring(split)));
+        }
+
         DexClassLayout layout() {
             return reader.layout(entry);
         }
@@ -126,12 +139,79 @@ final class DexCodeReader {
         return entry < 0 ? Optional.empty() : Optional.of(new Definition(reader, entry));
     }
 
+    /** 只为实际查到的类型解码声明, 不读取无关方法体或把局部索引暴露给其他 DEX. */
+    record Metadata(DexHierarchy.Node node, int singleField) {}
+
+    // 父类型及接口使用内部名. class_data 的四组索引分别累加, 预算先于分配检查.
+    Metadata metadata(int entry) {
+        int ownerId = dex.getInt(entry);
+        String owner = classOwner(ownerId);
+        int flags = dex.getInt(entry + 4);
+        int parentId = dex.getInt(entry + 8);
+        String parent = parentId == -1 ? null : classOwner(parentId);
+        int list = dex.getInt(entry + 12);
+        int count = parameterCount(list);
+        require(count <= 256);
+        var interfaces = new LinkedHashSet<String>();
+        for (int i = 0; i < count; i++) {
+            require(interfaces.add(classOwner(dex.getChar(list + 4 + 2 * i))));
+        }
+        var members = new ArrayList<DexHierarchy.Member>();
+        var calls = new ArrayList<DexCode.Method>();
+        int single = -1;
+        int data = dex.getInt(entry + 24);
+        if (data != 0) {
+            checkData(data, 4);
+            var cursor = dex.duplicate().position(data);
+            int statics = uleb(cursor);
+            int instances = uleb(cursor);
+            int direct = uleb(cursor);
+            int virtual = uleb(cursor);
+            require(statics <= 4096 - instances && direct <= 4096 - virtual);
+            int id = 0;
+            int textBudget = 262144;
+            for (int i = 0; i < statics + instances; i++) {
+                id = nextIndex(cursor, id, i == 0 || i == statics, fields.size);
+                int ref = fields.at(id);
+                int access = uleb(cursor);
+                require(dex.getChar(ref) == ownerId && validFieldFlags(access & ~AccessFlags.ACC_SYNTHETIC, i < statics));
+                String name = memberText(dex.getInt(ref + 4), MAX_MEMBER_NAME);
+                String descriptor = typeText(dex.getChar(ref + 2));
+                require(!name.isEmpty() && DexTypes.validType(descriptor));
+                textBudget -= name.length() + descriptor.length();
+                require(textBudget >= 0);
+                members.add(new DexHierarchy.Member(owner, name, descriptor, access));
+            }
+            single = statics == 0 && instances == 1 ? id : -1;
+            for (int i = 0; i < direct + virtual; i++) {
+                id = nextIndex(cursor, id, i == 0 || i == direct, methods.size);
+                int ref = methods.at(id);
+                int access = uleb(cursor);
+                int code = uleb(cursor);
+                require(dex.getChar(ref) == ownerId && (code == 0) == ((access & NO_CODE) != 0));
+                require((i < direct) == ((access & DIRECT_FLAGS) != 0));
+                String name = memberText(dex.getInt(ref + 4), MAX_MEMBER_NAME);
+                String descriptor = referenceDescriptor(dex.getChar(ref + 2));
+                require(!name.isEmpty() && ((access & ACC_CONSTRUCTOR) != 0 || validMethodFlags(access)));
+                textBudget -= name.length() + descriptor.length();
+                require(textBudget >= 0);
+                calls.add(new DexCode.Method(owner, name, descriptor, access));
+            }
+        }
+        return new Metadata(new DexHierarchy.Node(flags, parent, List.copyOf(interfaces), calls, members), single);
+    }
+
+    // 仅在该类唯一定义所属的字节缓冲区中定位回调.
+    DexCode callback(int entry, String name, String descriptor) {
+        return findMethod(entry, name, MethodTypeDesc.ofDescriptor(descriptor)).orElseThrow(IllegalArgumentException::new);
+    }
+
     // 严格类模式: 依赖尚未完整表达的元数据时不构造残缺类壳. 只扫描一次声明表.
     private DexClassLayout layout(int entry) {
         int flags = dex.getInt(entry + 4);
         require((flags & ~(AccessFlags.ACC_PUBLIC | AccessFlags.ACC_FINAL)) == 0);
         require(typeMatches(dex.getInt(entry + 8), "Ljava/lang/Object;"));
-        require(dex.getInt(entry + 12) == 0 && dex.getInt(entry + 20) == 0 && dex.getInt(entry + 28) == 0);
+        require(dex.getInt(entry + 12) == 0 && dex.getInt(entry + 28) == 0);
         int owner = dex.getInt(entry);
         int offset = dex.getInt(entry + 24);
         checkData(offset, 4);
@@ -141,6 +221,7 @@ final class DexCodeReader {
         int direct = uleb(cursor);
         int virtual = uleb(cursor);
         require(statics == 0 && instances <= 128 && direct > 0 && direct <= 128 - virtual);
+        var thrown = declaredExceptions(dex.getInt(entry + 20), direct + virtual);
         var members = new ArrayList<DexClassLayout.Field>();
         var declared = readFields(cursor, 0, instances, owner, false, members);
         require(declared.size() == instances);
@@ -173,11 +254,15 @@ final class DexCodeReader {
             }
             // Java 不允许仅靠返回类型重载, 也不能在生成时覆盖已有位置表.
             require(signatures.add(name + descriptor.substring(0, descriptor.indexOf(')') + 1)));
-            pending.add(new DexClassLayout.Method(name + descriptor, access, code, MethodTypeDesc.ofDescriptor(descriptor)));
+            var exceptions = thrown.remove(index);
+            require(exceptions == null || !name.equals("<clinit>"));
+            pending.add(new DexClassLayout.Method(name + descriptor, access, code,
+                    MethodTypeDesc.ofDescriptor(descriptor), exceptions == null ? List.of() : exceptions));
         }
-        require(constructor);
+        require(constructor && thrown.isEmpty());
         return new DexClassLayout(flags, List.copyOf(members), List.copyOf(pending),
-                method -> readCode(method.offset(), method.flags(), method.proto(), declared, entry, declarations));
+                method -> readCode(method.offset(), method.flags(), method.proto(), declared, entry, declarations,
+                        method.exceptions()));
     }
 
     // 只从唯一匹配类的声明方法中选择实现, 不接受静态标记与方法分组冲突的定义.
@@ -202,6 +287,7 @@ final class DexCodeReader {
         int index = 0;
         int selectedCode = 0;
         int selectedFlags = 0;
+        int selectedId = -1;
         // 复用定位入口必经的 class_data 遍历, 只记录 16 位调用索引能引用的本类声明.
         var declarations = new HashMap<Integer, Integer>();
         for (int j = 0; j < direct + virtual; j++) {
@@ -228,6 +314,7 @@ final class DexCodeReader {
                 } else {
                     require(validMethodFlags(flags));
                 }
+                selectedId = index;
                 selectedCode = code;
                 selectedFlags = flags;
             }
@@ -236,7 +323,8 @@ final class DexCodeReader {
         if (selectedCode == 0) {
             return Optional.empty();
         }
-        return Optional.of(readCode(selectedCode, selectedFlags, proto, declared, classEntry, declarations));
+        return Optional.of(readCode(selectedCode, selectedFlags, proto, declared, classEntry, declarations,
+                exceptions(dex.getInt(classEntry + 20), selectedId)));
     }
 
     // 两组字段分别累加编号. 无法完整检查同名冲突时只校验结构, 不返回部分字段表.
@@ -350,7 +438,7 @@ final class DexCodeReader {
 
     // 校验入参字数和代码范围, 保留每个代码单元的全部位.
     private DexCode readCode(int code, int flags, MethodTypeDesc proto, Map<Integer, DexCode.Field> declared,
-                             int classEntry, Map<Integer, Integer> declarations) {
+                             int classEntry, Map<Integer, Integer> declarations, List<String> exceptions) {
         int registers = dex.getChar(code);
         int inputs = dex.getChar(code + 2);
         int outputs = dex.getChar(code + 4);
@@ -371,10 +459,102 @@ final class DexCodeReader {
         short[] units = new short[count];
         dex.position(code + 16).asShortBuffer().get(units);
         var allocations = new HashMap<Integer, String>();
-        var references = readReferences(units, classEntry, declarations, allocations);
+        var literals = new HashMap<Integer, String>();
+        var refs = new HashMap<Integer, DexCode.FieldRef>();
+        var references = readReferences(units, classEntry, declarations, allocations, literals, refs);
         var handlers = DexTryTable.read(dex, code + 16 + 2 * count, count, tries, this::classOwner);
         return new DexCode(flags, registers, inputs, units, declared, references, outputs, handlers, allocations,
-                readParameterNames(debug, proto.parameterCount()));
+                readParameterNames(debug, proto.parameterCount()), literals, refs, exceptions);
+    }
+
+    // 整类模式只接受可无损写回的 Throws 注解. 其他注解或不属于本类的方法使整类回退.
+    private Map<Integer, List<String>> declaredExceptions(int directory, int methodCount) {
+        var result = new HashMap<Integer, List<String>>();
+        if (directory == 0) {
+            return result;
+        }
+        checkData(directory, 16);
+        require(directory % 4 == 0 && dex.getInt(directory + 4) == 0 && dex.getInt(directory + 12) == 0);
+        // D8 也会为没有类注解的声明写入显式空集合.
+        int classSet = dex.getInt(directory);
+        if (classSet != 0) {
+            checkData(classSet, 4);
+            require(classSet % 4 == 0 && dex.getInt(classSet) == 0);
+        }
+        int count = dex.getInt(directory + 8);
+        require(count > 0 && count <= methodCount);
+        checkData(directory + 16, count * 8);
+        int previous = -1;
+        for (int i = 0; i < count; i++) {
+            int entry = directory + 16 + i * 8;
+            int method = dex.getInt(entry);
+            require(method > previous);
+            int set = dex.getInt(entry + 4);
+            checkData(set, 4);
+            require(dex.getInt(set) == 1);
+            var types = exceptionTypes(set);
+            require(!types.isEmpty());
+            result.put(method, types);
+            previous = method;
+        }
+        return result;
+    }
+
+    // 只读取目标方法的系统 Throws 注解. 不能从调用名称猜测受检异常或静默丢失损坏的声明.
+    private List<String> exceptions(int directory, int methodId) {
+        if (directory == 0) {
+            return List.of();
+        }
+        checkData(directory, 16);
+        int fieldsCount = dex.getInt(directory + 4);
+        int methodsCount = dex.getInt(directory + 8);
+        require(directory % 4 == 0 && fieldsCount >= 0 && methodsCount >= 0 && methodsCount <= methods.size);
+        require((long) fieldsCount + methodsCount <= (dex.limit() - directory - 16) / 8);
+        int set = 0;
+        for (int i = 0; i < methodsCount; i++) {
+            int position = directory + 16 + (fieldsCount + i) * 8;
+            if (dex.getInt(position) == methodId) {
+                require(set == 0);
+                set = dex.getInt(position + 4);
+                checkData(set, 4);
+            }
+        }
+        if (set == 0) {
+            return List.of();
+        }
+        return exceptionTypes(set);
+    }
+
+    // 注解内的填充值必须是非重复的类引用数组.
+    private List<String> exceptionTypes(int set) {
+        int size = dex.getInt(set);
+        require(set % 4 == 0 && size >= 0 && size <= 256);
+        checkData(set + 4, size * 4);
+        var names = new LinkedHashSet<String>();
+        for (int i = 0; i < size; i++) {
+            int offset = dex.getInt(set + 4 + i * 4);
+            checkData(offset, 3);
+            var cursor = dex.duplicate().position(offset);
+            int visibility = Byte.toUnsignedInt(cursor.get());
+            if (!typeMatches(uleb(cursor), "Ldalvik/annotation/Throws;")) {
+                continue;
+            }
+            require(names.isEmpty() && visibility == 2 && uleb(cursor) == 1);
+            require(stringMatches(uleb(cursor), "value") && cursor.get() == 0x1c);
+            int count = uleb(cursor);
+            require(count > 0 && count <= 64);
+            for (int j = 0; j < count; j++) {
+                // VALUE_TYPE 使用最小宽度的小端无符号 type_idx.
+                int tag = Byte.toUnsignedInt(cursor.get());
+                require(tag == 0x18 || tag == 0x38);
+                int id = Byte.toUnsignedInt(cursor.get());
+                if (tag == 0x38) {
+                    id |= Byte.toUnsignedInt(cursor.get()) << 8;
+                }
+                require(names.add(classOwner(id)));
+            }
+        }
+        return List.copyOf(names);
     }
 
     // 仅读取 debug_info_item 参数头, 不解释后续调试指令. 参数数不含接收者, 宽参数只计一次.
@@ -419,7 +599,9 @@ final class DexCodeReader {
     // 只收集当前代码中完整的调用和分配指令, 同一 method_id 只解析一次.
     private Map<Integer, DexCode.Method> readReferences(short[] units, int classEntry,
                                                         Map<Integer, Integer> declarations,
-                                                        Map<Integer, String> allocations) {
+                                                        Map<Integer, String> allocations,
+                                                        Map<Integer, String> literals,
+                                                        Map<Integer, DexCode.FieldRef> refs) {
         var calls = new HashMap<Integer, Integer>();
         for (int pc = 0; pc < units.length;) {
             int op = units[pc] & 0xff;
@@ -430,6 +612,20 @@ final class DexCodeReader {
             }
             if (op == 0x22) {
                 allocations.computeIfAbsent(Short.toUnsignedInt(units[pc + 1]), this::classOwner);
+            } else if (op == 0x1a && units.length <= 512) {
+                int index = Short.toUnsignedInt(units[pc + 1]);
+                String value = memberText(index, 4096);
+                if (!value.isEmpty() || stringMatches(index, "")) {
+                    literals.put(index, value);
+                }
+            } else if (op >= 0x52 && op <= 0x5f && units.length <= 512) {
+                int index = Short.toUnsignedInt(units[pc + 1]);
+                int field = fields.at(index);
+                String name = memberText(dex.getInt(field + 4), MAX_MEMBER_NAME);
+                String descriptor = typeText(dex.getChar(field + 2));
+                if (DexTypes.validName(name) && DexTypes.validType(descriptor)) {
+                    refs.put(index, new DexCode.FieldRef(classOwner(dex.getChar(field)), name, descriptor));
+                }
             } else if (invokeWidth != 0) {
                 // 3rc 与 35c 分派顺序相同. 同一目标的分派互相冲突时不提供引用.
                 int kind = op >= 0x74 ? op - 6 : op;
@@ -487,7 +683,7 @@ final class DexCodeReader {
             case 7, 8, 9 -> op - 6; // move-object*
             case 0x0d, 0x1d, 0x1e, 0x27 -> 1; // move-exception, monitor-*, throw
             case 0x53, 0x55, 0x56, 0x57, 0x58, 0x5a, 0x5c, 0x5d, 0x5e, 0x5f -> 2;
-            case 0x22 -> 2; // new-instance
+            case 0x1a, 0x22 -> 2; // const-string, new-instance
             case 0x0a, 0x0b, 0x0c, 0x0e, 0x0f, 0x10, 0x11 -> 1; // move-result*, return*
             case 0x28, 0x29, 0x2a -> op - 0x28 + 1; // goto*
             case 0x2b, 0x2c -> 3; // switch

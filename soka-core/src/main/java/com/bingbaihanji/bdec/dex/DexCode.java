@@ -9,7 +9,26 @@ import java.util.Map;
  */
 record DexCode(int accessFlags, int registers, int inputs, short[] units, Map<Integer, Field> fields,
                Map<Integer, Method> methods, int outputs, List<Handler> handlers, Map<Integer, String> types,
-               List<String> parameterNames) {
+               List<String> parameterNames, Map<Integer, String> strings, Map<Integer, FieldRef> fieldRefs,
+               List<String> exceptions) {
+    /** 字段引用尚未通过声明和继承检查, 不与已核准的本类字段混用. */
+    record FieldRef(String owner, String name, String descriptor) {}
+
+    // 未提供外部字段时不解析跨类读写.
+    DexCode(int flags, int registers, int inputs, short[] units, Map<Integer, Field> fields,
+            Map<Integer, Method> methods, int outputs, List<Handler> handlers, Map<Integer, String> types,
+            List<String> parameterNames, Map<Integer, String> strings) {
+        this(flags, registers, inputs, units, fields, methods, outputs, handlers, types, parameterNames, strings,
+                Map.of(), List.of());
+    }
+
+    // 保留没有字符串表的调用入口.
+    DexCode(int flags, int registers, int inputs, short[] units, Map<Integer, Field> fields,
+            Map<Integer, Method> methods, int outputs, List<Handler> handlers, Map<Integer, String> types,
+            List<String> parameterNames) {
+        this(flags, registers, inputs, units, fields, methods, outputs, handlers, types, parameterNames, Map.of());
+    }
+
     /** code-unit 半开区间. type 为内部名, null 表示最后的 catch-all. */
     record Handler(int start, int end, int target, String type) {}
 
@@ -65,6 +84,9 @@ record DexCode(int accessFlags, int registers, int inputs, short[] units, Map<In
         handlers = List.copyOf(handlers);
         types = Map.copyOf(types);
         parameterNames = List.copyOf(parameterNames);
+        exceptions = List.copyOf(exceptions);
+        strings = Map.copyOf(strings);
+        fieldRefs = Map.copyOf(fieldRefs);
     }
 
     /** 返回副本, 避免调用方修改已读取的代码. */
