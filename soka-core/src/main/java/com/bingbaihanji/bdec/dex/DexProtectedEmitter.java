@@ -75,7 +75,13 @@ final class DexProtectedEmitter {
         if (!plan.arms.isEmpty()) {
             writer.write("try {").newLine().indent();
         }
-        path(plan.start, plan.sharedReturn, 0, false);
+        if (plan.resources != null) {
+            resources(plan.resources);
+        } else if (plan.stack != null) {
+            finallyStack();
+        } else {
+            path(plan.start, plan.sharedReturn, 0, false);
+        }
         for (var arm : plan.arms) {
             writer.dedent();
             for (int pc : arm.prefix()) {
@@ -104,7 +110,13 @@ final class DexProtectedEmitter {
             require(pc >= 0 && (stop < 0 || pc < stop) && !lines.containsKey(pc));
             var node = plan.nodes.get(pc);
             if (!inside && plan.cleanup != null && pc == plan.cleanup.start()) {
-                pc = cleanup(depth);
+                pc = cleanup(plan.cleanup, depth);
+            } else if (plan.stack != null && plan.stack.releases().contains(pc)) {
+                pc = node.next().getFirst();
+            } else if (!plan.monitors.isEmpty() && plan.op(pc) == 0x1d) {
+                int enter = pc;
+                var region = plan.monitors.stream().filter(r -> r.start() == enter).findFirst();
+                pc = cleanup(region.orElseThrow(IllegalArgumentException::new), depth);
             } else if (node.next().size() == 2) {
                 int first = node.next().getFirst();
                 int second = node.next().getLast();
@@ -143,9 +155,57 @@ final class DexProtectedEmitter {
         writer.write(invert ? ")) {" : ") {").newLine().indent();
     }
 
+    // 保留独立的正常和异常关闭动作. 内层异常处理本身也在外层保护范围中.
+    private void resources(DexResourceStack stack) {
+        for (var layer : stack.layers()) {
+            statement(layer.init());
+            writer.write("try {").newLine().indent();
+        }
+        statement(stack.body());
+        statement(stack.result());
+        for (var layer : stack.layers().reversed()) {
+            writer.dedent();
+            mark(layer.primary(), true);
+            writer.write("} catch (java.lang.Throwable caught" + layer.primary() + ") {").newLine().indent();
+            writer.write("try {").newLine().indent();
+            statement(layer.failedClose());
+            writer.dedent();
+            mark(layer.secondary(), true);
+            writer.write("} catch (java.lang.Throwable caught" + layer.secondary() + ") {").newLine().indent();
+            statement(layer.suppress());
+            writer.dedent();
+            mark(layer.jump(), true);
+            writer.write('}').newLine();
+            mark(layer.rethrow(), false);
+            writer.write("throw caught" + layer.primary() + ";").newLine();
+            writer.dedent().write('}').newLine();
+            statement(layer.close());
+        }
+        statement(stack.ret());
+    }
+
+    // 把所有退出臂包入相同的清理栈, 即使内层清理抛错也会执行外层清理.
+    private void finallyStack() {
+        for (var ignored : plan.stack.layers()) {
+            writer.write("try {").newLine().indent();
+        }
+        path(0, EXIT, 0, false);
+        for (var layer : plan.stack.layers()) {
+            writer.dedent();
+            layer.exceptional().forEach(pc -> mark(pc, true));
+            writer.write("} finally {").newLine().indent();
+            layer.copies().stream().skip(1).forEach(pc -> mark(pc, true));
+            int action = layer.copies().getFirst();
+            statement(action);
+            if (layer.copies().size() > 1) {
+                structural.add(action);
+            }
+            writer.dedent().write('}').newLine();
+        }
+    }
+
     // 在正常出口之前关闭保护区. 清理成功才执行后续返回, 清理失败由外层 catch 接收.
-    private int cleanup(int depth) {
-        var region = plan.cleanup;
+    private int cleanup(DexCleanupRegion region, int depth) {
         int entry = region.start();
         if (region.lock() == null) {
             writer.write("try {").newLine().indent();

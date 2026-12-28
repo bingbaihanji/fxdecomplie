@@ -3,11 +3,21 @@ package com.bingbaihanji.bdec.dex;
 import java.util.List;
 import java.util.Map;
 
-/** 只保存当前方法的代码单元和成员元数据, 不持有 DEX 缓冲区. */
+/**
+ * 只保存当前方法的代码单元和成员元数据, 不持有 DEX 缓冲区.
+ * @param parameterNames 按原型顺序排列的不可变参数名, 调试信息缺失或无效时为空列表.
+ */
 record DexCode(int accessFlags, int registers, int inputs, short[] units, Map<Integer, Field> fields,
-               Map<Integer, Method> methods, int outputs, List<Handler> handlers, Map<Integer, String> types) {
+               Map<Integer, Method> methods, int outputs, List<Handler> handlers, Map<Integer, String> types,
+               List<String> parameterNames) {
     /** code-unit 半开区间. type 为内部名, null 表示最后的 catch-all. */
     record Handler(int start, int end, int target, String type) {}
+
+    // 兼容未提供调试参数名的完整构造方法.
+    DexCode(int flags, int registers, int inputs, short[] units, Map<Integer, Field> fields,
+            Map<Integer, Method> methods, int outputs, List<Handler> handlers, Map<Integer, String> types) {
+        this(flags, registers, inputs, units, fields, methods, outputs, handlers, types, List.of());
+    }
 
     // 未提供分配类型时禁止猜测 new-instance 的类.
     DexCode(int flags, int registers, int inputs, short[] units, Map<Integer, Field> fields,
@@ -54,6 +64,7 @@ record DexCode(int accessFlags, int registers, int inputs, short[] units, Map<In
         methods = Map.copyOf(methods);
         handlers = List.copyOf(handlers);
         types = Map.copyOf(types);
+        parameterNames = List.copyOf(parameterNames);
     }
 
     /** 返回副本, 避免调用方修改已读取的代码. */

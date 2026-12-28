@@ -115,7 +115,7 @@ record DexCleanupRegion(int start, int release, int resume, List<Integer> except
     }
 
     // 35c 和 3rc 可互换, 但分派种类, 目标, 接收者及有序实参必须相同.
-    private static void verifyCall(DexExceptionGraph graph, short[] words, DexProtectedValues values,
+    static void verifyCall(DexExceptionGraph graph, short[] words, DexProtectedValues values,
                                    int start, int release, int cleanup) {
         var call = values.call(release);
         require(call != null && !call.constructor() && call.method().descriptor().endsWith(")V"));

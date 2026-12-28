@@ -8,7 +8,10 @@ import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -24,11 +27,11 @@ final class DexCodeReader {
     private static final int MAX_TYPE_LENGTH = 512;
     private static final int MAX_DESCRIPTOR_LENGTH = 4_096;
     private static final int MAX_ARGUMENT_WORDS = 255;
-    // 字段不允许枚举常量标记或方法专用标记.
+    // 不把编译器生成的捕获槽等合成字段当作 Java 声明, 仍让它们参与同名冲突检查.
     private static final int VISIBILITY = AccessFlags.ACC_PUBLIC | AccessFlags.ACC_PRIVATE
             | AccessFlags.ACC_PROTECTED;
     private static final int FIELD_FLAGS = VISIBILITY | AccessFlags.ACC_STATIC | AccessFlags.ACC_FINAL
-            | AccessFlags.ACC_VOLATILE | AccessFlags.ACC_TRANSIENT | AccessFlags.ACC_SYNTHETIC;
+            | AccessFlags.ACC_VOLATILE | AccessFlags.ACC_TRANSIENT;
     // DEX 特有的构造器和同步声明标记.
     private static final int ACC_CONSTRUCTOR = 0x10000;
     private static final int ACC_DECLARED_SYNCHRONIZED = 0x20000;
@@ -54,7 +57,8 @@ final class DexCodeReader {
             return Optional.empty();
         }
         int split = key.indexOf('(');
-        if (split <= 0 || !DexTypes.validOwner(owner) || !DexTypes.validName(key.substring(0, split))) {
+        if (split <= 0 || !DexTypes.validOwner(owner) || !DexTypes.validName(key.substring(0, split))
+                && !key.startsWith("<init>(") && !key.equals("<clinit>()V")) {
             return Optional.empty();
         }
         try {
@@ -90,6 +94,11 @@ final class DexCodeReader {
 
     // 先按类定义定位 class_data_item, 不把其他类的方法引用当成实现.
     private Optional<DexCode> find(String owner, String name, MethodTypeDesc proto) {
+        int match = classEntry(owner);
+        return match < 0 ? Optional.empty() : findMethod(match, name, proto);
+    }
+
+    private int classEntry(String owner) {
         int match = -1;
         for (int i = 0; i < classes.size; i++) {
             int entry = classes.at(i);
@@ -100,10 +109,75 @@ final class DexCodeReader {
             require(match == -1);
             match = entry;
         }
-        if (match == -1) {
-            return Optional.empty();
+        return match;
+    }
+
+    // 多 DEX 必须先确定唯一定义, 不允许第一个成功的预览掩盖后面的重复定义.
+    record Definition(DexCodeReader reader, int entry) {
+        DexClassLayout layout() {
+            return reader.layout(entry);
         }
-        return findMethod(match, name, proto);
+    }
+
+    static Optional<Definition> locate(byte[] bytes, String owner) {
+        require(bytes != null && bytes.length >= HEADER_SIZE);
+        var reader = new DexCodeReader(bytes);
+        int entry = reader.classEntry("L" + owner + ";");
+        return entry < 0 ? Optional.empty() : Optional.of(new Definition(reader, entry));
+    }
+
+    // 严格类模式: 依赖尚未完整表达的元数据时不构造残缺类壳. 只扫描一次声明表.
+    private DexClassLayout layout(int entry) {
+        int flags = dex.getInt(entry + 4);
+        require((flags & ~(AccessFlags.ACC_PUBLIC | AccessFlags.ACC_FINAL)) == 0);
+        require(typeMatches(dex.getInt(entry + 8), "Ljava/lang/Object;"));
+        require(dex.getInt(entry + 12) == 0 && dex.getInt(entry + 20) == 0 && dex.getInt(entry + 28) == 0);
+        int owner = dex.getInt(entry);
+        int offset = dex.getInt(entry + 24);
+        checkData(offset, 4);
+        var cursor = dex.duplicate().position(offset);
+        int statics = uleb(cursor);
+        int instances = uleb(cursor);
+        int direct = uleb(cursor);
+        int virtual = uleb(cursor);
+        require(statics == 0 && instances <= 128 && direct > 0 && direct <= 128 - virtual);
+        var members = new ArrayList<DexClassLayout.Field>();
+        var declared = readFields(cursor, 0, instances, owner, false, members);
+        require(declared.size() == instances);
+        var declarations = new HashMap<Integer, Integer>();
+        var pending = new ArrayList<DexClassLayout.Method>();
+        var signatures = new LinkedHashSet<String>();
+        boolean constructor = false;
+        int index = 0;
+        int budget = 65536;
+        for (int i = 0; i < direct + virtual; i++) {
+            index = nextIndex(cursor, index, i == 0 || i == direct, methods.size);
+            int method = methods.at(index);
+            int access = uleb(cursor);
+            int code = uleb(cursor);
+            require(index <= 0xffff && declarations.put(index, access) == null && dex.getChar(method) == owner);
+            require((i < direct) == ((access & DIRECT_FLAGS) != 0));
+            checkData(code, 16);
+            int size = dex.getInt(code + 12);
+            require(code % 4 == 0 && size > 0 && size <= budget);
+            budget -= size;
+            String name = memberText(dex.getInt(method + 4), MAX_MEMBER_NAME);
+            String descriptor = referenceDescriptor(dex.getChar(method + 2));
+            if (name.equals("<init>")) {
+                require(DexConstructorPairs.validFlags(access) && descriptor.endsWith(")V"));
+                constructor = true;
+            } else if (name.equals("<clinit>")) {
+                require(access == (ACC_CONSTRUCTOR | AccessFlags.ACC_STATIC) && descriptor.equals("()V"));
+            } else {
+                require(DexTypes.validName(name) && validMethodFlags(access));
+            }
+            // Java 不允许仅靠返回类型重载, 也不能在生成时覆盖已有位置表.
+            require(signatures.add(name + descriptor.substring(0, descriptor.indexOf(')') + 1)));
+            pending.add(new DexClassLayout.Method(name + descriptor, access, code, MethodTypeDesc.ofDescriptor(descriptor)));
+        }
+        require(constructor);
+        return new DexClassLayout(flags, List.copyOf(members), List.copyOf(pending),
+                method -> readCode(method.offset(), method.flags(), method.proto(), declared, entry, declarations));
     }
 
     // 只从唯一匹配类的声明方法中选择实现, 不接受静态标记与方法分组冲突的定义.
@@ -122,7 +196,7 @@ final class DexCodeReader {
         require(statics <= fields.size - instances && direct <= methods.size - virtual);
         require(2L * (statics + instances) + 3L * (direct + virtual) <= cursor.remaining());
         boolean isInterface = (dex.getInt(classEntry + 4) & AccessFlags.ACC_INTERFACE) != 0;
-        var declared = readFields(cursor, statics, instances, ownerId, isInterface);
+        var declared = readFields(cursor, statics, instances, ownerId, isInterface, null);
 
         // 两组方法各自从索引 0 开始累加差值, 不能沿用上一组的末尾索引.
         int index = 0;
@@ -145,7 +219,15 @@ final class DexCodeReader {
                 require(code % 4 == 0);
             }
             if (stringMatches(dex.getInt(method + 4), name) && protoMatches(dex.getChar(method + 2), proto)) {
-                require(selectedCode == 0 && code != 0 && validMethodFlags(flags));
+                require(selectedCode == 0 && code != 0);
+                if (name.equals("<init>")) {
+                    require(DexConstructorPairs.validFlags(flags) && proto.returnType().descriptorString().equals("V"));
+                    require(!isInterface && typeMatches(dex.getInt(classEntry + 8), "Ljava/lang/Object;"));
+                } else if (name.equals("<clinit>")) {
+                    require(flags == (ACC_CONSTRUCTOR | AccessFlags.ACC_STATIC));
+                } else {
+                    require(validMethodFlags(flags));
+                }
                 selectedCode = code;
                 selectedFlags = flags;
             }
@@ -159,7 +241,7 @@ final class DexCodeReader {
 
     // 两组字段分别累加编号. 无法完整检查同名冲突时只校验结构, 不返回部分字段表.
     private Map<Integer, DexCode.Field> readFields(ByteBuffer cursor, int statics, int instances,
-                                                  int ownerId, boolean isInterface) {
+                                                  int ownerId, boolean isInterface, List<DexClassLayout.Field> members) {
         int count = statics + instances;
         boolean collect = !isInterface && count <= MAX_FIELD_DECLARATIONS;
         var firstIds = new HashMap<String, Integer>();
@@ -191,10 +273,14 @@ final class DexCodeReader {
             }
             String descriptor = typeText(type);
             boolean array = descriptor.startsWith("[") && !descriptor.startsWith("[[");
-            boolean scalar = !isStatic && (descriptor.equals("I") || descriptor.startsWith("L"));
+            boolean scalar = !isStatic && !descriptor.startsWith("[");
             if ((array || scalar) && DexTypes.validType(descriptor)) {
                 boolean isFinal = (flags & AccessFlags.ACC_FINAL) != 0;
                 declared.put(index, new DexCode.Field(name, descriptor, isFinal, isStatic));
+                if (members != null) {
+                    require(!isFinal);
+                    members.add(new DexClassLayout.Field(name, descriptor, flags));
+                }
             }
         }
         return declared;
@@ -209,12 +295,17 @@ final class DexCodeReader {
 
     // 只复制长度受限且完整终止的 ASCII 字符串. 无效成员元数据不影响独立的整数方法.
     private String memberText(int index, int limit) {
+        return memberText(dex, index, limit);
+    }
+
+    // 在指定游标上读取字符串, 让可选调试信息复用相同的长度和编码检查.
+    private String memberText(ByteBuffer cursor, int index, int limit) {
         try {
-            int length = positionString(index);
-            if (length == 0 || length > limit || dex.get(dex.position() + length) != 0) {
+            int length = positionString(cursor, index);
+            if (length == 0 || length > limit || cursor.get(cursor.position() + length) != 0) {
                 return "";
             }
-            String text = new String(dex.array(), dex.position(), length, StandardCharsets.US_ASCII);
+            String text = new String(cursor.array(), cursor.position(), length, StandardCharsets.US_ASCII);
             return ascii(text) ? text : "";
         } catch (IllegalArgumentException | BufferUnderflowException invalid) {
             return "";
@@ -268,9 +359,6 @@ final class DexCodeReader {
         int count = dex.getInt(code + 12);
         require(inputs <= registers && count > 0 && count <= MAX_UNITS);
         checkData(code + 16, 2 * count);
-        if (debug != 0) {
-            checkData(debug, 1);
-        }
         int expected = (flags & AccessFlags.ACC_STATIC) == 0 ? 1 : 0;
         for (ClassDesc parameter : proto.parameterList()) {
             // 仅 long 和 double 本身占两个字, 数组始终是单字引用.
@@ -285,7 +373,40 @@ final class DexCodeReader {
         var allocations = new HashMap<Integer, String>();
         var references = readReferences(units, classEntry, declarations, allocations);
         var handlers = DexTryTable.read(dex, code + 16 + 2 * count, count, tries, this::classOwner);
-        return new DexCode(flags, registers, inputs, units, declared, references, outputs, handlers, allocations);
+        return new DexCode(flags, registers, inputs, units, declared, references, outputs, handlers, allocations,
+                readParameterNames(debug, proto.parameterCount()));
+    }
+
+    // 仅读取 debug_info_item 参数头, 不解释后续调试指令. 参数数不含接收者, 宽参数只计一次.
+    private List<String> readParameterNames(int debug, int count) {
+        if (debug == 0 || count == 0 || count > MAX_ARGUMENT_WORDS) {
+            return List.of();
+        }
+        try {
+            checkData(debug, 2);
+            ByteBuffer header = dex.duplicate().position(debug);
+            uleb(header); // 跳过 line_start.
+            if (uleb(header) != count || header.remaining() < count) {
+                return List.of();
+            }
+            // 字符串查表使用独立游标, 不改变参数头或主缓冲区的位置.
+            ByteBuffer text = dex.duplicate();
+            var names = new LinkedHashSet<String>(count);
+            for (int i = 0; i < count; i++) {
+                int index = uleb(header) - 1; // uleb128p1 的零值表示缺名.
+                if (index < 0 || index >= strings.size) {
+                    return List.of();
+                }
+                String name = memberText(text, index, MAX_MEMBER_NAME);
+                if (!DexTypes.validName(name) || !names.add(name)) {
+                    return List.of();
+                }
+            }
+            return List.copyOf(names);
+        } catch (IllegalArgumentException | IndexOutOfBoundsException | BufferUnderflowException invalid) {
+            // 可选调试数据损坏不影响已验证的代码和成员表.
+            return List.of();
+        }
     }
 
     // 异常类型和 new-instance 均要求非数组类引用.
@@ -365,6 +486,7 @@ final class DexCodeReader {
             case 0 -> word == 0 ? 1 : 0;
             case 7, 8, 9 -> op - 6; // move-object*
             case 0x0d, 0x1d, 0x1e, 0x27 -> 1; // move-exception, monitor-*, throw
+            case 0x53, 0x55, 0x56, 0x57, 0x58, 0x5a, 0x5c, 0x5d, 0x5e, 0x5f -> 2;
             case 0x22 -> 2; // new-instance
             case 0x0a, 0x0b, 0x0c, 0x0e, 0x0f, 0x10, 0x11 -> 1; // move-result*, return*
             case 0x28, 0x29, 0x2a -> op - 0x28 + 1; // goto*
@@ -438,18 +560,18 @@ final class DexCodeReader {
     }
 
     // 定位字符串内容并校验 UTF-16 长度所需的最小空间, 包含末尾终止符.
-    private int positionString(int index) {
+    private int positionString(ByteBuffer cursor, int index) {
         int offset = dex.getInt(strings.at(index));
         checkData(offset, 1);
-        dex.position(offset);
-        int length = uleb(dex);
-        require(length < dex.remaining());
+        cursor.position(offset);
+        int length = uleb(cursor);
+        require(length < cursor.remaining());
         return length;
     }
 
     // ASCII 字符在 MUTF-8 中占一个字节, 同时比对 UTF-16 长度和终止符.
     private boolean stringMatches(int index, String expected) {
-        int length = positionString(index);
+        int length = positionString(dex, index);
         if (length != expected.length()) {
             return false;
         }

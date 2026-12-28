@@ -1,0 +1,114 @@
+package com.bingbaihanji.bdec.dex;
+
+/** 直线代码的寄存器文件, 每个定义保留精确的 DEX 类型和对应的源码表达式. */
+final class DexTypedRegisters {
+    /** 不可变的值允许重叠移动在覆盖旧槽后继续使用原表达式. */
+    private record Value(String descriptor, String expression, int width) {}
+
+    // 只在起始槽保存定义, 宽值的第二槽和未定义槽都不可单独读取.
+    private final Value[] starts;
+
+    // DEX 的 registers_size 是无符号 16 位数.
+    DexTypedRegisters(int size) {
+        if (size < 0 || size > 0xffff) {
+            throw new IllegalArgumentException("寄存器数量越界: " + size);
+        }
+        starts = new Value[size];
+    }
+
+    // 分支使用各自的槽快照, 定义本身不可变.
+    DexTypedRegisters copy() {
+        var result = new DexTypedRegisters(starts.length);
+        System.arraycopy(starts, 0, result.starts, 0, starts.length);
+        return result;
+    }
+
+    String descriptor(int slot) {
+        return valueAt(slot).descriptor();
+    }
+
+    // 仅非数组的 long 和 double 占用相邻两槽.
+    static int width(String descriptor) {
+        if (!DexTypes.validType(descriptor)) {
+            throw new IllegalArgumentException("非法寄存器类型: " + descriptor);
+        }
+        return descriptor.equals("J") || descriptor.equals("D") ? 2 : 1;
+    }
+
+    // 校验定义后再写入, 不允许空表达式占用寄存器.
+    void put(int slot, String descriptor, String expression) {
+        if (expression == null || expression.isBlank()) {
+            throw new IllegalArgumentException("寄存器表达式为空");
+        }
+        write(slot, new Value(descriptor, expression, width(descriptor)));
+    }
+
+    // 描述符必须完全一致, 不进行数值转换或引用类型推断.
+    String read(int slot, String descriptor) {
+        Value value = valueAt(slot);
+        if (!value.descriptor().equals(descriptor)) {
+            throw new IllegalArgumentException("寄存器类型不匹配: v" + slot);
+        }
+        return value.expression();
+    }
+
+    // 解码 move, move-wide 和 move-object, 返回占用的 16 位指令单元数.
+    int move(short[] words, int pc) {
+        if (words == null || pc < 0 || pc >= words.length) {
+            throw new IllegalArgumentException("移动指令位置越界: " + pc);
+        }
+        int word = Short.toUnsignedInt(words[pc]);
+        int op = word & 0xff;
+        int units = switch (op) {
+            case 1, 4, 7 -> 1;
+            case 2, 5, 8 -> 2;
+            case 3, 6, 9 -> 3;
+            default -> throw new IllegalArgumentException("非法移动操作码: " + op);
+        };
+        // 32x 的首字高 8 位保留, 必须为零.
+        if (units > words.length - pc || (units == 3 && word != op)) {
+            throw new IllegalArgumentException("移动指令截断或保留位非零");
+        }
+
+        int dest = switch (units) {
+            case 1 -> (word >>> 8) & 0xf;
+            case 2 -> word >>> 8;
+            default -> Short.toUnsignedInt(words[pc + 1]);
+        };
+        int source = units == 1 ? word >>> 12 : Short.toUnsignedInt(words[pc + units - 1]);
+        // 先读取完整定义, 再检查指令类别并写入, 允许源和目标相差一槽.
+        Value value = valueAt(source);
+        boolean compatible = switch (value.descriptor().charAt(0)) {
+            case 'J', 'D' -> op >= 4 && op <= 6;
+            case 'L', '[' -> op >= 7;
+            default -> op <= 3;
+        };
+        if (!compatible) {
+            throw new IllegalArgumentException("移动指令与源类型不匹配: v" + source);
+        }
+        write(dest, value);
+        return units;
+    }
+
+    // 读取已定义的起始槽, 拒绝从宽值中间取数.
+    private Value valueAt(int slot) {
+        if (slot < 0 || slot >= starts.length || starts[slot] == null) {
+            throw new IllegalArgumentException("寄存器不可读: v" + slot);
+        }
+        return starts[slot];
+    }
+
+    // 写入区间可能同时覆盖左侧宽值的尾槽和右侧值的起始槽.
+    private void write(int slot, Value value) {
+        if (slot < 0 || slot > starts.length - value.width()) {
+            throw new IllegalArgumentException("寄存器写入越界: v" + slot);
+        }
+        if (slot > 0 && starts[slot - 1] != null && starts[slot - 1].width() == 2) {
+            starts[slot - 1] = null;
+        }
+        if (value.width() == 2) {
+            starts[slot + 1] = null;
+        }
+        starts[slot] = value;
+    }
+}

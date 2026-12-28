@@ -1,0 +1,115 @@
+package com.bingbaihanji.bdec.dex;
+
+import com.bingbaihanji.bdec.dex.DexFrontend.Assessment;
+import com.bingbaihanji.bdec.dex.DexFrontend.ClassPreview;
+import com.bingbaihanji.bdec.dex.DexFrontend.Status;
+
+import java.lang.constant.MethodTypeDesc;
+import java.lang.reflect.Modifier;
+import java.nio.BufferUnderflowException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.function.Function;
+
+/** 请求内的类声明快照. 按需读取各方法, 不缓存原始字节或已释放的工作区. */
+record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Function<Method, DexCode> reader) {
+    record Field(String name, String descriptor, int flags) {}
+    record Method(String key, int flags, int offset, MethodTypeDesc proto) {}
+
+    static Assessment assess(List<byte[]> files, String owner) {
+        if (files == null || files.isEmpty() || files.size() > 64 || owner == null || owner.length() > 512
+                || !DexTypes.validOwner(owner) || !owner.chars().allMatch(c -> c >= 32 && c < 127)) {
+            return reject(Status.INVALID_INPUT);
+        }
+        if (owner.contains("$")) {
+            return reject(Status.UNSUPPORTED_CLASS);
+        }
+        DexCodeReader.Definition found = null;
+        try {
+            for (var bytes : files) {
+                if (Thread.currentThread().isInterrupted()) {
+                    return reject(Status.CANCELLED);
+                }
+                var definition = DexCodeReader.locate(bytes, owner);
+                if (definition.isPresent()) {
+                    if (found != null) {
+                        return reject(Status.DUPLICATE);
+                    }
+                    found = definition.get();
+                }
+            }
+        } catch (IllegalArgumentException | IndexOutOfBoundsException | BufferUnderflowException invalid) {
+            return reject(Status.INVALID_INPUT);
+        }
+        if (found == null) {
+            return reject(Status.NOT_FOUND);
+        }
+        try {
+            return found.layout().assemble(owner);
+        } catch (IllegalArgumentException | IndexOutOfBoundsException | BufferUnderflowException invalid) {
+            return reject(Status.UNSUPPORTED_CLASS);
+        }
+    }
+
+    private static Assessment reject(Status status) {
+        return new Assessment(status, Optional.empty(), List.of());
+    }
+
+    // 方法片段先独立验证, 然后统一平移行号. 所有方法完整才发布, 不混拼另一条转换链的行号.
+    private Assessment assemble(String owner) {
+        int split = owner.lastIndexOf('/');
+        var text = new StringBuilder();
+        if (split >= 0) {
+            text.append("package ").append(owner.substring(0, split).replace('/', '.')).append(";\n\n");
+        }
+        modifiers(text, flags);
+        text.append("class ").append(owner.substring(split + 1)).append(" {\n");
+        for (var field : fields) {
+            modifiers(text.append("    "), field.flags);
+            text.append(DexTypedMethod.type(field.descriptor)).append(' ').append(field.name).append(";\n");
+        }
+        int count = (int) text.toString().lines().count();
+        var rows = new HashMap<String, Map<Integer, Integer>>();
+        var structural = new HashMap<String, Set<Integer>>();
+        var rejected = new ArrayList<String>();
+        for (var method : methods) {
+            if (Thread.currentThread().isInterrupted()) {
+                return reject(Status.CANCELLED);
+            }
+            var result = DexFrontend.decodeMethod(reader.apply(method), owner, method.key);
+            if (result.isEmpty()) {
+                rejected.add(method.key);
+                continue;
+            }
+            var fragment = result.get();
+            int base = ++count;
+            var body = fragment.source().lines().toList();
+            if (text.length() + fragment.source().length() + 4L * body.size() > 1_048_576
+                    || fragment.lines().isEmpty() || fragment.lines().values().stream().anyMatch(n -> n < 1 || n > body.size())) {
+                return reject(Status.UNSUPPORTED_CLASS);
+            }
+            text.append('\n');
+            body.forEach(line -> text.append("    ").append(line).append('\n'));
+            count += body.size();
+            var shifted = new HashMap<Integer, Integer>();
+            fragment.lines().forEach((pc, line) -> shifted.put(pc, base + line));
+            rows.put(method.key, shifted);
+            structural.put(method.key, fragment.structural());
+        }
+        if (!rejected.isEmpty()) {
+            return new Assessment(Status.UNSUPPORTED_METHOD, Optional.empty(), rejected);
+        }
+        var candidate = new ClassPreview(text.append("}\n").toString(), rows, structural);
+        return new Assessment(Status.CANDIDATE, Optional.of(candidate), List.of());
+    }
+
+    private static void modifiers(StringBuilder text, int flags) {
+        if (flags != 0) {
+            text.append(Modifier.toString(flags)).append(' ');
+        }
+    }
+}

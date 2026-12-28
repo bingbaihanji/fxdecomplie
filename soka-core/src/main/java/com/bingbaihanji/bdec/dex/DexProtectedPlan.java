@@ -13,6 +13,9 @@ final class DexProtectedPlan {
     final DexProtectedValues values;
     final List<DexCatchArms.Arm> arms;
     final DexCleanupRegion cleanup;
+    final List<DexCleanupRegion> monitors;
+    final DexFinallyStack stack;
+    final DexResourceStack resources;
     final List<DexFrontend.Protection> protections;
     // 无外层 catch 时从入口直接生成正常路径.
     final int start;
@@ -33,12 +36,36 @@ final class DexProtectedPlan {
                 indexes.get(h.end()), indexes.get(h.target()), h.type())).toList();
         values = new DexProtectedValues(code, graph, owner);
         arms = DexCatchArms.read(code, graph, values);
-        cleanup = DexCleanupRegion.read(code, graph, values).orElse(null);
         start = code.handlers().stream().filter(h -> h.type() != null).mapToInt(DexCode.Handler::start).min().orElse(0);
+        var normal = reachable(0);
+        boolean suppressed = nodes.keySet().stream().map(values::call).anyMatch(c -> c != null
+                && c.method().owner().equals("java/lang/Throwable") && c.method().name().equals("addSuppressed"));
+        resources = suppressed ? DexResourceStack.read(this, graph) : null;
+        if (resources != null) {
+            require(code.handlers().stream().allMatch(h -> h.type() == null));
+            monitors = List.of();
+            stack = null;
+            cleanup = null;
+            sharedReturn = -1;
+            return;
+        }
+        long enters = graph.nodes().stream().filter(n -> op(n.pc()) == 0x1d).count();
+        long targets = code.handlers().stream().filter(h -> h.type() == null).map(DexCode.Handler::target).distinct().count();
+        long returns = normal.stream().filter(pc -> op(pc) == 0x0f).count();
+        if (arms.isEmpty() && (enters > 1 || targets > 1 || enters == 0 && targets == 1 && returns > 1)) {
+            require(code.handlers().stream().allMatch(h -> h.type() == null));
+            monitors = enters > 0 ? DexNestedMonitors.read(code, graph, values) : List.of();
+            stack = enters == 0 ? DexFinallyStack.read(this, graph, normal) : null;
+            cleanup = null;
+            sharedReturn = -1;
+            return;
+        }
+        monitors = List.of();
+        stack = null;
+        cleanup = DexCleanupRegion.read(code, graph, values).orElse(null);
         if (cleanup != null) {
             require(cleanup.start() >= start);
         }
-        var normal = reachable(0);
         sharedReturn = verifyArms(code, graph, normal);
         validateDispatch(graph, normal);
     }

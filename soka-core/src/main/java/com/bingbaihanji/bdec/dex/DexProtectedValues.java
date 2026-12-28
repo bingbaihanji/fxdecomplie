@@ -247,6 +247,8 @@ final class DexProtectedValues {
         require(constructor || DexInvokeDecoder.validTarget(method, owner, isStatic, op == 0x70 || op == 0x76));
         var proto = MethodTypeDesc.ofDescriptor(method.descriptor());
         require(method.descriptor().endsWith(")V") || method.descriptor().endsWith(")I"));
+        boolean suppressed = method.owner().equals("java/lang/Throwable") && method.name().equals("addSuppressed")
+                && method.descriptor().equals("(Ljava/lang/Throwable;)V") && (op == 0x6e || op == 0x74);
         boolean range = op >= 0x74;
         int count = range ? a : a >>> 4;
         require(count == proto.parameterCount() + (isStatic ? 0 : 1));
@@ -260,14 +262,17 @@ final class DexProtectedValues {
                     var pair = constructors.get(pc);
                     require(ssa.sources(pc, slot).equals(java.util.Set.of(pair.allocation())));
                 } else {
-                    require(read(pc, slot).type.equals("L" + method.owner() + ";"));
+                    require(read(pc, slot).type.equals(suppressed ? "exception" : "L" + method.owner() + ";"));
                     receiver = reference(pc, slot);
                 }
                 continue;
             }
             String type = proto.parameterType(isStatic ? i : i - 1).descriptorString();
             var value = read(pc, slot);
-            if (type.equals("Z")) {
+            if (suppressed) {
+                require(value.type.equals("exception"));
+                args.add(reference(pc, slot));
+            } else if (type.equals("Z")) {
                 require(value.bit);
                 args.add(integer(pc, slot) + " != 0");
             } else {

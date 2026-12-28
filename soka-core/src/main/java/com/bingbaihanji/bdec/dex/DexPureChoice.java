@@ -1,0 +1,108 @@
+package com.bingbaihanji.bdec.dex;
+
+import com.bingbaihanji.bdec.model.BinaryOperator;
+
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+
+import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+
+/** 不含可抛动作的条件返回. 两臂分别解释, 只接受输入复制和由结果类型约束的常量. */
+final class DexPureChoice {
+    private DexPureChoice() {
+        throw new AssertionError();
+    }
+
+    static DexFrontend.Preview emit(DexCode code, DexTypedRegisters slots, String result, String header) {
+        short[] words = code.units();
+        var lines = new HashMap<Integer, Integer>();
+        String expression;
+        if ((words[0] & 255) == 0xdf) {
+            // xor-int/lit8 仅在已证明源为 boolean 且立即数为 1 时等价于逻辑非.
+            require(words.length == 3 && result.equals("Z") && words[1] >>> 8 == 1);
+            require((words[2] & 255) == 0x0f && (words[2] & 0xff00) == (words[0] & 0xff00));
+            require(Short.toUnsignedInt(words[0]) >>> 8 < code.registers());
+            expression = "!" + slots.read(words[1] & 255, result);
+            lines.put(0, 2);
+            lines.put(2, 2);
+        } else {
+            var graph = DexExceptionGraph.read(code);
+            var nodes = new HashMap<Integer, DexExceptionGraph.Node>();
+            for (var node : graph.nodes()) {
+                nodes.put(node.pc(), node);
+            }
+            var test = DexCondition.read(words, 0, code.registers()).orElseThrow(IllegalArgumentException::new);
+            lines.put(0, 2);
+            String yes = arm(2, slots.copy(), result, words, nodes, lines);
+            String no = arm(test.target(), slots.copy(), result, words, nodes, lines);
+            require(nodes.keySet().equals(lines.keySet()));
+            boolean invert = yes.equals("false") && no.equals("true");
+            String predicate = predicate(slots, test, !invert);
+            expression = invert || yes.equals("true") && no.equals("false") ? predicate
+                    : predicate + " ? " + yes + " : " + no;
+        }
+        var structural = new HashSet<>(lines.keySet());
+        structural.remove(0);
+        return new DexFrontend.Preview(header + "    return " + expression + ";\n}\n", lines, structural, List.of());
+    }
+
+    // 只允许严格前向单后继. 可共享尾部, 不得有未消费的代码或其他副作用.
+    private static String arm(int pc, DexTypedRegisters slots, String result, short[] words,
+                              Map<Integer, DexExceptionGraph.Node> nodes, Map<Integer, Integer> lines) {
+        while (true) {
+            var node = nodes.get(pc);
+            int op = words[pc] & 255;
+            int a = Short.toUnsignedInt(words[pc]) >>> 8;
+            lines.put(pc, 2);
+            if (op >= 0x0f && op <= 0x11) {
+                int expected = switch (result.charAt(0)) {
+                    case 'J', 'D' -> 0x10;
+                    case 'L', '[' -> 0x11;
+                    default -> 0x0f;
+                };
+                require(expected == op);
+                return slots.read(a, result);
+            }
+            if (op >= 1 && op <= 9) {
+                slots.move(words, pc);
+            } else if (op == 0x12) {
+                int value = words[pc] >> 12;
+                require(result.equals("I") || result.equals("Z") && (value == 0 || value == 1));
+                slots.put(a & 15, result, result.equals("I") ? Integer.toString(value) : Boolean.toString(value != 0));
+            } else {
+                require(op >= 0x28 && op <= 0x2a);
+            }
+            require(node.next().size() == 1 && node.next().getFirst() > pc);
+            pc = node.next().getFirst();
+        }
+    }
+
+    // 浮点有 NaN, 不套用整数比较取反规则. 引用只与 null 或同型引用判等.
+    private static String predicate(DexTypedRegisters slots, DexCondition test, boolean inverse) {
+        String type = slots.descriptor(test.left());
+        String left = slots.read(test.left(), type);
+        var op = test.operator();
+        boolean reference = type.startsWith("L") || type.startsWith("[");
+        if (reference || type.equals("Z")) {
+            require(op == BinaryOperator.EQ || op == BinaryOperator.NE);
+            if (!reference && test.right() < 0) {
+                return (op == BinaryOperator.EQ) != inverse ? "!" + left : left;
+            }
+        } else {
+            require("IBSC".contains(type));
+        }
+        String right = test.right() < 0 ? (reference ? "null" : "0") : slots.read(test.right(), type);
+        String symbol = switch (op) {
+            case EQ -> inverse ? "!=" : "==";
+            case NE -> inverse ? "==" : "!=";
+            case LT -> inverse ? ">=" : "<";
+            case GE -> inverse ? "<" : ">=";
+            case LE -> inverse ? ">" : "<=";
+            case GT -> inverse ? "<=" : ">";
+            default -> throw new IllegalArgumentException();
+        };
+        return left + " " + symbol + " " + right;
+    }
+}

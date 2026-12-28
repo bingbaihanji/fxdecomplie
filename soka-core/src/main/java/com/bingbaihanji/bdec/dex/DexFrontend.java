@@ -44,36 +44,63 @@ public final class DexFrontend {
         }
     }
 
-    /** 按内部名和完整方法签名解码. 只支持整数参数和整数返回的可验证控制流方法, 不支持时拒绝整个方法. */
+    /** 按内部名和完整原型解码. 一般整数控制流和精确类型直线方法独立验证, 不互相猜测. */
     public static Optional<Preview> decompile(byte[] dex, String owner, String key) {
-        if (key == null || key.length() > 65535 || !key.endsWith(")I") || Thread.currentThread().isInterrupted()) {
+        if (key == null || key.length() > 4096 || Thread.currentThread().isInterrupted()) {
             return Optional.empty();
         }
+        return DexCodeReader.read(dex, owner, key).flatMap(code -> decodeMethod(code, owner, key));
+    }
+
+    static Optional<Preview> decodeMethod(DexCode code, String owner, String key) {
         int split = key.indexOf('(');
-        if (split <= 0 || split >= key.length() - 2 || key.length() - split - 3 > 255) {
-            return Optional.empty();
-        }
         String name = key.substring(0, split);
-        String params = key.substring(split + 1, key.length() - 2);
-        if (!DexTypes.validName(name)
-                || !params.chars().allMatch(c -> c == 'I')) {
+        int flags = code.accessFlags();
+        int supported = AccessFlags.ACC_PUBLIC | AccessFlags.ACC_PROTECTED | AccessFlags.ACC_PRIVATE
+                | AccessFlags.ACC_STATIC | AccessFlags.ACC_FINAL;
+        boolean initializer = name.equals("<init>") || name.equals("<clinit>");
+        if ((!initializer && (flags & ~supported) != 0) || Integer.bitCount(flags & 7) > 1 || code.inputs() > 255) {
             return Optional.empty();
         }
-        return DexCodeReader.read(dex, owner, key).flatMap(code -> {
-            int flags = code.accessFlags();
-            // 拒绝无法逐项表达的 DEX 修饰符, 特别是 declared-synchronized.
-            int supported = AccessFlags.ACC_PUBLIC | AccessFlags.ACC_PROTECTED | AccessFlags.ACC_PRIVATE
-                    | AccessFlags.ACC_STATIC | AccessFlags.ACC_FINAL;
-            if ((flags & ~supported) != 0 || Integer.bitCount(flags & 7) > 1 || code.inputs() > 255) {
-                return Optional.empty();
-            }
-            String[] names = new String[params.length()];
-            Arrays.setAll(names, i -> "p" + i);
-            if (!code.handlers().isEmpty() || !code.types().isEmpty()) {
-                return DexProtectedEmitter.emit(code, owner, name, names);
-            }
-            return DexRegisterIr.decode(code, names, owner).flatMap(program -> emit(flags, name, names, program));
-        });
+        String descriptor = key.substring(split);
+        if (!descriptor.matches("\\(I*\\)I")) {
+            return DexTypedMethod.emit(code, owner, name, descriptor);
+        }
+        String params = key.substring(split + 1, key.length() - 2);
+        String[] names = new String[params.length()];
+        Arrays.setAll(names, i -> "p" + i);
+        if (!code.handlers().isEmpty() || !code.types().isEmpty()) {
+            return DexProtectedEmitter.emit(code, owner, name, names);
+        }
+        return DexRegisterIr.decode(code, names, owner).flatMap(program -> emit(flags, name, names, program));
+    }
+
+    /** 整类候选, 方法签名隔离同一 code-unit 地址. 行号从 1 开始. */
+    public record ClassPreview(String source, Map<String, Map<Integer, Integer>> lines,
+                               Map<String, Set<Integer>> structural) {
+        public ClassPreview {
+            var rows = new HashMap<String, Map<Integer, Integer>>();
+            lines.forEach((key, value) -> rows.put(key, Map.copyOf(value)));
+            var inferred = new HashMap<String, Set<Integer>>();
+            structural.forEach((key, value) -> inferred.put(key, Set.copyOf(value)));
+            lines = Map.copyOf(rows);
+            structural = Map.copyOf(inferred);
+        }
+    }
+
+    /** 候选不是整类接管许可. 仍需宿主对照独立解码器及复编结果. */
+    public enum Status { CANDIDATE, NOT_FOUND, DUPLICATE, INVALID_INPUT, UNSUPPORTED_CLASS, UNSUPPORTED_METHOD, CANCELLED }
+
+    /** 不包含原始输入和中间模型, 失败时不发布部分源码. */
+    public record Assessment(Status status, Optional<ClassPreview> preview, List<String> unsupported) {
+        public Assessment {
+            unsupported = List.copyOf(unsupported);
+        }
+    }
+
+    /** 每次只使用调用方指定的 DEX 集合, 不跨工作区缓存或解析同名类. */
+    public static Assessment assessClass(List<byte[]> dexFiles, String owner) {
+        return DexClassLayout.assess(dexFiles, owner);
     }
 
     // 精确映射只来自有来源的原始指令, 合成分支赋值不计入.
