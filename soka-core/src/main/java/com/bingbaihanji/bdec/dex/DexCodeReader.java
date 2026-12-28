@@ -403,13 +403,24 @@ final class DexCodeReader {
         return findMethod(entry, name, MethodTypeDesc.ofDescriptor(descriptor)).orElseThrow(IllegalArgumentException::new);
     }
 
+    // 仅接纳没有额外声明元数据的直接接口. 泛型, 注解和继承都需要更完整的覆盖关系证明.
+    DexHierarchy.Node plainInterface(int entry) {
+        require(dex.getInt(entry + 12) == 0 && dex.getInt(entry + 20) == 0 && dex.getInt(entry + 28) == 0);
+        var node = metadata(entry).node();
+        require((node.flags() & ~AccessFlags.ACC_PUBLIC) == (AccessFlags.ACC_INTERFACE | AccessFlags.ACC_ABSTRACT)
+                && "java/lang/Object".equals(node.parent()) && node.fields().isEmpty());
+        return node;
+    }
+
     // 严格类模式: 依赖尚未完整表达的元数据时不构造残缺类壳. 只扫描一次声明表.
     private DexClassLayout layout(int entry) {
         int flags = dex.getInt(entry + 4);
         require((flags & ~(AccessFlags.ACC_PUBLIC | AccessFlags.ACC_FINAL)) == 0);
         require(typeMatches(dex.getInt(entry + 8), "Ljava/lang/Object;"));
-        // static_values 先于 <clinit> 生效. 不把编码初值移到静态块之后.
-        require(dex.getInt(entry + 12) == 0);
+        // 先保留唯一接口的实际声明名, 待组装时在完整工作区验证契约.
+        int interfaces = dex.getInt(entry + 12);
+        require(interfaces == 0 || parameterCount(interfaces) == 1);
+        String contract = interfaces == 0 ? "" : classOwner(dex.getChar(interfaces + 4));
         int owner = dex.getInt(entry);
         int offset = dex.getInt(entry + 24);
         checkData(offset, 4);
@@ -461,7 +472,7 @@ final class DexCodeReader {
                     MethodTypeDesc.ofDescriptor(descriptor), metadata == null ? Annotations.EMPTY : metadata));
         }
         require(constructor && annotations.isEmpty());
-        return new DexClassLayout(flags, List.copyOf(members), List.copyOf(pending),
+        return new DexClassLayout(flags, contract, List.copyOf(members), List.copyOf(pending),
                 method -> readCode(method.offset(), method.flags(), method.proto(), declared, entry, declarations,
                         method.annotations()));
     }

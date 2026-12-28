@@ -88,8 +88,9 @@ final class DexTypedSsa {
         }
         require(slot == code.registers());
         short[] words = code.units();
+        int iterator = signature == null ? -1 : DexAnonymous.iteratorResult(code, graph, signature, owner);
         for (var node : graph.nodes()) {
-            if (signature != null) {
+            if (signature != null && iterator < 0) {
                 // 对象调用和转换在到达定义构造后另行核对源码类型.
                 int op = words[node.pc()] & 255;
                 require(op >= 7 && op <= 9 || op == 0x11 || op == 0x12 || op >= 0x28 && op <= 0x2a
@@ -123,7 +124,8 @@ final class DexTypedSsa {
             }
         }
         progress.stage = DexDiagnostic.Reason.GENERIC_FLOW;
-        sourceTypes = signature == null ? Map.of() : DexGenericFlow.resolve(signature, graph, reaching, words,
+        sourceTypes = iterator >= 0 ? Map.of(iterator, signature.result())
+                : signature == null ? Map.of() : DexGenericFlow.resolve(signature, graph, reaching, words,
                 parameters, calls, moves, types, bindings, code.fields());
     }
 
@@ -465,6 +467,12 @@ final class DexTypedSsa {
         require(!descriptors.isEmpty());
         return descriptors.size() == 1 ? descriptors.iterator().next()
                 : workspace.joinReferences(descriptors, "Ljava/lang/Object;", owner);
+    }
+
+    // 受检异常只使用保护范围内真实虚调用的声明, 不从处理器反推异常类型.
+    boolean declaresCatch(int pc, String exception) {
+        var call = calls.get(pc);
+        return call != null && call.receiver() >= 0 && workspace.declaresCatch(call.method(), owner, exception);
     }
 
     // 回边转存和异常调用均按实际来源验证, 不用向下强转修补不相容的类型.

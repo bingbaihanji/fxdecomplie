@@ -17,7 +17,8 @@ import java.util.Set;
 import java.util.function.Function;
 
 /** 请求内的类声明快照. 按需读取各方法, 不缓存原始字节或已释放的工作区. */
-record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Function<Method, DexCode> reader) {
+record DexClassLayout(int flags, String contract, List<Field> fields, List<Method> methods,
+                      Function<Method, DexCode> reader) {
     /** 非默认的编码值禁止再作为空白 final 写入, 默认占位则由实际写指令决定. */
     record Field(String name, String descriptor, int flags, String sourceType, String literal, boolean initialized) {}
     record Method(String key, int flags, int offset, MethodTypeDesc proto, DexCodeReader.Annotations annotations) {}
@@ -71,6 +72,34 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
         return new Assessment(status, Optional.empty(), List.of());
     }
 
+    // 不凭同名方法猜测接口. 逐个验证返回值, 参数, 可见性与异常声明, 不省略未实现的契约.
+    private boolean implementsContract(String owner, DexWorkspace workspace) {
+        if (contract.contains("$") || contract.equals(owner)) {
+            return false;
+        }
+        workspace.verifyPackageRoot(contract, owner);
+        var def = workspace.definition(contract).orElseThrow(IllegalArgumentException::new);
+        var node = def.reader().plainInterface(def.entry());
+        if (!DexHierarchy.visibleType(contract, owner, node.flags()) || node.methods().size() > methods.size()) {
+            return false;
+        }
+        var implementations = new HashSet<String>();
+        for (var method : methods) {
+            if (Modifier.isPublic(method.flags) && !Modifier.isStatic(method.flags)
+                    && method.annotations.signature().isEmpty() && method.annotations.exceptions().isEmpty()) {
+                implementations.add(method.key);
+            }
+        }
+        for (var declaration : node.methods()) {
+            if (declaration.accessFlags() != (Modifier.PUBLIC | Modifier.ABSTRACT)
+                    || !DexTypes.validName(declaration.name())
+                    || !implementations.remove(declaration.name() + declaration.descriptor())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // 方法片段先独立验证, 然后统一平移行号. 所有方法完整才发布, 不混拼另一条转换链的行号.
     private Assessment assemble(String owner, DexWorkspace workspace) {
         int split = owner.lastIndexOf('/');
@@ -79,7 +108,14 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
             text.append("package ").append(owner.substring(0, split).replace('/', '.')).append(";\n\n");
         }
         modifiers(text, flags);
-        text.append("class ").append(owner.substring(split + 1)).append(" {\n");
+        text.append("class ").append(owner.substring(split + 1));
+        if (!contract.isEmpty()) {
+            if (!implementsContract(owner, workspace)) {
+                return reject(Status.UNSUPPORTED_CLASS);
+            }
+            text.append(" implements ").append(contract.replace('/', '.'));
+        }
+        text.append(" {\n");
         var pendingFinals = new HashSet<String>();
         for (var field : fields) {
             if (Modifier.isStatic(field.flags) && Modifier.isFinal(field.flags) && !field.initialized) {

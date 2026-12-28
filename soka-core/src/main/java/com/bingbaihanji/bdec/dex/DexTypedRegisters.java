@@ -90,10 +90,21 @@ final class DexTypedRegisters {
     // 描述符必须完全一致, 不进行数值转换或引用类型推断.
     String read(int slot, String descriptor) {
         Value value = valueAt(slot);
-        if (!value.descriptor().equals(descriptor)) {
+        if (!value.descriptor().equals(descriptor) || value.expression().isEmpty()) {
             throw new IllegalArgumentException("寄存器类型不匹配: v" + slot);
         }
         return value.expression();
+    }
+
+    // 无法命名的外围匿名实例只能用于沿捕获链取值, 不可作为普通 Java 表达式逸出.
+    void putEnclosing(int slot, String descriptor) {
+        write(slot, new Value(descriptor, "", 1, "", false, null));
+    }
+
+    // 校验实际接收者而非仅按字段名跨层解析.
+    boolean enclosing(int slot, String descriptor) {
+        Value value = valueAt(slot);
+        return value.descriptor().equals(descriptor) && value.expression().isEmpty();
     }
 
     // 解码 move, move-wide 和 move-object, 返回占用的 16 位指令单元数.

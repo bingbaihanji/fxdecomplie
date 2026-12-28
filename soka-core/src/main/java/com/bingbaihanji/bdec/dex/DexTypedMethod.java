@@ -180,6 +180,10 @@ final class DexTypedMethod {
             if (cyclic) {
                 var first = code.handlers().getFirst();
                 if (first.type() == null && result.equals("V")) {
+                    if (code.handlers().size() == 1) {
+                        return new DexLoopRegions(code, ssa, this, result, text.toString(), roots, ssa.loopInputs())
+                                .emitMonitorLoop(slots);
+                    }
                     var plan = DexMonitorFinally.analyze(code, ssa);
                     return new DexLoopRegions(code, ssa, this, result, text.toString(), roots, ssa.loopInputs())
                             .emitMonitor(slots, plan);
@@ -436,10 +440,18 @@ final class DexTypedMethod {
         String receiver;
         if (field == null) {
             var ref = code.fieldRefs().get(index);
-            if (!constructor && op == 0x54 && ref != null && ref.owner().equals(owner)
-                    && ref.name().matches("this\\$[0-9]+")) {
-                require(slots.read(word >>> 12, "L" + owner + ";").equals("this"));
-                slots.put(word >>> 8 & 15, ref.descriptor(), workspace.outerReceiver(ref));
+            if (!constructor && ref != null && op == 0x54 && (workspace.captured(ref) != null
+                    || ref.owner().equals(owner) && ref.name().matches("this\\$[0-9]+"))) {
+                require(ref.descriptor().startsWith("L") || ref.descriptor().startsWith("["));
+                String receiverType = "L" + ref.owner() + ";";
+                require(ref.owner().equals(owner) ? slots.read(word >>> 12, receiverType).equals("this")
+                        : slots.enclosing(word >>> 12, receiverType));
+                String capture = workspace.captured(ref);
+                if ("".equals(capture)) {
+                    slots.putEnclosing(word >>> 8 & 15, ref.descriptor());
+                } else {
+                    slots.put(word >>> 8 & 15, ref.descriptor(), capture != null ? capture : workspace.outerReceiver(ref));
+                }
                 structural.add(pc);
                 return;
             }
@@ -486,6 +498,19 @@ final class DexTypedMethod {
         int slot = Short.toUnsignedInt(words[pc]) >>> 8;
         String target = code.types().get(Short.toUnsignedInt(words[pc + 1]));
         int invoke = pc + 2;
+        // D8 可在分配后才读取外层 final 捕获. 仅沿已绑定的 this 读取, 不移动普通字段访问.
+        if (workspace.inCallback() && DexWorkspace.anonymousCandidate(target, owner)) {
+            while (invoke + 2 <= end && (words[invoke] & 255) == 0x54) {
+                int word = Short.toUnsignedInt(words[invoke]);
+                var ref = code.fieldRefs().get(Short.toUnsignedInt(words[invoke + 1]));
+                require(ref != null && workspace.captured(ref) != null && (word >>> 8 & 15) != slot
+                        && word >>> 12 != slot);
+                lines.put(invoke, line);
+                field(invoke, 0x54);
+                invoke += 2;
+            }
+        }
+        int capturedEnd = invoke;
         // 只折叠无副作用的数值定义, 不把求值移到分配之前. 宽值的高位也不能覆盖未初始化对象.
         while (invoke < end) {
             int op = words[invoke] & 255;
@@ -515,6 +540,14 @@ final class DexTypedMethod {
             structural.add(invoke);
             invoke += 2;
         }
+        // 只有具名对象能直接保留 new 的求值语义, 匿名体和桥接参数另有作用域.
+        DexConstructorArgument chain = null;
+        if (invoke < end && (DexNumeric.width(words[invoke] & 255) != 0
+                || DexEffects.of(words[invoke] & 255) == DexEffects.INVOKE_STATIC)) {
+            require(!DexWorkspace.anonymousCandidate(target, owner));
+            chain = DexConstructorArgument.read(code, ssa, workspace, owner, slots, invoke, end, slot);
+            invoke = chain.init();
+        }
         require(invoke + 3 <= end);
         int word = Short.toUnsignedInt(words[invoke]);
         var call = ssa.call(invoke);
@@ -523,6 +556,18 @@ final class DexTypedMethod {
                 && method.owner().equals(target) && method.name().equals("<init>"));
         require(call.receiver() == slot && call.result().equals("V"));
         boolean bridge = DexConstructorBridge.hasMarker(method.descriptor());
+        if (chain != null) {
+            require(!bridge && chain.consumedOnceBy(call));
+            int argumentLine = chain.callPc() < 0 ? line : line + 1;
+            for (int arithmetic : chain.arithmetic()) {
+                structural.add(arithmetic);
+                lines.put(arithmetic, argumentLine);
+            }
+            if (chain.callPc() >= 0) {
+                lines.put(chain.callPc(), argumentLine);
+                lines.put(chain.callPc() + 3, argumentLine);
+            }
+        }
         if (bridge) {
             require(call.arguments().getLast().slot() != slot);
             ssa.verifyNullMarker(invoke, call.arguments().getLast().slot(), words);
@@ -533,14 +578,31 @@ final class DexTypedMethod {
         for (int i = 0; i < count; i++) {
             var arg = call.arguments().get(i);
             require(slot < arg.slot() || slot >= arg.slot() + DexTypedRegisters.width(arg.type()));
-            args.add(workspace.argument(slots, arg.slot(), arg.type()));
+            String value = workspace.argument(slots, arg.slot(), arg.type());
+            // 宿主只允许调用和紧邻的结果共享精确行. 构造调用仍锚定 new 所在行.
+            if (chain != null && chain.callPc() >= 0 && arg.slot() == chain.slot()) {
+                value = "\n        " + value;
+            }
+            args.add(value);
+        }
+        if (chain != null) {
+            slots.invalidate(chain.slot());
         }
         structural.add(pc);
         lines.put(invoke, line);
-        if (target.contains("$") && workspace.allocationType(target, owner).equals("Ljava/lang/Runnable;")) {
-            require(args.size() == 1);
-            String action = workspace.action(method, owner, methodKey, call.arguments().getFirst().type(), args.getFirst());
-            bind(pc, slot, "Ljava/lang/Runnable;", action);
+        if (DexWorkspace.anonymousCandidate(target, owner)) {
+            String contract = workspace.allocationType(target, owner);
+            if (contract.equals("Ljava/lang/Runnable;") && args.size() == 1 && !workspace.inCallback()) {
+                String action = workspace.action(method, owner, methodKey, call.arguments().getFirst().type(), args.getFirst());
+                bind(pc, slot, contract, action);
+            } else {
+                require(!bridge && invoke == capturedEnd);
+                var action = DexAnonymous.render(workspace, owner, methodKey, call, args, pc, ssa.sourceType(pc));
+                action.declarations().forEach(this::statement);
+                lines.put(pc, line);
+                lines.put(invoke, line);
+                bind(pc, slot, contract, action.expression());
+            }
         } else {
             if (!bridge) {
                 workspace.verifyConstructor(method, owner);

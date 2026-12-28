@@ -43,7 +43,7 @@ final class DexTypedTry {
             nodes.put(node.pc(), node);
         }
         require(nodes.values().stream().anyMatch(node -> !node.handlers().isEmpty()));
-        if (handlers.size() == 1 && first.type() == null) {
+        if (handlers.size() <= 2 && first.type() == null) {
             return;
         }
         require(handlers.size() <= 16 && handlers.stream().allMatch(h -> h.type() != null && h.target() >= h.end()));
@@ -88,7 +88,11 @@ final class DexTypedTry {
     DexFrontend.Preview emit(DexTypedRegisters slots) {
         var region = handlers.getFirst();
         if (region.type() == null) {
-            return synchronizedReturn(slots, region);
+            return handlers.size() == 2 ? splitMonitor(slots, region) : synchronizedReturn(slots, region);
+        }
+        if (handlers.size() == 1 && result.equals("V") && words[words.length - 1] == 0x0e
+                && !region.type().equals("java/lang/InterruptedException") && joinedRange(region)) {
+            return joinedVoid(region, slots);
         }
         append(0, region.start(), slots, false, 0);
         if (multipleRanges()) {
@@ -154,6 +158,162 @@ final class DexTypedTry {
             }
             append(join, words.length, shared, true, 0);
         }
+        return finish();
+    }
+
+    // 直线保护区和处理器共享后续代码. D8 也可能让两个出口直接共用 return.
+    private boolean joinedRange(DexCode.Handler region) {
+        int end = region.end();
+        if (end >= words.length || !nodes.containsKey(end)) {
+            return false;
+        }
+        boolean skip = op(end) >= 0x28 && op(end) <= 0x2a;
+        if (!(skip || words[end] == 0x0e) || !skip && region.target() != end && region.target() != end + 1) {
+            return false;
+        }
+        return nodes.values().stream().filter(n -> n.pc() >= region.start() && n.pc() < end)
+                .allMatch(n -> n.next().equals(List.of(n.pc() + n.width())));
+    }
+
+    // 不把任务提交后的后续调用移入 try. catch 只看得到在所有抛出点均未覆盖的入口值.
+    private DexFrontend.Preview joinedVoid(DexCode.Handler region, DexTypedRegisters slots) {
+        int end = region.end();
+        int handler = region.target();
+        int last = words.length - 1;
+        if (!region.type().contains("$") && nodes.values().stream().anyMatch(n -> n.pc() >= region.start()
+                && n.pc() < end && (op(n.pc()) == 0x6e || op(n.pc()) == 0x74)
+                && ssa.declaresCatch(n.pc(), region.type()))) {
+            require(DexTypes.validOwner(region.type()));
+        } else {
+            checkTyped(region);
+        }
+        guards(0, region.start(), slots, words.length - 1);
+        var exceptional = slots.copy();
+        var after = slots.copy();
+        // 即使 new 和构造被折叠, 也不能让处理器读取尚未初始化的对象.
+        ssa.overwritten(region.start(), end).stream().forEach(exceptional::invalidate);
+        write("    try {");
+        append(region.start(), end, slots, false, 1);
+        if (end == last) {
+            require(handler == last);
+            join = last;
+        } else if (words[end] == 0x0e) {
+            mark(end, false);
+            write("        return;");
+            join = last;
+        } else {
+            require(handler == end + nodes.get(end).width());
+            join = nodes.get(end).next().getFirst();
+            require(join >= handler && join <= last);
+            mark(end, true);
+        }
+        if (handler < join && op(handler) == 0x0d) {
+            mark(handler, true);
+            exceptional.put(Short.toUnsignedInt(words[handler]) >>> 8, "L" + region.type() + ";", "caught");
+            handler++;
+        }
+        write("    } catch (" + DexTypes.sourceName(region.type()) + " caught) {");
+        append(handler, join, exceptional, false, 1);
+        write("    }");
+        after.retain(slots);
+        after.retain(exceptional);
+        guards(join, last, after, last);
+        append(last, words.length, after, true, 0);
+        return finish();
+    }
+
+    // 只把直接通往空返回的条件转为卫语句, 其他分支不能被当作直线代码吞掉.
+    private void guards(int start, int end, DexTypedRegisters slots, int returnStart) {
+        int last = words.length - 1;
+        int from = start;
+        for (int pc = start; pc < end;) {
+            var node = nodes.get(pc);
+            require(node != null);
+            int next = pc + node.width();
+            if (!DexCondition.supports(op(pc))) {
+                pc = next;
+                continue;
+            }
+            append(from, pc, slots, false, 0);
+            var test = DexCondition.read(words, pc, code.registers()).orElseThrow(IllegalArgumentException::new);
+            boolean inverse = test.target() != last && test.target() != returnStart;
+            mark(pc, false);
+            write("    if (" + DexPureChoice.predicate(slots, test, inverse) + ") {");
+            if (inverse) {
+                require(next < end && test.target() <= end);
+                while (next < test.target() && op(next) >= 1 && op(next) <= 9) {
+                    mark(next, true);
+                    next += nodes.get(next).width();
+                }
+                require(next < end && test.target() == next + nodes.get(next).width());
+                require(words[next] == 0x0e || op(next) >= 0x28 && op(next) <= 0x2a
+                        && nodes.get(next).next().getFirst() == last);
+                mark(next, words[next] != 0x0e);
+                next = test.target();
+            }
+            write("        return;");
+            write("    }");
+            from = pc = next;
+        }
+        append(from, end, slots, false, 0);
+    }
+
+    // 分离的异常释放区不属于锁后正文. 只将锁内定义且锁外仍活跃的值提升到外层作用域.
+    private DexFrontend.Preview splitMonitor(DexTypedRegisters slots, DexCode.Handler region) {
+        int enter = region.start() - 1;
+        int exit = region.end() - 1;
+        int handler = region.target();
+        var cleanup = handlers.getLast();
+        int release = cleanup.start();
+        int tail = cleanup.end() + 1;
+        require(result.equals("V") && enter >= 0 && exit > enter && handler > exit + 1
+                && tail < words.length && words[words.length - 1] == 0x0e && words[handler - 1] == 0x0e);
+        require(cleanup.type() == null && cleanup.target() == handler && release > handler
+                && cleanup.end() == release + 1 && op(enter) == 0x1d && op(exit) == 0x1e
+                && op(handler) == 0x0d && op(release) == 0x1e && op(release + 1) == 0x27);
+        int lock = register(enter);
+        require(register(exit) == lock && register(release) == lock && register(handler) != lock
+                && !ssa.overwritten(region.start(), exit).get(lock));
+        // D8 可在解锁前复制异常. 重抛槽必须沿纯复制链指向原异常.
+        var saved = new DexTypedRegisters(code.registers());
+        saved.put(register(handler), "Ljava/lang/Throwable;", "caught");
+        for (int pc = handler + 1; pc < release;) {
+            require(op(pc) >= 7 && op(pc) <= 9 && !ssa.writesSlot(pc, lock));
+            pc += saved.move(words, pc);
+        }
+        require(saved.read(register(release + 1), "Ljava/lang/Throwable;").equals("caught"));
+        guards(0, enter, slots, tail);
+        String type = slots.descriptor(lock);
+        require(type.startsWith("L") || type.startsWith("["));
+        String expression = slots.read(lock, type);
+        var body = method.segment(region.start(), exit, result, slots, false);
+        var exports = ssa.overwritten(region.start(), exit);
+        exports.and(ssa.loopInputs().get(exit + 1));
+        var copies = new ArrayList<String>();
+        for (int slot = exports.nextSetBit(0); slot >= 0; slot = exports.nextSetBit(slot + 1)) {
+            String descriptor = slots.descriptor(slot);
+            require(slots.generic(slot).isEmpty() && !slots.isSharedNull(slot));
+            String name = "value" + (words.length + slot);
+            write("    " + DexTypedMethod.type(descriptor) + " " + name + ";");
+            copies.add("        " + name + " = " + slots.read(slot, descriptor) + ";");
+            slots.put(slot, descriptor, name);
+        }
+        mark(enter, false);
+        write("    synchronized (" + expression + ") {");
+        append(body, 1);
+        copies.forEach(this::write);
+        mark(exit, true);
+        for (int pc = handler; pc < tail; pc += nodes.get(pc).width()) {
+            mark(pc, true);
+        }
+        write("    }");
+        append(exit + 1, handler, slots, true, 0);
+        // 仅丢弃直达 void 返回前的无副作用移动, 不能吞掉实际清理代码.
+        for (int pc = tail; pc < words.length - 1; pc += nodes.get(pc).width()) {
+            require(op(pc) >= 1 && op(pc) <= 9);
+            mark(pc, true);
+        }
+        mark(words.length - 1, true);
         return finish();
     }
 

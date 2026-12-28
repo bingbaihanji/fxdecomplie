@@ -79,7 +79,7 @@ record DexMonitorFinally(int start, int enter, int test, int exit, int cleanup, 
     }
 
     // 11x 指令必须同时匹配操作码和完整的八位槽号.
-    private static int register(short[] words, int pc, int op) {
+    static int register(short[] words, int pc, int op) {
         require((words[pc] & 255) == op);
         return Short.toUnsignedInt(words[pc]) >>> 8;
     }

@@ -15,7 +15,8 @@ final class DexCatchArms {
             IllegalArgumentException.class, NumberFormatException.class, IllegalStateException.class,
             IllegalMonitorStateException.class, IndexOutOfBoundsException.class, ArrayIndexOutOfBoundsException.class,
             StringIndexOutOfBoundsException.class, NegativeArraySizeException.class, NullPointerException.class,
-            SecurityException.class, UnsupportedOperationException.class, Error.class, AssertionError.class);
+            SecurityException.class, UnsupportedOperationException.class, Error.class, AssertionError.class,
+            java.util.concurrent.RejectedExecutionException.class);
 
     // 复用已验证的普通边和 SSA, 指令与处理器入口均按代码单元地址索引.
     private final short[] words;

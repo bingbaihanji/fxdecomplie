@@ -30,8 +30,12 @@ record DexLoopTail(int condition, int exit, int after, int skipped) {
                 continue;
             }
             if (pc >= exit && pc < after) {
-                require(!loop.body().contains(pc) && (pc == after - 1 || node.next().size() == 1
-                        && node.next().getFirst() == pc + node.width()));
+                // 尾部可以包含多个前向分支, 但不能回跳或重新进入循环.
+                require(!loop.body().contains(pc));
+                require(!node.next().isEmpty() || DexLoopCatch.isReturn(words[pc] & 255));
+                for (int target : node.next()) {
+                    require(target > pc && target < after);
+                }
             } else if (!loop.body().contains(pc)) {
                 int op = words[pc] & 255;
                 require(loop.exits().contains(pc) && op >= 0x28 && op <= 0x2a
