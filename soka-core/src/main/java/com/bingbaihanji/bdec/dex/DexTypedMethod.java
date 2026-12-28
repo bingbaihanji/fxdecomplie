@@ -28,6 +28,7 @@ final class DexTypedMethod {
     private final Set<String> initialized = new HashSet<>();
     private boolean classInitializer;
     private boolean constructor;
+    private String methodKey;
 
     private final DexWorkspace workspace;
     private DexTypedSsa ssa;
@@ -82,6 +83,7 @@ final class DexTypedMethod {
 
     // 保留实参类型和源参数名, 不使用重复或遮蔽限定名的调试名.
     private DexFrontend.Preview method(String name, MethodTypeDesc proto, DexDiagnostic.Progress progress) {
+        methodKey = name + proto.descriptorString();
         progress.stage = Reason.SIGNATURE;
         boolean init = name.equals("<init>");
         constructor = init;
@@ -117,7 +119,10 @@ final class DexTypedMethod {
             require(!init && !clinit);
             roots.add("caught");
         }
-        boolean named = debug.size() == proto.parameterCount() && debug.stream()
+        // 匿名体的静态限定名不在外围方法的引用表中. 内联时避免调试形参名遮蔽其包名.
+        boolean anonymous = !debug.isEmpty() && code.types().values().stream()
+                .anyMatch(t -> DexWorkspace.anonymousCandidate(t, owner));
+        boolean named = !anonymous && debug.size() == proto.parameterCount() && debug.stream()
                 .noneMatch(n -> n.matches("value[0-9]+") || roots.contains(n));
         boolean capturesOuter = init && (words[0] & 255) == 0x5b;
         if (capturesOuter) {
@@ -174,6 +179,11 @@ final class DexTypedMethod {
             progress.stage = Reason.EXCEPTION_FLOW;
             if (cyclic) {
                 var first = code.handlers().getFirst();
+                if (first.type() == null && result.equals("V")) {
+                    var plan = DexMonitorFinally.analyze(code, ssa);
+                    return new DexLoopRegions(code, ssa, this, result, text.toString(), roots, ssa.loopInputs())
+                            .emitMonitor(slots, plan);
+                }
                 if (ssa.graph().nodes().stream().anyMatch(node -> node.next().stream()
                         .anyMatch(next -> next <= node.pc() && next >= first.target()))) {
                     var prefix = DexTryPrefix.analyze(code, ssa);
@@ -234,6 +244,7 @@ final class DexTypedMethod {
         }
         var part = new DexTypedMethod(code, owner, workspace, registers);
         part.ssa = ssa;
+        part.methodKey = methodKey;
         part.line = 1;
         part.straight(start, returning ? end - 1 : end);
         if (returning) {
@@ -528,7 +539,7 @@ final class DexTypedMethod {
         lines.put(invoke, line);
         if (target.contains("$") && workspace.allocationType(target, owner).equals("Ljava/lang/Runnable;")) {
             require(args.size() == 1);
-            String action = workspace.action(method, owner, call.arguments().getFirst().type(), args.getFirst());
+            String action = workspace.action(method, owner, methodKey, call.arguments().getFirst().type(), args.getFirst());
             bind(pc, slot, "Ljava/lang/Runnable;", action);
         } else {
             if (!bridge) {
@@ -550,6 +561,10 @@ final class DexTypedMethod {
             require(stat && ssa.sourceType(pc) == null && !method.owner().matches("(?:p|value)[0-9]+(?:/.*)?"));
             return invokeAccessor(pc, decoded);
         }
+        boolean nestedStatic = stat && method.owner().contains("$");
+        if (nestedStatic) {
+            workspace.verifyStaticMember(method, owner);
+        }
         if (parent) {
             // 不能把同类型参数或被覆盖的 this 槽改写成对当前实例的父类调用.
             require(!stat && slots.read(decoded.receiver(), "L" + owner + ";").equals("this")
@@ -560,7 +575,7 @@ final class DexTypedMethod {
             require(workspace.definition(owner).isPresent());
             workspace.verifyCall(method, owner, op, code, pc);
         } else if (!DexTypedCall.arrayClone(method, op)) {
-            require(DexInvokeDecoder.validTarget(method, owner, stat, op == 0x70 || op == 0x76));
+            require(DexInvokeDecoder.validTarget(method, owner, stat, op == 0x70 || op == 0x76, nestedStatic));
             workspace.verifyCall(method, owner, op, code, pc);
         }
         // 限定名首段被参数或局部变量遮蔽时, Java 会将静态访问绑定为表达式.
@@ -569,7 +584,7 @@ final class DexTypedMethod {
         if (parent) {
             receiver = "super";
         } else if (stat) {
-            receiver = workspace.type("L" + method.owner() + ";");
+            receiver = workspace.type("L" + method.owner() + ";", owner);
         } else if (ssa.sourceType(pc) != null && !method.owner().startsWith("java/")) {
             // 已对照实际接收者核准整个声明链, 转为原始父类型反而会丢失类型实参.
             receiver = slots.read(decoded.receiver(), slots.descriptor(decoded.receiver()));
@@ -756,6 +771,7 @@ final class DexTypedMethod {
     private void statement(String source) {
         require(text.length() + source.length() < 65536);
         text.append("    ").append(source).append(";\n");
-        line++;
+        // 匿名方法有独立的指令空间. 外层只保留创建行, 后续语句按实际换行数偏移.
+        line += 1 + (int) source.chars().filter(c -> c == '\n').count();
     }
 }

@@ -55,7 +55,7 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
         if (proto == null || classVariables == null || classVariables.size() > MAX_VARIABLES || customArity == null) {
             throw new IllegalArgumentException();
         }
-        var parser = new Parser(signature, customArity, checkOwner, false);
+        var parser = new Parser(signature, customArity, checkOwner, Context.DECLARATION);
         // 即使直接传入列表, 也不能绕过类签名的长度和标识符限制.
         int remaining = MAX_LENGTH - OBJECT.length() - 2;
         for (String name : classVariables) {
@@ -71,11 +71,8 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
 
     /** 按字段描述符核对单个参数化类型, 不引入类变量或外部声明. */
     static String field(String signature, ClassDesc expected) {
-        // 复用父类模式逐层检查元数, 不允许原始泛型或白名单外的类型.
-        var parser = new Parser(signature, owner -> -1, name -> {}, true);
-        // 父类模式仅禁止直接实参使用通配符, 字段要求所有层都是具体类型.
-        if (expected == null || signature.indexOf('*') >= 0 || signature.indexOf('+') >= 0
-                || signature.indexOf('-') >= 0) {
+        var parser = new Parser(signature, owner -> -1, name -> {}, Context.FIELD);
+        if (expected == null) {
             throw new IllegalArgumentException();
         }
         parser.expect('L');
@@ -86,7 +83,7 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
 
     /** 空串表示无类签名. 其余仅接受无界形参和唯一的 Object 父类, 保留声明顺序. */
     static List<String> classVariables(String signature) {
-        var parser = new Parser(signature, owner -> -1, name -> {}, false);
+        var parser = new Parser(signature, owner -> -1, name -> {}, Context.DECLARATION);
         if (signature.isEmpty()) {
             return List.of();
         }
@@ -120,7 +117,7 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
                 || expectedParent.equals("java/util/Optional")) {
             throw new IllegalArgumentException();
         }
-        var parser = new Parser(signature, customArity, verifyType, true);
+        var parser = new Parser(signature, customArity, verifyType, Context.PARENT);
         if (parser.take('<')) {
             parser.classDeclarations();
         }
@@ -168,6 +165,9 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
         }
     }
 
+    /** 继承实参不可直接使用通配符. 字段仅保留最外层通配符, 不猜测嵌套捕获的转换. */
+    private enum Context { DECLARATION, PARENT, FIELD }
+
     /** 单次解析的游标和变量表, 先绑定类变量再解析方法声明. */
     private static final class Parser {
         // 原始签名和下一个未消费字符的位置.
@@ -178,19 +178,18 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
         // 只查询当前解析请求提供的自定义声明.
         private final ToIntFunction<String> customArity;
         private final Consumer<String> checkOwner;
-        // 继承实参必须可直接参与后续替换, 不允许原始泛型或顶层通配符.
-        private final boolean parentSignature;
+        private final Context context;
         // 类型变量不能遮蔽已输出的限定名首段或默认包类名.
         private final Set<String> roots = new HashSet<>();
 
         // 为当前签名建立独立的解析状态.
         private Parser(String text, ToIntFunction<String> customArity, Consumer<String> checkOwner,
-                       boolean parentSignature) {
+                       Context context) {
             checkText(text);
             this.text = text;
             this.customArity = customArity;
             this.checkOwner = checkOwner;
-            this.parentSignature = parentSignature;
+            this.context = context;
         }
 
         // 已消费左尖括号, 类形参只接受唯一且明确的 Object 上界.
@@ -358,12 +357,11 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
                 }
                 List<String> arguments = new ArrayList<>(count);
                 for (int i = 0; i < count; i++) {
-                    // extends 的直接实参必须是具体引用类型, 其内部仍可出现通配符.
-                    arguments.add(parentSignature && depth == 0 ? type(1).source() : argument(depth + 1));
+                    arguments.add(argument(depth + 1));
                 }
                 expect('>');
                 source += "<" + String.join(", ", arguments) + ">";
-            } else if (parentSignature && (depth == 0 || arity(owner) != 0)) {
+            } else if (context != Context.DECLARATION && (depth == 0 || arity(owner) != 0)) {
                 throw new IllegalArgumentException();
             }
             expect(';');
@@ -374,6 +372,9 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
         private String argument(int depth) {
             if (depth > MAX_DEPTH) {
                 throw new IllegalArgumentException();
+            }
+            if (context == Context.PARENT && depth == 1 || context == Context.FIELD && depth > 1) {
+                return type(depth).source();
             }
             if (take('*')) {
                 return "?";

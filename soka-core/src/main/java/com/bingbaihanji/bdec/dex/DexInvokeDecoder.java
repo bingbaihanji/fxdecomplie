@@ -149,8 +149,14 @@ final class DexInvokeDecoder {
 
     // 外部引用缺少声明标志时只信任普通分派, direct 必须有本类私有实例方法的证据.
     static boolean validTarget(DexCode.Method method, String owner, boolean isStatic, boolean direct) {
+        return validTarget(method, owner, isStatic, direct, false);
+    }
+
+    // 只有类型化调用路径可以提供已核准的成员类限定名, 整数路径不能直接输出二进制名.
+    static boolean validTarget(DexCode.Method method, String owner, boolean isStatic, boolean direct,
+                               boolean verifiedQualifier) {
         if (method == null || method.descriptor() == null || !DexTypes.validOwner(method.owner())
-                || !DexTypes.validName(method.name()) || isStatic && method.owner().indexOf('$') >= 0) {
+                || !DexTypes.validName(method.name()) || isStatic && !verifiedQualifier && method.owner().contains("$")) {
             return false;
         }
         int flags = method.accessFlags();

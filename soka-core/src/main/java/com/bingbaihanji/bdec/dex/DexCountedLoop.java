@@ -122,6 +122,13 @@ final class DexCountedLoop {
             return false;
         }
         int index = Short.toUnsignedInt(words[step]) >>> 8;
+        // 不依赖归纳变量的后测条件可能折叠为常真表达式, 改用循环体内的条件退出.
+        if (DexCondition.supports(words[step + 2] & 255)) {
+            var test = condition(step + 2);
+            if (test.left() != index && test.right() != index) {
+                return false;
+            }
+        }
         // do-while 内定义的最后一次值可能只在出口活跃, 不能沿用循环前快照.
         int exit = loop.exits().iterator().next();
         var outputs = ssa.overwritten(loop.header(), exit);

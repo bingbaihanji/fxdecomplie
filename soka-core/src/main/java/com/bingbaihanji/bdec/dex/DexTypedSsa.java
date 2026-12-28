@@ -69,7 +69,7 @@ final class DexTypedSsa {
                 // this 也有独立的输入定义, 不占用显式形参的序号.
                 var variables = bindings.variables(owner);
                 String arguments = variables.isEmpty() ? "" : "<" + String.join(", ", variables) + ">";
-                parameters.put(-1 - slot, DexTypes.sourceName(owner) + arguments);
+                parameters.put(-1 - slot, workspace.type("L" + owner + ";", owner) + arguments);
             }
             types.put(-1 - slot++, "L" + owner + ";");
         }

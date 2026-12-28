@@ -632,6 +632,28 @@ final class DexWorkspace {
         return new DexCode.Field(member.name(), descriptor, isFinal, true, false, "", Modifier.isVolatile(flags));
     }
 
+    // 具名静态成员类需要同时证明源码名称, 限定名首段和实际方法声明.
+    void verifyStaticMember(DexCode.Method method, String caller) {
+        String owner = method.owner();
+        var def = definition(owner).orElseThrow(IllegalArgumentException::new);
+        var member = def.memberClass(owner).orElseThrow(IllegalArgumentException::new);
+        require(Modifier.isStatic(member.accessFlags()) && !libraries.contains(owner));
+        String source = type("L" + owner + ";", caller);
+        var declarations = new DexHierarchy(this::staticNode);
+        verifyQualifierRoot(declarations, owner, caller, source);
+        // 作为表达式时中间段也可能绑定到字段, 即使该字段上恰好有同名可调用方法.
+        while (true) {
+            String enclosing = member.enclosing();
+            require(declarations.unshadowed(enclosing, member.simpleName()));
+            if (!enclosing.contains("$")) {
+                break;
+            }
+            member = definition(enclosing).flatMap(d -> d.memberClass(enclosing)).orElseThrow(IllegalArgumentException::new);
+        }
+        var body = def.read(owner, method.name() + method.descriptor()).orElseThrow(IllegalArgumentException::new);
+        require(Modifier.isStatic(body.accessFlags()) && body.signature().isEmpty() && body.exceptions().isEmpty());
+    }
+
     // 已有声明时必须核对分派, 不允许把缺失或私有方法当成外部 API.
     void verifyCall(DexCode.Method target, String caller, int op, DexCode code, int pc) {
         if (target.accessFlags() != -1 || definition(target.owner()).isEmpty()) {
@@ -747,6 +769,11 @@ final class DexWorkspace {
         require(hierarchy.method(target.owner(), "<init>", target.descriptor(), caller, false).isPresent());
     }
 
+    // 编号只用于筛选候选, 不提供任何类型或捕获证明.
+    static boolean anonymousCandidate(String owner, String caller) {
+        return owner.startsWith(caller + "$") && owner.substring(caller.length() + 1).matches("[1-9][0-9]*");
+    }
+
     // 匿名类不能直接用二进制名作为局部声明. 先确认接口, 发射前再验证捕获和回调实现.
     String allocationType(String owner, String caller) {
         if (!owner.contains("$")) {
@@ -760,7 +787,7 @@ final class DexWorkspace {
             type(descriptor, caller);
             return descriptor;
         }
-        require(owner.startsWith(caller + "$") && owner.substring(caller.length() + 1).matches("[1-9][0-9]*"));
+        require(anonymousCandidate(owner, caller));
         var type = node(owner).orElseThrow(IllegalArgumentException::new);
         require((type.flags() & ~Modifier.FINAL) == 0 && "java/lang/Object".equals(type.parent())
                 && type.interfaces().equals(List.of("java/lang/Runnable")) && type.methods().size() == 2);
@@ -769,7 +796,7 @@ final class DexWorkspace {
     }
 
     // 仅接受同一外部类下的匿名 Runnable, 无其他字段, 初始化逻辑或可覆盖方法.
-    String action(DexCode.Method constructor, String caller, String descriptor, String expression) {
+    String action(DexCode.Method constructor, String caller, String methodKey, String descriptor, String expression) {
         String owner = constructor.owner();
         require(allocationType(owner, caller).equals("Ljava/lang/Runnable;") && metadata.containsKey(owner));
         var type = node(owner).orElseThrow(IllegalArgumentException::new);
@@ -783,6 +810,14 @@ final class DexWorkspace {
         require(init.accessFlags() == 0x10000 && run.accessFlags() == Modifier.PUBLIC);
         require(init.exceptions().isEmpty() && run.exceptions().isEmpty());
         require(descriptor.startsWith("L") && DexTypes.validType(descriptor));
+        if (expression.equals("this")) {
+            var enclosing = def.enclosingMethod(owner).orElseThrow(IllegalArgumentException::new);
+            require(enclosing.owner().equals(caller) && methodKey.equals(enclosing.name() + enclosing.descriptor()));
+            require(descriptor.equals("L" + caller + ";") && field.name().matches("this\\$[0-9]+"));
+            DexCapturedAction.verifyConstructor(init, id);
+            outerReceiver(new DexCode.FieldRef(owner, field.name(), descriptor));
+            return DexCapturedAction.renderOuter(owner, run, this);
+        }
         int kind = declaredNode(descriptor.substring(1, descriptor.length() - 1))
                 .filter(n -> Modifier.isInterface(n.flags())).isPresent() ? 0x72 : 0x6e;
         for (var call : run.methods().values()) {

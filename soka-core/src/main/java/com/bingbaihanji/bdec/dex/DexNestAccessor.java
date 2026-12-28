@@ -53,10 +53,10 @@ final class DexNestAccessor {
         require((flags & (Modifier.STATIC | Modifier.ABSTRACT | Modifier.NATIVE | AccessFlags.ACC_SYNTHETIC)) == 0);
     }
 
-    // 已检查首条 iput-object, 其后只允许透传其余参数调用父构造并返回, 排除覆盖和条件保存.
+    // 已检查首条 iput-object. 只证明外围字段身份, 不消除构造器中的其他初始化动作.
     static void verifyCapture(DexCode init, String descriptor) {
         var words = init.units();
-        require(init.inputs() >= 2 && init.handlers().isEmpty() && words.length == 6 && words[5] == 0xe
+        require(init.inputs() >= 2 && init.handlers().isEmpty() && words.length >= 6 && words[words.length - 1] == 0xe
                 && ((words[2] & 255) == 0x70 || (words[2] & 255) == 0x76));
         var call = DexTypedCall.read(init, words, 2);
         var proto = MethodTypeDesc.ofDescriptor(descriptor);
@@ -70,6 +70,31 @@ final class DexNestAccessor {
             slot += DexTypedRegisters.width(arg.type());
         }
         require(slot == init.registers());
+        if (words.length > 6) {
+            require(call.method().owner().equals("java/lang/Object") && call.arguments().isEmpty());
+            verifyInitializers(init, self);
+        }
+    }
+
+    // 父构造后的直线初始化只能写入已声明的其他实例字段. 拒绝跳入保存序列或改写捕获槽.
+    private static void verifyInitializers(DexCode init, int self) {
+        var words = init.units();
+        var graph = DexExceptionGraph.read(init);
+        require(graph.nodes().getLast().pc() == words.length - 1);
+        for (var node : graph.nodes()) {
+            int pc = node.pc();
+            if (pc < 5 || pc == words.length - 1) {
+                continue;
+            }
+            require(node.next().equals(List.of(pc + node.width())));
+            int op = words[pc] & 255;
+            if (op >= 0x59 && op <= 0x5f) {
+                int index = Short.toUnsignedInt(words[pc + 1]);
+                var field = init.fields().get(index);
+                require(field != null && !field.isStatic() && words[pc + 1] != words[1]
+                        && Short.toUnsignedInt(words[pc]) >>> 12 == self);
+            }
+        }
     }
 
     // 只在已验证桥接模板后检查对应成员, 防止同名重载或字段签名造成错误绑定.

@@ -13,7 +13,8 @@ final class DexThrowTail {
     // 只接受已知具有公开字符串构造器的非受检异常.
     private static final Set<String> UNCHECKED = Set.of("java/lang/IllegalArgumentException",
             "java/lang/IllegalStateException", "java/lang/UnsupportedOperationException",
-            "java/lang/IndexOutOfBoundsException", "java/lang/NullPointerException", "java/lang/RuntimeException");
+            "java/lang/IndexOutOfBoundsException", "java/lang/NullPointerException", "java/lang/RuntimeException",
+            "java/util/NoSuchElementException");
     // 仅识别可证明 append 返回自身的构造链.
     private static final String BUILDER = "java/lang/StringBuilder";
     // 两个对象都可能使用同一构造原型.
