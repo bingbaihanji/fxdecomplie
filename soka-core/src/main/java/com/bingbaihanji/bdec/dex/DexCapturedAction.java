@@ -3,7 +3,7 @@ package com.bingbaihanji.bdec.dex;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_PUBLIC;
 import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
 
-/** 证明匿名 Runnable 只在唯一捕获对象上顺序执行无返回值的虚调用. */
+/** 证明匿名 Runnable 只在唯一捕获对象上顺序执行已核准的无返回值调用. */
 final class DexCapturedAction {
     // 父构造器必须是外部 Object 的无参构造器.
     private static final DexCode.Method OBJECT_INIT = new DexCode.Method("java/lang/Object", "<init>", "()V", -1);
@@ -13,9 +13,16 @@ final class DexCapturedAction {
         throw new AssertionError();
     }
 
-    /** 调用方已核准匿名类和唯一合成字段. 捕获值必须已绑定到可直接引用的局部名, 不能重复求值. */
+    /** 没有接口声明证据时, 仅接受原有的虚调用. */
     static String render(String owner, DexCode init, DexCode run, int fieldIndex,
                          String capturedDescriptor, String capturedExpression) {
+        return render(owner, init, run, fieldIndex, capturedDescriptor, capturedExpression, 0x6e);
+    }
+
+    /** 调用方须按捕获类型的声明核准所有方法和分派种类, 不得从指令反推接口身份. */
+    static String render(String owner, DexCode init, DexCode run, int fieldIndex,
+                         String capturedDescriptor, String capturedExpression, int kind) {
+        require(kind == 0x6e || kind == 0x72);
         require(DexTypes.validOwner(owner) && DexTypes.validName(capturedExpression));
         require(DexTypes.validType(capturedDescriptor) && capturedDescriptor.startsWith("L"));
         String target = capturedDescriptor.substring(1, capturedDescriptor.length() - 1);
@@ -38,6 +45,15 @@ final class DexCapturedAction {
             require(Short.toUnsignedInt(words[pc + 1]) == fieldIndex);
             pc += 2;
 
+            // 只折叠紧邻字段读取的单次 move-object, 不沿用上次调用的别名或覆盖 this.
+            if ((words[pc] & 255) == 0x07) {
+                require(end - pc >= 4);
+                int move = Short.toUnsignedInt(words[pc++]);
+                int copy = (move >>> 8) & 15;
+                require(move >>> 12 == receiver && copy < self && copy != receiver);
+                receiver = copy;
+            }
+
             // 可选的 const-string 必须定义独立的局部槽, 不得覆盖接收者或 this.
             boolean hasString = (words[pc] & 255) == 0x1a;
             int stringSlot = 0;
@@ -51,15 +67,19 @@ final class DexCapturedAction {
             }
 
             // 3rc 只编码起点, 字符串必须紧跟接收者. 35c 则逐位核对显式槽和未用位.
-            require(run.outputs() >= (hasString ? 2 : 1));
-            if (words[pc] == (hasString ? 0x0274 : 0x0174)) {
+            int count = hasString ? 2 : 1;
+            require(run.outputs() >= count);
+            int range = kind == 0x72 ? 0x78 : 0x74;
+            if (words[pc] == ((count << 8) | range)) {
                 require(words[pc + 2] == receiver && (!hasString || stringSlot == receiver + 1));
             } else {
-                require(words[pc] == (hasString ? 0x206e : 0x106e));
+                require(words[pc] == ((count << 12) | kind));
                 require(words[pc + 2] == (receiver | (stringSlot << 4)));
             }
             var method = run.methods().get(Short.toUnsignedInt(words[pc + 1]));
             require(DexInvokeDecoder.validTarget(method, owner, false, false) && target.equals(method.owner()));
+            // 捕获接口必非匿名类自身. 带本地声明标志的引用会跳过工作区的外部成员校验.
+            require(kind != 0x72 || method.accessFlags() == -1);
             require(method.descriptor().equals(hasString ? "(Ljava/lang/String;)V" : "()V"));
             source.append(capturedExpression).append('.').append(method.name()).append('(').append(argument).append("); ");
             require(source.length() < 65536);

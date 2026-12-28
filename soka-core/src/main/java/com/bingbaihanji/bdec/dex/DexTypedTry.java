@@ -12,6 +12,7 @@ import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
 /** 类型化调用的异常分派. 每条异常边使用调用前的槽定义, 不传播未完成的 move-result. */
 final class DexTypedTry {
     private final short[] words;
+    private final int registers;
     private final DexTypedMethod method;
     private final String result;
     private final List<DexCode.Handler> handlers;
@@ -30,6 +31,7 @@ final class DexTypedTry {
         this.method = method;
         this.result = result;
         words = code.units();
+        registers = code.registers();
         handlers = code.handlers();
         source = new StringBuilder(header);
         var first = handlers.getFirst();
@@ -46,8 +48,31 @@ final class DexTypedTry {
             // 建图已核准区间顺序和边界. 这里排除同区间多臂及分派不一致的情况.
             require(handlers.stream().allMatch(h -> h.type().equals(first.type()) && h.target() == first.target()));
             DexCatchArms.checkTyped(List.of(first));
-        } else {
+        }
+    }
+
+    // 仅对单个空臂证明受检异常. Thread.join() 是 final, 子类符号引用也必须有真实的 Thread 父边.
+    private void checkTyped(DexCode.Handler region, DexTypedSsa ssa) {
+        if (handlers.size() != 1 || !"java/lang/InterruptedException".equals(region.type())) {
             DexCatchArms.checkTyped(handlers);
+            return;
+        }
+        int pc = region.start();
+        require(result.equals("V") && (op(pc) == 0x6e || op(pc) == 0x74));
+        require(region.end() == pc + nodes.get(pc).width());
+        var call = ssa.call(pc);
+        var target = call.method();
+        require(target.accessFlags() == -1 && target.name().equals("join") && target.descriptor().equals("()V")
+                && ssa.acceptsType(call.receiverType(), "Ljava/lang/Thread;"));
+
+        // release 直接共用 return, debug 在正常边跳过 move-exception. 跳转目标仍由 exit 核对.
+        int last = words.length - 1;
+        require(words[last] == 0x0e);
+        if (region.end() == last) {
+            require(region.target() == last);
+        } else {
+            int jump = op(region.end());
+            require(jump >= 0x28 && jump <= 0x2a && region.target() == last - 1 && op(region.target()) == 0x0d);
         }
     }
 
@@ -66,6 +91,7 @@ final class DexTypedTry {
         if (multipleRanges()) {
             return emitShared(slots, region);
         }
+        checkTyped(region, ssa);
         shared = slots.copy();
         var exceptional = slots.copy();
         write("    try {");
@@ -150,13 +176,13 @@ final class DexTypedTry {
         mark(enter, false);
         write("    synchronized (" + slots.read(lock, type) + ") {");
         require(op(exit + 1) >= 0xe && op(exit + 1) <= 0x11);
-        int test = exit - 5;
-        if (result.equals("Z") && test >= h.start() && nodes.containsKey(test)
+        int test = firstControl(h.start(), exit);
+        if (result.equals("Z") && test == exit - 5
                 && (op(test) == 0x38 || op(test) == 0x39)) {
             append(h.start(), test, slots, false, 1);
             booleanReturn(slots, test, exit);
         } else {
-            append(h.start(), exit, slots, false, 1);
+            require(!lockedBody(h.start(), exit, slots, 1, exit));
             append(exit + 1, handler, slots, true, 1);
         }
         mark(exit, true);
@@ -165,6 +191,69 @@ final class DexTypedTry {
         mark(handler + 2, true);
         write("    }");
         return finish();
+    }
+
+    // 以指令为单位划分直线片段, 不在调用和结果之间拆分.
+    private int firstControl(int pc, int end) {
+        while (pc < end) {
+            int opcode = op(pc);
+            if (DexCondition.supports(opcode) || opcode == 0x1e || opcode >= 0x28 && opcode <= 0x2a) {
+                break;
+            }
+            pc += nodes.get(pc).width();
+        }
+        require(pc <= end);
+        return pc;
+    }
+
+    // 返回 true 表示本臂已返回, 不参与后续汇合. 分支内的读取和副作用不能越过条件.
+    private boolean lockedBody(int start, int end, DexTypedRegisters slots, int depth, int exit) {
+        require(depth <= 16);
+        while (start < end) {
+            int pc = firstControl(start, end);
+            if (pc < end && op(pc) >= 0x28 && op(pc) <= 0x2a) {
+                // 跳到公共释放点的常量返回臂, 不在另一臂重复消费 return 指令.
+                require(pc == start + 1 && op(start) == 0x12 && pc + nodes.get(pc).width() == end
+                        && nodes.get(pc).next().getFirst() == exit && (register(start) & 15) == register(exit + 1));
+                require(result.equals("Z") || result.startsWith("[") || result.startsWith("L"));
+                mark(start, false);
+                mark(pc, true);
+                write("    ".repeat(depth + 1) + "return " + DexTypedMethod.literal(result, words[start] >> 12) + ";");
+                return true;
+            }
+            append(start, pc, slots, false, depth);
+            if (pc == end) {
+                break;
+            }
+            if (op(pc) == 0x1e) {
+                require(register(pc) == register(exit) && pc + 2 == end && op(pc + 1) == op(exit + 1));
+                mark(pc, true);
+                append(pc + 1, end, slots, true, depth);
+                return true;
+            }
+            var test = DexCondition.read(words, pc, registers).orElseThrow(IllegalArgumentException::new);
+            int body = pc + 2;
+            int after = test.target();
+            boolean bridge = op(body) >= 0x28 && op(body) <= 0x2a;
+            if (bridge) {
+                // 条件成立时跳过一个 goto, 否则直接到外层汇合点.
+                require(body + nodes.get(body).width() == after);
+                mark(body, true);
+                after = nodes.get(body).next().getFirst();
+                body = test.target();
+            }
+            require(body < after && after <= end);
+            mark(pc, false);
+            String indent = "    ".repeat(depth + 1);
+            write(indent + "if (" + DexPureChoice.predicate(slots, test, !bridge) + ") {");
+            var branch = slots.copy();
+            if (!lockedBody(body, after, branch, depth + 1, exit)) {
+                slots.retain(branch);
+            }
+            write(indent + "}");
+            start = after;
+        }
+        return false;
     }
 
     // 两个 const/4 恰好产生相反的布尔值, 且唯一出口只返回该槽.

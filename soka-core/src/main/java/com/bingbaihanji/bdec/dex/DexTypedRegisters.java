@@ -3,7 +3,7 @@ package com.bingbaihanji.bdec.dex;
 /** 直线代码的寄存器文件, 每个定义保留精确的 DEX 类型和对应的源码表达式. */
 final class DexTypedRegisters {
     /** 不可变的值允许重叠移动在覆盖旧槽后继续使用原表达式. */
-    private record Value(String descriptor, String expression, int width, String generic) {}
+    private record Value(String descriptor, String expression, int width, String generic, boolean sharedNull) {}
 
     // 只在起始槽保存定义, 宽值的第二槽和未定义槽都不可单独读取.
     private final Value[] starts;
@@ -55,7 +55,17 @@ final class DexTypedRegisters {
 
     // 源码泛型只属于当前定义. move 保留证据, 擦除 PHI 和寄存器重用不继承旧实参.
     void put(int slot, String descriptor, String expression, String generic) {
-        write(slot, new Value(descriptor, expression, width(descriptor), generic));
+        write(slot, new Value(descriptor, expression, width(descriptor), generic, false));
+    }
+
+    // 只由 SSA 核准的零定义写入. 普通读取保持 Object 静态类型, 调用实参按目标原型另行定型.
+    void putSharedNull(int slot) {
+        write(slot, new Value("Ljava/lang/Object;", "((java.lang.Object) null)", 1, "", true));
+    }
+
+    // 证据属于当前值而非槽或表达式文本, 复制和分支快照沿用原定义.
+    boolean isSharedNull(int slot) {
+        return valueAt(slot).sharedNull();
     }
 
     // 读取经过字段或集合调用核准的源码参数.

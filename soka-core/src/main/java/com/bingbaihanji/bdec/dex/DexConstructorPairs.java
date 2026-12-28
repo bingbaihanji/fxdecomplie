@@ -25,6 +25,22 @@ final class DexConstructorPairs {
     /** 分配和初始化均使用代码单元地址, owner 为分配类型的内部名. */
     record Pair(int allocation, int init, int register, String owner) {}
 
+    // 仅定位可能的父构造调用. 首条外围对象保存的字段和槽身份须由发射层另行证明.
+    static int firstCall(short[] words) {
+        int pc = words.length > 0 && (words[0] & 255) == 0x5b ? 2 : 0;
+        while (pc < words.length) {
+            int op = words[pc] & 255;
+            if (op >= 1 && op <= 9) {
+                pc += (op - 1) % 3 + 1;
+            } else if (op >= 0x12 && op <= 0x19) {
+                pc += op >= 0x16 ? DexWideDecoder.width(op) : DexIntDecoder.width(op);
+            } else {
+                return (op == 0x70 || op == 0x76) && pc <= words.length - 3 ? pc : -1;
+            }
+        }
+        return -1;
+    }
+
     /** 顺序检查所有指令, 包括不可达的分配和孤立的构造调用. */
     static List<Pair> read(DexCode code, DexExceptionGraph graph) {
         require(code != null && graph != null);

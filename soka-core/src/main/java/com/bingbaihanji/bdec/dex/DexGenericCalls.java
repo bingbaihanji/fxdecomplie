@@ -35,6 +35,11 @@ final class DexGenericCalls {
         List<String> types = parameters(receiver, 0);
         return switch (target.owner()) {
             case "java/lang/Iterable", "java/util/List", "java/util/Collection", "java/util/Set" -> {
+                if (isSubList(target)) {
+                    require(args.equals(List.of("int", "int")));
+                    // 子列表仍是同一元素类型的视图, 不能在此处把通配符投影为可读上界.
+                    yield receiver;
+                }
                 if (matches(target, "iterator", "()Ljava/util/Iterator;")) {
                     require(args.isEmpty());
                     // 创建迭代器不读取元素, 此时不能把通配符替换成上界.
@@ -82,6 +87,14 @@ final class DexGenericCalls {
             require(opcode == 0x6e || opcode == 0x74);
         }
         var arguments = parameters(receiver, 0);
+        if (isSubList(method)) {
+            require(receiver.endsWith(">") && call.receiver() >= 0 && "Ljava/util/List;".equals(call.result())
+                    && call.arguments().size() == 2);
+            for (var index : call.arguments()) {
+                require("I".equals(index.type()) && "I".equals(slots.descriptor(index.slot())));
+            }
+            return receiver;
+        }
         if (owner.equals("java/util/Map") && call.arguments().isEmpty()) {
             require(receiver.endsWith(">") && method.descriptor().equals("()" + call.result()));
             return mapView(method, arguments);
@@ -111,6 +124,12 @@ final class DexGenericCalls {
             return "";
         }
         return null;
+    }
+
+    // 只接受 List 接口声明的双下标实例方法, 不猜测实现类的泛型参数映射.
+    private static boolean isSubList(DexCode.Method target) {
+        return "java/util/List".equals(target.owner()) && matches(target, "subList", "(II)Ljava/util/List;")
+                && (target.accessFlags() == -1 || target.accessFlags() == (Modifier.PUBLIC | Modifier.ABSTRACT));
     }
 
     // Map 的键和值视图尚未读取元素, 保留对应实参的通配符和嵌套类型.

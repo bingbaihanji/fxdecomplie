@@ -133,10 +133,17 @@ final class DexCodeReader {
             return reader.findMethod(entry, key.substring(0, split), MethodTypeDesc.ofDescriptor(key.substring(split)), progress);
         }
 
-        // 只证明当前成员类的名称. 外围类的唯一定义和可见性由工作区核对.
+        // 单个定义只能独立给出一级公开静态成员名, 更深层的名称必须由工作区逐级证明.
         Optional<String> memberClassName(String owner) {
+            int required = AccessFlags.ACC_PUBLIC | AccessFlags.ACC_STATIC;
+            return memberClass(owner).filter(m -> (m.accessFlags() & required) == required
+                    && !m.enclosing().contains("$")).map(m -> m.enclosing().replace('/', '.') + "." + m.simpleName());
+        }
+
+        // 保留注解中的真实外围类和成员标志, 不能用 class_def 的可见性替代.
+        Optional<DexMemberClass> memberClass(String owner) {
             try {
-                return reader.memberClassName(entry, owner);
+                return reader.memberClass(entry, owner);
             } catch (IllegalArgumentException | IndexOutOfBoundsException | BufferUnderflowException invalid) {
                 return Optional.empty();
             }
@@ -219,7 +226,9 @@ final class DexCodeReader {
                 require(dex.getChar(ref) == ownerId && (code == 0) == ((access & NO_CODE) != 0));
                 require((i < direct) == ((access & DIRECT_FLAGS) != 0));
                 String name = memberText(dex.getInt(ref + 4), MAX_MEMBER_NAME);
-                String descriptor = referenceDescriptor(dex.getChar(ref + 2));
+                boolean syntheticInit = name.equals("<init>") && DexConstructorPairs.validFlags(access)
+                        && (access & AccessFlags.ACC_SYNTHETIC) != 0;
+                String descriptor = referenceDescriptor(dex.getChar(ref + 2), syntheticInit);
                 require(!name.isEmpty() && ((access & ACC_CONSTRUCTOR) != 0 || validMethodFlags(access)));
                 textBudget -= name.length() + descriptor.length();
                 require(textBudget >= 0);
@@ -232,7 +241,7 @@ final class DexCodeReader {
     }
 
     // 只在当前 class_def 的类注解集合中取证, 不从字段或方法注解补全缺失项.
-    private Optional<String> memberClassName(int entry, String owner) {
+    private Optional<DexMemberClass> memberClass(int entry, String owner) {
         if (!classOwner(dex.getInt(entry)).equals(owner)) {
             return Optional.empty();
         }
@@ -252,7 +261,8 @@ final class DexCodeReader {
         checkData(set + 4, size * 4);
         int previous = -1;
         String enclosing = null;
-        DexMemberClass inner = null;
+        String simpleName = null;
+        int flags = 0;
         for (int i = 0; i < size; i++) {
             int offset = dex.getInt(set + 4 + i * 4);
             checkData(offset, 3);
@@ -270,15 +280,17 @@ final class DexCodeReader {
                     enclosing = value.text().substring(1, value.text().length() - 1);
                 }
                 case "dalvik/annotation/InnerClass" -> {
-                    require(inner == null && visibility == 2 && uleb(cursor) == 2);
-                    var flags = memberElement(cursor, "accessFlags", "I");
-                    var name = memberElement(cursor, "name", "Ljava/lang/String;");
-                    inner = new DexMemberClass((int) flags.bits(), name.text());
+                    require(simpleName == null && visibility == 2 && uleb(cursor) == 2);
+                    flags = (int) memberElement(cursor, "accessFlags", "I").bits();
+                    simpleName = memberElement(cursor, "name", "Ljava/lang/String;").text();
                 }
             }
         }
-        return inner == null || enclosing == null ? Optional.empty()
-                : inner.sourceName(owner, dex.getInt(entry + 4), enclosing);
+        if (simpleName == null || enclosing == null) {
+            return Optional.empty();
+        }
+        var member = new DexMemberClass(flags, simpleName, enclosing);
+        return member.matches(owner, dex.getInt(entry + 4)) ? Optional.of(member) : Optional.empty();
     }
 
     // encoded_annotation 的元素按名称索引排序, 不接受匿名类的 VALUE_NULL 或同宽异型值.
@@ -463,12 +475,13 @@ final class DexCodeReader {
         var result = readCode(selectedCode, selectedFlags, proto, declared, classEntry, declarations,
                 annotations(dex.getInt(classEntry + 20), selectedId));
         if (name.equals("<init>")) {
-            // 方法片段不携带父类声明. 读取时先核准第一条调用的符号所有者, 发射时再检查原型和可见性.
+            // 前导常量和复制由类型化路径逐条核准. 不允许越过其他有副作用的指令搜索 super.
             progress.stage = DexDiagnostic.Reason.SUPER_CONSTRUCTOR;
             short[] words = result.units();
             String parent = classOwner(dex.getInt(classEntry + 8));
-            if (words.length >= 3 && ((words[0] & 255) == 0x70 || (words[0] & 255) == 0x76)) {
-                var target = result.methods().get(Short.toUnsignedInt(words[1]));
+            int pc = DexConstructorPairs.firstCall(words);
+            if (pc >= 0) {
+                var target = result.methods().get(Short.toUnsignedInt(words[pc + 1]));
                 require(target != null && target.owner().equals(parent));
             } else {
                 // 匿名回调允许先保存捕获变量, 由 DexCapturedAction 另行核准完整构造序列.
@@ -1052,6 +1065,11 @@ final class DexCodeReader {
 
     // 按 proto_id 还原受限签名, 参数表和 shorty 必须与实际类型逐项一致.
     private String referenceDescriptor(int index) {
+        return referenceDescriptor(index, false);
+    }
+
+    // 合成构造器末尾的 D8 标记仅保留在声明表, 不作为可发射的源码类型或调用原型.
+    private String referenceDescriptor(int index, boolean syntheticInit) {
         int entry = protos.at(index);
         String result = typeText(dex.getInt(entry + 4));
         require(result.equals("V") || DexTypes.validType(result));
@@ -1064,7 +1082,9 @@ final class DexCodeReader {
         int words = 0;
         for (int i = 0; i < count; i++) {
             String parameter = typeText(dex.getChar(list + 4 + 2 * i));
-            require(DexTypes.validType(parameter) && shorty.charAt(i + 1) == shortType(parameter));
+            boolean marker = syntheticInit && i == count - 1 && result.equals("V") && parameter.startsWith("L")
+                    && parameter.endsWith("-IA;") && DexTypes.validOwner(parameter.substring(1, parameter.length() - 4));
+            require((marker || DexTypes.validType(parameter)) && shorty.charAt(i + 1) == shortType(parameter));
             words += parameter.equals("J") || parameter.equals("D") ? 2 : 1;
             require(words <= MAX_ARGUMENT_WORDS && descriptor.length() + parameter.length() + 1
                     + result.length() <= MAX_DESCRIPTOR_LENGTH);

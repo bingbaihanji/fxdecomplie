@@ -27,6 +27,8 @@ final class DexTypedSsa {
     private final Map<Integer, Integer> moves = new HashMap<>();
     private final Map<Integer, String> types = new HashMap<>();
     private final Set<Integer> constants = new HashSet<>();
+    // 按定义地址标记需要在使用点分别定型的空引用, 不按寄存器号传播.
+    private final BitSet sharedNulls = new BitSet();
     private final Map<Integer, String> joinedReturns = new HashMap<>();
     private final Map<Integer, DexArrayOp> arrays = new java.util.LinkedHashMap<>();
     private final Map<Integer, DexFilledArray> filled = new HashMap<>();
@@ -169,6 +171,11 @@ final class DexTypedSsa {
     String constantType(int pc) {
         require(constants.contains(pc));
         return types.getOrDefault(pc, wideWrites.contains(pc) ? "J" : "I");
+    }
+
+    // 只有同一条 const/4 零确实被不同引用类型使用时才单独发射.
+    boolean sharedNull(int pc) {
+        return pc >= 0 && sharedNulls.get(pc);
     }
 
     // 写入和读取分开记录. 即使 2addr 覆盖输入, 也从执行前的定义读取.
@@ -433,6 +440,8 @@ final class DexTypedSsa {
                 pending.addAll(sources);
             } else {
                 String type = types.get(definition);
+                // 普通循环局部变量无法携带共享空值证据, 不把占位 Object 当成真实的 PHI 类型.
+                require(!sharedNull(definition));
                 require(type != null && (type.startsWith("L") || type.startsWith("[")));
                 descriptors.add(type);
             }
@@ -442,8 +451,8 @@ final class DexTypedSsa {
                 : workspace.joinReferences(descriptors, "Ljava/lang/Object;", owner);
     }
 
-    // 每次转存都按实际来源验证, 不用向下强转修补不相容的回边.
-    boolean acceptsLoopInput(String actual, String target) {
+    // 回边转存和异常调用均按实际来源验证, 不用向下强转修补不相容的类型.
+    boolean acceptsType(String actual, String target) {
         return workspace.accepts(actual, target);
     }
 
@@ -481,6 +490,22 @@ final class DexTypedSsa {
         }
     }
 
+    // 同一常量通常只能有一种解释. 仅允许已证明的 const/4 零跨对象和数组类型复用.
+    private void constrainConstant(int source, short word, String expected) {
+        require(wideWrites.contains(source) == (DexTypedRegisters.width(expected) == 2));
+        boolean reference = expected.startsWith("L") || expected.startsWith("[");
+        boolean compact = (word & 255) == 0x12;
+        if (compact && reference) {
+            require((word & 0xf000) == 0);
+        }
+        String prior = types.putIfAbsent(source, expected);
+        if (prior != null && !prior.equals(expected)) {
+            require(compact && reference && (prior.startsWith("L") || prior.startsWith("[")));
+            sharedNulls.set(source);
+            types.put(source, "Ljava/lang/Object;");
+        }
+    }
+
     // 各使用点分别穿透 move 链, 不让另一条路径的已访问标记截断 PHI. 所有遍历共享总预算.
     private void solve(DexExceptionSsa ssa, DexWorkspace workspace, String owner, short[] words) {
         int budget = 65_536;
@@ -504,9 +529,7 @@ final class DexTypedSsa {
                         require(((words[source] & 255) >= 7) == (use.type().startsWith("L") || use.type().startsWith("[")));
                         pending.add(new Use(source, moves.get(source), use.type()));
                     } else if (constants.contains(source)) {
-                        require(wideWrites.contains(source) == (DexTypedRegisters.width(use.type()) == 2));
-                        String prior = types.putIfAbsent(source, use.type());
-                        require(prior == null || prior.equals(use.type()));
+                        constrainConstant(source, words[source], use.type());
                     } else {
                         String actual = types.get(source);
                         require(actual != null && (workspace.accepts(actual, use.type())

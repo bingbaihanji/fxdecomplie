@@ -278,7 +278,22 @@ final class DexLoopRegions {
                     && previous.get(target).pc() == target - 1
                     && DexLoopCatch.isReturn(words[target - 1] & 255)) {
                 open("if (" + DexPureChoice.predicate(state, test, true) + ") {");
-                append(method.segment(pc + 2, target, result, state.copy(), true));
+                var selected = state.copy();
+                var second = previous.get(target - 1);
+                if (second.pc() >= pc + 2 && second.next().size() == 2) {
+                    // 两个条件都跳到同一正文, 仅连续落空时提前返回. 第二次求值不能提升到外层.
+                    require(frame == null && start == 0 && end == words.length && code.handlers().isEmpty());
+                    require(second.next().getLast() == target);
+                    // 共享正文沿用首次判断前的快照, 因此不允许第二次求值改变其活跃输入.
+                    require(!ssa.overwritten(pc + 2, second.pc()).intersects(live.get(target)));
+                    append(method.segment(pc + 2, second.pc(), result, selected, false));
+                    mark(second.pc(), false);
+                    open("if (" + DexPureChoice.predicate(selected, condition(second.pc()), true) + ") {");
+                    append(method.segment(target - 1, target, result, selected, true));
+                    close();
+                } else {
+                    append(method.segment(pc + 2, target, result, selected, true));
+                }
                 close();
                 pc = target;
                 continue;
@@ -557,7 +572,7 @@ final class DexLoopRegions {
                     require(code.signature().isEmpty());
                     type = ssa.loopReference(pc, slot);
                 }
-                require(ssa.acceptsLoopInput(actual, type));
+                require(ssa.acceptsType(actual, type));
                 String javaType = DexTypedMethod.type(type);
                 if (!ready) {
                     String name = freshName();

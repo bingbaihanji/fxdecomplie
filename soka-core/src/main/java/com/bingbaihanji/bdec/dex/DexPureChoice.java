@@ -117,6 +117,10 @@ final class DexPureChoice {
         } else {
             String rightType = slots.descriptor(test.right());
             right = slots.read(test.right(), rightType);
+            // 不同泛型实参的同擦除类型可能不可直接比较. 向上转型保留引用身份及求值顺序.
+            if (reference && !slots.generic(test.left()).equals(slots.generic(test.right()))) {
+                left = "((java.lang.Object) " + left + ")";
+            }
             if (!type.equals(rightType)) {
                 // 仅在整数与布尔值判等时还原 0 或 1, 不把任意非零整数视为 true.
                 require(op == BinaryOperator.EQ || op == BinaryOperator.NE);

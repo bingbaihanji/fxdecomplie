@@ -25,6 +25,7 @@ final class DexThrowTail {
     private final String owner;
     private final DexWorkspace workspace;
     // 代码单元和尾块的排他上界.
+    private final DexCode code;
     private final short[] words;
     private final int end;
     // 当前待消费的真实指令地址.
@@ -40,6 +41,7 @@ final class DexThrowTail {
         this.ssa = ssa;
         this.workspace = workspace;
         this.owner = owner;
+        this.code = code;
         words = code.units();
         this.end = end;
         pc = start;
@@ -158,7 +160,7 @@ final class DexThrowTail {
         require(argument < 0 || call.arguments().getFirst().slot() == argument);
         if (!init) {
             require(DexInvokeDecoder.validTarget(method, owner, false, false));
-            workspace.verifyCall(method, owner, words[address] & 255);
+            workspace.verifyCall(method, owner, words[address] & 255, code, address);
         }
         return method;
     }
