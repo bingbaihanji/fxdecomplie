@@ -12,7 +12,6 @@ import com.bingbaihanji.bdec.BdecEngine;
 import com.bingbaihanji.bdec.BdecResult;
 import com.bingbaihanji.bdec.decompiler.diagnostic.DiagnosticLevel;
 import com.bingbaihanji.bdec.dex.DexFrontend;
-import com.bingbaihanji.soka.model.workspace.Workspace;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -83,10 +82,15 @@ public final class BdecDecompiler implements Decompiler {
                 != workspace.androidClasses().size()) {
             return Optional.empty();
         }
-        if (workspace.dexInfos().size() <= 1) {
-            return preview(dex, owner, name, flow);
-        }
         return verified(owner, name, flow, () -> {
+            var libraries = BdecDexLibraries.resolve(workspace.androidInfo());
+            if (workspace.isClosed() || Thread.currentThread().isInterrupted()) {
+                return Optional.empty();
+            }
+            if (workspace.dexInfos().size() <= 1) {
+                var result = DexFrontend.decompileWorkspace(List.of(dex), owner, name + flow.descriptor(), libraries);
+                return workspace.isClosed() ? Optional.empty() : result;
+            }
             var source = workspace.dexInput(owner).orElseThrow(CancellationException::new);
             var loaded = new HashMap<String, byte[]>();
             loaded.put(source.entryName(), dex);
@@ -113,7 +117,7 @@ public final class BdecDecompiler implements Decompiler {
                         } catch (IOException failure) {
                             throw new UncheckedIOException(failure);
                         }
-                    })), owner, name + flow.descriptor());
+                    })), owner, name + flow.descriptor(), libraries);
             return workspace.isClosed() ? Optional.empty() : result;
         });
     }

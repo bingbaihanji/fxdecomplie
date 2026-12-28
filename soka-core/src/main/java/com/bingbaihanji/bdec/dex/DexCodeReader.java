@@ -675,6 +675,9 @@ final class DexCodeReader {
     // 仅跨过已知宽度的非调用指令. 只有全零才是 nop, 遇到载荷或未知指令停止扫描.
     private static int nonInvokeWidth(short word) {
         int op = word & 0xff;
+        if (DexNumeric.width(op) != 0) {
+            return DexNumeric.width(op);
+        }
         if (DexCondition.supports(op)) {
             return 2;
         }

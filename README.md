@@ -157,6 +157,8 @@ soka-plugin  ←  soka-api  ←  soka-core  ←  soka-ui
 - APK 信息页可打开 Application、主 Activity 和组件。解码后的清单、布局、导航图中，使用 Ctrl+点击或 Ctrl+B 跳转到组件、Fragment 和自定义 View；`activity-alias` 跳到 `targetActivity`。`get_android_info` 保留组件 `name`，另返回清单声明名 `declaredName` 和存在时的 `classPath`。
 - Android 标签的 **Smali** 直接从原始 DEX 按类反汇编，不由 JVM 指令模拟。普通 class 的同一标签为 **JVM 指令**。MCP 可用 `get_class_bytecode(format="smali")` 分页读取原始指令，不要求 class 转换成功；`method` 过滤仅支持 `asm`。
 - 在 Android 源码或 **Smali** 的方法内右键选择 **查看控制流图 (CFG)**。构图直接使用原始 DEX 的跳转指令、switch 表和异常表，不依赖 class 转换。点击基本块默认跳到打开图时使用的视图，可在图中切换 **Java / Smali**，查看已选块的源码行或指令范围。
+- bdec 的 **原生 DEX 方法预览** 可以用本机 `android.jar` 和外部库核对类型、成员和受检异常。SDK 搜索顺序为 JVM 参数 `-Dbdec.android.sdk`、`ANDROID_HOME`、`ANDROID_SDK_ROOT` 和常规安装目录。优先匹配清单的 `compileSdk`，缺失时用 `targetSdk`；两者均缺失时才选最新稳定平台。没有匹配平台时仍可使用原有 DEX 分析。
+- 可选参数 `-Dbdec.dex.libraries` 只接受本机 JAR / AAR 的绝对路径（Windows 用 `;` 分隔，其他平台用 `:`）。AAR 只索引根目录的 `classes.jar`。例如 `java "-Dbdec.android.sdk=D:\Android\Sdk" "-Dbdec.dex.libraries=D:\libs\api.jar;D:\libs\ui.aar" -jar bin/soka.jar`。指定的库损坏时不生成原生片段，仍可查看 CFG 和 Smali。该功能不改变整类反编译引擎或插件配置。
 - CFG 窗口打开时，单击来源编辑器的 Java 语句或 Smali 指令即可反查基本块，同一行对应多个块时会全部高亮。JADX 插件直接提供 DEX 位置；bdec 按需重放目标方法的 DEX 转换，将原始指令关联到最终 Java 行号，不依赖 DEX 调试行。
 - bdec 会核对实际 class 的指令、操作数、跳转目标和异常表。局部变量槽号不同时，还会检查每次读取是否来自相同的参数或写入指令。表达式级定位保留合并构造调用、循环头、折叠条件及 `catch` / `finally` 入口的来源。对于内联参数，结合优化前的 DEX 定义和 JVM 栈来源核对；重复调用签名、来源不唯一或超出分析预算时，不补猜测位置。
 - 对已验证的同步块，`monitor-enter`、正常释放、异常释放和隐式重抛定位到同一条 `synchronized` 语句。多个 DEX 异常入口被转换器合并时，只有异常类型、汇合指令和异常对象寄存器一致，且能唯一匹配 JVM 处理器与源码行时，才共享 `catch` 或 `finally` 的位置。

@@ -25,7 +25,7 @@ final class DexTypedTry {
     private int join = -1;
 
     // 校验异常边界与有序分派, 不把非连续的保护区提升成大 try.
-    DexTypedTry(DexCode code, String result, DexTypedMethod method, String header) {
+    DexTypedTry(DexCode code, String result, DexTypedMethod method, String header, DexExceptionGraph graph) {
         this.method = method;
         this.result = result;
         words = code.units();
@@ -34,7 +34,7 @@ final class DexTypedTry {
         var first = handlers.getFirst();
         require(handlers.size() <= 16 && handlers.stream().allMatch(h -> h.type() != null
                 && h.start() == first.start() && h.end() == first.end() && h.target() >= h.end()));
-        for (var node : DexExceptionGraph.read(code).nodes()) {
+        for (var node : graph.nodes()) {
             indexes.put(node.pc(), indexes.size());
             nodes.put(node.pc(), node);
         }

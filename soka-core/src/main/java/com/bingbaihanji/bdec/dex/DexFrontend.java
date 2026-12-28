@@ -56,10 +56,17 @@ public final class DexFrontend {
 
     /** 跨 DEX 预览, 同名类重复或依赖无法证明时不输出猜测的源码. */
     public static Optional<Preview> decompileWorkspace(List<byte[]> files, String owner, String key) {
-        if (files == null || files.size() > 64 || files.stream().anyMatch(java.util.Objects::isNull)) {
+        return decompileWorkspace(files, owner, key, DexClassPath.empty());
+    }
+
+    /** 以调用方提供的只读平台和依赖声明补充工作区, 不加载目标代码. */
+    public static Optional<Preview> decompileWorkspace(List<byte[]> files, String owner, String key,
+                                                        DexClassPath libraries) {
+        if (libraries == null || files == null || files.size() > 64
+                || files.stream().anyMatch(java.util.Objects::isNull)) {
             return Optional.empty();
         }
-        return preview(new DexWorkspace(files), owner, key);
+        return preview(new DexWorkspace(files, libraries), owner, key);
     }
 
     /**
@@ -67,7 +74,14 @@ public final class DexFrontend {
      * 缺失类返回空, 读取错误须抛出异常, 不能将损坏的依赖当成外部 API.
      */
     public static Optional<Preview> decompileIndexed(Function<String, Optional<byte[]>> index, String owner, String key) {
-        return index == null ? Optional.empty() : preview(new DexWorkspace(index), owner, key);
+        return decompileIndexed(index, owner, key, DexClassPath.empty());
+    }
+
+    /** 使用工作区唯一索引, 当前 DEX 定义优先于外部声明. */
+    public static Optional<Preview> decompileIndexed(Function<String, Optional<byte[]>> index, String owner,
+                                                      String key, DexClassPath libraries) {
+        return index == null || libraries == null ? Optional.empty()
+                : preview(new DexWorkspace(index, libraries), owner, key);
     }
 
     // 不把工作区或原始字节保存在返回值中.
@@ -90,6 +104,17 @@ public final class DexFrontend {
 
     // 原始签名贯穿两种方法路径, 不使用短名称推测重载.
     static Optional<Preview> decodeMethod(DexCode code, String owner, String key, DexWorkspace workspace) {
+        try {
+            var preview = render(code, owner, key, workspace);
+            preview.ifPresent(result -> workspace.verifyExternal(code, owner, result.lines().keySet()));
+            return preview;
+        } catch (IllegalArgumentException | IndexOutOfBoundsException | java.nio.BufferUnderflowException invalid) {
+            return Optional.empty();
+        }
+    }
+
+    // 两条生成路径共享发布前的外部声明校验, 不把指令操作数当成调用点.
+    private static Optional<Preview> render(DexCode code, String owner, String key, DexWorkspace workspace) {
         int split = key.indexOf('(');
         String name = key.substring(0, split);
         int flags = code.accessFlags();
@@ -148,7 +173,12 @@ public final class DexFrontend {
 
     /** 每次只使用调用方指定的 DEX 集合, 不跨工作区缓存或解析同名类. */
     public static Assessment assessClass(List<byte[]> dexFiles, String owner) {
-        return DexClassLayout.assess(dexFiles, owner);
+        return assessClass(dexFiles, owner, DexClassPath.empty());
+    }
+
+    /** 评估整类时所有方法必须使用同一组平台声明. */
+    public static Assessment assessClass(List<byte[]> dexFiles, String owner, DexClassPath libraries) {
+        return DexClassLayout.assess(dexFiles, owner, libraries);
     }
 
     // 精确映射只来自有来源的原始指令, 合成分支赋值不计入.

@@ -7,6 +7,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 
 import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
@@ -22,6 +23,8 @@ final class DexWorkspace {
             "java/lang/RuntimeException", "java/lang/Exception",
             "java/lang/Exception", "java/lang/Throwable",
             "java/lang/Throwable", "java/lang/Object");
+    // 可跨请求共享的外部类声明, 独立于工作区字节和寄存器状态.
+    private final DexClassPath libraries;
     private final Function<String, List<byte[]>> candidates;
     private final boolean linked;
     private final boolean indexed;
@@ -31,6 +34,12 @@ final class DexWorkspace {
 
     // 空输入仅供已解码的单方法验证使用.
     DexWorkspace(List<byte[]> files) {
+        this(files, DexClassPath.empty());
+    }
+
+    // 文件列表只在本次解码期间持有.
+    DexWorkspace(List<byte[]> files, DexClassPath libraries) {
+        this.libraries = libraries;
         require(files != null && files.size() <= 64 && files.stream().noneMatch(java.util.Objects::isNull));
         var snapshot = List.copyOf(files);
         candidates = ignored -> snapshot;
@@ -39,7 +48,8 @@ final class DexWorkspace {
     }
 
     // 宿主有完整且无重复的工作区索引时仅加载命中条目, 仍由本库检查真实类定义.
-    DexWorkspace(Function<String, Optional<byte[]>> index) {
+    DexWorkspace(Function<String, Optional<byte[]>> index, DexClassPath libraries) {
+        this.libraries = libraries;
         require(index != null);
         candidates = name -> index.apply(name).map(List::of).orElseGet(List::of);
         linked = true;
@@ -74,7 +84,7 @@ final class DexWorkspace {
                 return def.get().reader().metadata(def.get().entry());
             }).node());
         }
-        return platformType(owner);
+        return libraries.node(owner).or(() -> platformType(owner));
     }
 
     // 仅当 DEX 中没有定义时补充已核对的平台继承边.
@@ -89,6 +99,74 @@ final class DexWorkspace {
                 .map(parent -> new DexHierarchy.Node(Modifier.PUBLIC, parent, List.of(), List.of(), List.of()));
     }
 
+    // 只有实际声明能证明成员类名称, 不从匿名类编号或任意美元符号推测嵌套关系.
+    String type(String descriptor) {
+        if (descriptor.contains("$")) {
+            require(DexTypes.validType(descriptor));
+            int dims = descriptor.lastIndexOf('[') + 1;
+            String name = descriptor.substring(dims + 1, descriptor.length() - 1);
+            if (libraries.contains(name) && definition(name).isEmpty()) {
+                return libraries.sourceName(name).orElseThrow(IllegalArgumentException::new) + "[]".repeat(dims);
+            }
+        }
+        return DexTypedMethod.type(descriptor);
+    }
+
+    // 发布前只复核已解码的调用地址, 也覆盖整数和异常结构化路径.
+    void verifyExternal(DexCode code, String caller, Set<Integer> addresses) {
+        if (libraries == DexClassPath.empty() || code.methods().isEmpty()) {
+            return;
+        }
+        short[] words = code.units();
+        for (int pc : addresses) {
+            int op = words[pc] & 255;
+            if (DexInvokeDecoder.width(op) == 3) {
+                var target = code.methods().get(Short.toUnsignedInt(words[pc + 1]));
+                require(target != null);
+                verifyExternalCall(code, caller, target, op, pc);
+            }
+        }
+    }
+
+    // 外部方法的实际声明可能在父类中. 检查分派种类和可见性后再使用声明的异常表.
+    private void verifyExternalCall(DexCode code, String caller, DexCode.Method target, int op, int pc) {
+        String owner = target.owner();
+        if (target.accessFlags() != -1 || !libraries.contains(owner) || definition(owner).isPresent()) {
+            return;
+        }
+        boolean stat = op == 0x71 || op == 0x77;
+        var type = node(owner).orElseThrow(IllegalArgumentException::new);
+        if (target.name().equals("<init>")) {
+            require((op == 0x70 || op == 0x76) && !Modifier.isAbstract(type.flags()));
+        } else {
+            require(op != 0x70 && op != 0x76);
+            require(stat || Modifier.isInterface(type.flags()) == (op == 0x72 || op == 0x78));
+        }
+        var method = hierarchy.method(owner, target.name(), target.descriptor(), caller, stat)
+                .orElseThrow(IllegalArgumentException::new);
+        require(libraries.contains(method.owner()) && definition(method.owner()).isEmpty());
+        for (String thrown : libraries.exceptions(method.owner(), method.name() + method.descriptor())) {
+            require(handled(code, pc, thrown));
+        }
+    }
+
+    // catch-all 可能只是 finally 的清理和重抛, 不能视为消费了受检异常.
+    private boolean handled(DexCode code, int pc, String thrown) {
+        String actual = "L" + thrown + ";";
+        if (hierarchy.assignable(actual, "Ljava/lang/RuntimeException;")
+                || hierarchy.assignable(actual, "Ljava/lang/Error;")) {
+            return true;
+        }
+        return code.exceptions().stream().anyMatch(t -> hierarchy.assignable(actual, "L" + t + ";"))
+                || code.handlers().stream().anyMatch(h -> h.start() <= pc && pc < h.end() && h.type() != null
+                && hierarchy.assignable(actual, "L" + h.type() + ";"));
+    }
+
+    // SSA 使用点和源码实参采用同一条可赋值规则.
+    boolean accepts(String actual, String expected) {
+        return actual.equals(expected) || linked && hierarchy.assignable(actual, expected);
+    }
+
     // 显式向上转型固定 Java 重载选择, 禁止用向下强转掩盖未知类型.
     String argument(DexTypedRegisters slots, int slot, String expected) {
         String actual = slots.descriptor(slot);
@@ -96,13 +174,16 @@ final class DexWorkspace {
         if (actual.equals(expected)) {
             return value;
         }
-        require(linked && hierarchy.assignable(actual, expected));
-        return "((" + DexTypedMethod.type(expected) + ") " + value + ")";
+        require(accepts(actual, expected));
+        return "((" + type(expected) + ") " + value + ")";
     }
 
     // 不跨过同名隐藏字段, 限定符仍然是 DEX 引用的接收者类型.
     DexCode.Field field(DexCode.FieldRef ref, String caller) {
-        require(ref != null && !ref.owner().contains("$") && DexTypes.validName(ref.name()));
+        require(ref != null && DexTypes.validName(ref.name()));
+        if (ref.owner().contains("$")) {
+            type("L" + ref.owner() + ";");
+        }
         var member = hierarchy.field(ref.owner(), ref.name(), ref.descriptor(), caller, false)
                 .orElseThrow(IllegalArgumentException::new);
         require((member.flags() & AccessFlags.ACC_SYNTHETIC) == 0);
@@ -132,13 +213,24 @@ final class DexWorkspace {
         require(hierarchy.method(target.owner(), "<init>", target.descriptor(), caller, false).isPresent());
     }
 
-    // 仅接受同一外部类下的匿名 Runnable, 无其他字段, 初始化逻辑或可覆盖方法.
-    String action(DexCode.Method constructor, String caller, String descriptor, String expression) {
-        String owner = constructor.owner();
+    // 匿名类不能直接用二进制名作为局部声明. 先确认接口, 发射前再验证捕获和回调实现.
+    String allocationType(String owner, String caller) {
+        if (!owner.contains("$")) {
+            return "L" + owner + ";";
+        }
         require(owner.startsWith(caller + "$") && owner.substring(caller.length() + 1).matches("[1-9][0-9]*"));
         var type = node(owner).orElseThrow(IllegalArgumentException::new);
         require((type.flags() & ~Modifier.FINAL) == 0 && "java/lang/Object".equals(type.parent())
                 && type.interfaces().equals(List.of("java/lang/Runnable")) && type.methods().size() == 2);
+        require(metadata.containsKey(owner));
+        return "Ljava/lang/Runnable;";
+    }
+
+    // 仅接受同一外部类下的匿名 Runnable, 无其他字段, 初始化逻辑或可覆盖方法.
+    String action(DexCode.Method constructor, String caller, String descriptor, String expression) {
+        String owner = constructor.owner();
+        require(allocationType(owner, caller).equals("Ljava/lang/Runnable;") && metadata.containsKey(owner));
+        var type = node(owner).orElseThrow(IllegalArgumentException::new);
         int id = metadata.get(owner).singleField();
         require(id >= 0 && type.fields().size() == 1);
         var field = type.fields().getFirst();
@@ -150,6 +242,7 @@ final class DexWorkspace {
         require(init.exceptions().isEmpty() && run.exceptions().isEmpty());
         for (var call : run.methods().values()) {
             verifyCall(call, owner, 0x6e);
+            verifyExternalCall(run, owner, call, 0x6e, -1);
         }
         return DexCapturedAction.render(owner, init, run, id, descriptor, expression);
     }

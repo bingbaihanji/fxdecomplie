@@ -33,7 +33,7 @@ record DexExceptionGraph(List<Node> nodes) {
 
     /** 先顺序解码所有指令, 再按真实边界连接两类边. 不支持或损坏的代码统一拒绝. */
     static DexExceptionGraph read(DexCode code) {
-        require(code != null && code.registers() >= 0 && code.registers() <= DexIntGraph.MAX_REGISTERS);
+        require(code != null && code.registers() >= 0 && code.registers() <= 512);
         require(code.inputs() >= 0 && code.inputs() <= code.registers() && code.outputs() >= 0
                 && code.outputs() <= 0xffff && code.handlers().size() <= MAX_HANDLERS);
         short[] words = code.units();
@@ -138,7 +138,10 @@ record DexExceptionGraph(List<Node> nodes) {
 
     // 仅接收已知格式. 不把 switch 或数组载荷当作 nop.
     private static int width(int op) {
-        if (DexCondition.supports(op)) {
+        if (DexNumeric.width(op) != 0) {
+            return DexNumeric.width(op);
+        }
+        if (DexCondition.supports(op) || op >= 0x52 && op <= 0x5f) {
             return 2;
         }
         if (isInvoke(op)) {
@@ -159,6 +162,15 @@ record DexExceptionGraph(List<Node> nodes) {
     private static void checkOperands(DexCode code, short[] words, int pc, int op) {
         int a = Short.toUnsignedInt(words[pc]) >>> 8;
         int registers = code.registers();
+        if (DexNumeric.width(op) != 0) {
+            DexNumeric.read(words, pc, registers);
+            return;
+        }
+        if (op >= 0x52 && op <= 0x5f) {
+            int width = op == 0x53 || op == 0x5a ? 2 : 1;
+            require((a & 15) + width <= registers && a >>> 4 < registers);
+            return;
+        }
         if (DexCondition.supports(op) || op == 0x28) {
             return;
         }
@@ -212,7 +224,7 @@ record DexExceptionGraph(List<Node> nodes) {
         return switch (op) {
             case 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x22, 0x27, 0x93, 0x94, 0xb3, 0xb4,
                     0xd3, 0xd4, 0xdb, 0xdc -> true;
-            default -> isInvoke(op);
+            default -> isInvoke(op) || op >= 0x52 && op <= 0x5f;
         };
     }
 

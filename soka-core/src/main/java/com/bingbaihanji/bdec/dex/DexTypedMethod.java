@@ -26,6 +26,7 @@ final class DexTypedMethod {
     private int line = 2;
 
     private final DexWorkspace workspace;
+    private DexTypedSsa ssa;
 
     // 原型和各条直线路径共享同一请求的声明.
     private DexTypedMethod(DexCode code, String owner, DexWorkspace workspace) {
@@ -83,7 +84,8 @@ final class DexTypedMethod {
         var debug = code.parameterNames();
         var roots = new HashSet<String>();
         code.methods().values().forEach(m -> roots.add(m.owner().split("/", 2)[0]));
-        boolean arrayLoop = !init && !clinit && result.equals("V") && (words[0] & 255) == 0x12;
+        boolean arrayLoop = !init && !clinit && result.equals("V") && (words[0] & 255) == 0x12
+                && words.length > 1 && (words[1] & 255) == 0x21;
         if (!code.handlers().isEmpty()) {
             require(!init && !clinit);
             roots.add("caught");
@@ -96,7 +98,7 @@ final class DexTypedMethod {
         for (var arg : proto.parameterList()) {
             String descriptor = arg.descriptorString();
             String param = named ? debug.get(params.size()) : "p" + params.size();
-            params.add(type(descriptor) + " " + param);
+            params.add(workspace.type(descriptor) + " " + param);
             slots.put(slot, descriptor, param);
             slot += DexTypedRegisters.width(descriptor);
         }
@@ -110,11 +112,11 @@ final class DexTypedMethod {
                 require(!owner.contains("$") && (flags & ~0x10007) == 0);
                 text.append(owner.substring(owner.lastIndexOf('/') + 1));
             } else {
-                text.append(type(result)).append(' ').append(name);
+                text.append(workspace.type(result)).append(' ').append(name);
             }
             text.append('(').append(String.join(", ", params)).append(") ");
             if (!code.exceptions().isEmpty()) {
-                var exceptions = code.exceptions().stream().map(t -> type("L" + t + ";")).toList();
+                var exceptions = code.exceptions().stream().map(t -> workspace.type("L" + t + ";")).toList();
                 text.append("throws ").append(String.join(", ", exceptions)).append(' ');
             }
         }
@@ -122,14 +124,18 @@ final class DexTypedMethod {
         if (arrayLoop && code.handlers().isEmpty()) {
             return DexArrayLoop.emit(code, slots, owner, text.toString());
         }
-        if (!code.handlers().isEmpty()) {
-            return new DexTypedTry(code, result, this, text.toString()).emit(slots);
+        if (!init && !clinit && code.handlers().isEmpty() && (words[0] & 255) == 0xdf) {
+            return DexPureChoice.negate(code, slots, result, text.toString());
         }
-        if (!init && !clinit && (DexCondition.supports(words[0] & 255) || (words[0] & 255) == 0xdf)) {
-            return DexPureChoice.emit(code, slots, result, text.toString());
+        ssa = new DexTypedSsa(code, owner, proto, workspace);
+        if (!code.handlers().isEmpty()) {
+            return new DexTypedTry(code, result, this, text.toString(), ssa.graph()).emit(slots);
+        }
+        if (!init && !clinit && DexCondition.supports(words[0] & 255)) {
+            return DexPureChoice.emit(code, slots, result, text.toString(), ssa, workspace);
         }
         int pc = init ? superCall() : 0;
-        straight(pc, words.length - 1, result);
+        straight(pc, words.length - 1);
         finish(words.length - 1, result, clinit || init);
         return new DexFrontend.Preview(text.append("}\n").toString(), lines, structural, java.util.List.of());
     }
@@ -137,8 +143,9 @@ final class DexTypedMethod {
     // 为单个直线区间产生相对行表. 不允许跨越 try 边界合并调用和结果.
     DexFrontend.Preview segment(int start, int end, String result, DexTypedRegisters registers, boolean returning) {
         var part = new DexTypedMethod(code, owner, workspace, registers);
+        part.ssa = ssa;
         part.line = 1;
-        part.straight(start, returning ? end - 1 : end, result);
+        part.straight(start, returning ? end - 1 : end);
         if (returning) {
             part.finish(end - 1, result, false);
         }
@@ -146,7 +153,7 @@ final class DexTypedMethod {
     }
 
     // 只接受能完整消费区间的求值序列.
-    private void straight(int pc, int end, String result) {
+    private void straight(int pc, int end) {
         while (pc < end) {
             lines.put(pc, line);
             int op = words[pc] & 255;
@@ -163,7 +170,11 @@ final class DexTypedMethod {
                 field(pc, op);
                 pc += 2;
             } else if (op >= 0x12 && op <= 0x19) {
-                pc += constant(pc, op, result);
+                pc += constant(pc, op);
+            } else if (DexNumeric.width(op) != 0) {
+                var math = DexNumeric.read(words, pc, code.registers());
+                bind(pc, math.dest(), math.result(), math.expression(slots));
+                pc += math.width();
             } else {
                 require(DexInvokeDecoder.width(op) != 0);
                 pc += invoke(pc, op);
@@ -226,7 +237,8 @@ final class DexTypedMethod {
         if (op == 0x52 + offset) {
             // 只有相邻返回且读取同一槽时才直接输出字段, 保留 volatile 的原始读取次数.
             int next = pc + 2;
-            if (next == words.length - 1 && Short.toUnsignedInt(words[next]) >>> 8 == slot) {
+            if (next == words.length - 1 && (words[next] & 255) == 0xf + kind(descriptor)
+                    && Short.toUnsignedInt(words[next]) >>> 8 == slot) {
                 slots.put(slot, descriptor, target);
                 structural.add(next);
             } else {
@@ -243,73 +255,46 @@ final class DexTypedMethod {
         int slot = Short.toUnsignedInt(words[pc]) >>> 8;
         String target = code.types().get(Short.toUnsignedInt(words[pc + 1]));
         int word = Short.toUnsignedInt(words[pc + 2]);
-        int count = word >>> 12;
-        var method = code.methods().get(Short.toUnsignedInt(words[pc + 3]));
-        require((word & 255) == 0x70 && count > 0 && count <= 5 && count <= code.outputs());
-        require(method != null && method.owner().equals(target) && method.name().equals("<init>"));
-        int encoded = Short.toUnsignedInt(words[pc + 4]) | ((word & 0xf00) << 8);
-        require((encoded & 15) == slot);
-        var proto = MethodTypeDesc.ofDescriptor(method.descriptor());
-        require(proto.returnType().descriptorString().equals("V"));
+        var call = ssa.call(pc + 2);
+        var method = call.method();
+        require((word & 255) == 0x70 && method.owner().equals(target) && method.name().equals("<init>"));
+        require(call.receiver() == slot && call.result().equals("V"));
         var args = new ArrayList<String>();
-        int index = 1;
-        for (var param : proto.parameterList()) {
-            int reg = DexInvokeDecoder.registerAt(false, encoded, index++);
-            String descriptor = param.descriptorString();
-            require(index <= count && reg != slot);
-            if (DexTypedRegisters.width(descriptor) == 2) {
-                require(index < count && DexInvokeDecoder.registerAt(false, encoded, index++) == reg + 1
-                        && reg + 1 != slot);
-            }
-            args.add(workspace.argument(slots, reg, descriptor));
+        for (var arg : call.arguments()) {
+            require(slot < arg.slot() || slot >= arg.slot() + DexTypedRegisters.width(arg.type()));
+            args.add(workspace.argument(slots, arg.slot(), arg.type()));
         }
-        require(index == count);
         structural.add(pc);
         lines.put(pc + 2, line);
         if (target.contains("$")) {
             require(args.size() == 1);
-            String action = workspace.action(method, owner, proto.parameterType(0).descriptorString(), args.getFirst());
+            String action = workspace.action(method, owner, call.arguments().getFirst().type(), args.getFirst());
             bind(pc, slot, "Ljava/lang/Runnable;", action);
         } else {
             workspace.verifyConstructor(method, owner);
             String descriptor = "L" + target + ";";
-            bind(pc, slot, descriptor, "new " + type(descriptor) + "(" + String.join(", ", args) + ")");
+            bind(pc, slot, descriptor, "new " + workspace.type(descriptor) + "(" + String.join(", ", args) + ")");
         }
         return 5;
     }
 
     // 35c/3rc 参数必须逐字吻合原型, 包括宽参数的连续高半槽.
     private int invoke(int pc, int op) {
-        var method = code.methods().get(Short.toUnsignedInt(words[pc + 1]));
-        boolean stat = op == 0x71 || op == 0x77;
+        var decoded = ssa.call(pc);
+        var method = decoded.method();
+        boolean stat = decoded.receiver() < 0;
         require(DexInvokeDecoder.validTarget(method, owner, stat, op == 0x70 || op == 0x76));
         workspace.verifyCall(method, owner, op);
         // 限定名首段被参数或局部变量遮蔽时, Java 会将静态访问绑定为表达式.
         require(!stat || !method.owner().matches("(?:p|value)[0-9]+(?:/.*)?"));
-        var proto = MethodTypeDesc.ofDescriptor(method.descriptor());
-        boolean range = op >= 0x74;
-        int a = Short.toUnsignedInt(words[pc]) >>> 8;
-        int count = range ? a : a >>> 4;
-        int encoded = Short.toUnsignedInt(words[pc + 2]) | (range ? 0 : (a & 15) << 16);
-        require(count <= code.outputs() && (range ? count + encoded <= code.registers() : count <= 5));
-        int index = 0;
-        String receiver = method.owner().replace('/', '.');
-        if (!stat) {
-            receiver = workspace.argument(slots, DexInvokeDecoder.registerAt(range, encoded, index++),
-                    "L" + method.owner() + ";");
-        }
+        String receiver = stat ? workspace.type("L" + method.owner() + ";")
+                : workspace.argument(slots, decoded.receiver(), "L" + method.owner() + ";");
         var args = new ArrayList<String>();
-        for (var param : proto.parameterList()) {
-            require(index < count);
-            int slot = DexInvokeDecoder.registerAt(range, encoded, index++);
-            args.add(workspace.argument(slots, slot, param.descriptorString()));
-            if (DexTypedRegisters.width(param.descriptorString()) == 2) {
-                require(index < count && DexInvokeDecoder.registerAt(range, encoded, index++) == slot + 1);
-            }
+        for (var arg : decoded.arguments()) {
+            args.add(workspace.argument(slots, arg.slot(), arg.type()));
         }
-        require(index == count);
         String call = receiver + "." + method.name() + "(" + String.join(", ", args) + ")";
-        String result = proto.returnType().descriptorString();
+        String result = decoded.result();
         int next = Short.toUnsignedInt(words[pc + 3]);
         if ((next & 255) >= 10 && (next & 255) <= 12) {
             require(!result.equals("V") && (next & 255) == 10 + kind(result));
@@ -321,29 +306,18 @@ final class DexTypedMethod {
         return 3;
     }
 
-    // 只有直接返回时才能用返回类型解释无类型位模式. 复用整数和宽常量解码器.
-    private int constant(int pc, int op, String descriptor) {
+    // 由同一定义的所有使用点解释位模式, 直接返回时才省略临时变量.
+    private int constant(int pc, int op) {
+        String descriptor = ssa.constantType(pc);
         boolean wide = op >= 0x16;
         int size = wide ? DexWideDecoder.width(op) : DexIntDecoder.width(op);
-        boolean returning = pc + size == words.length - 1;
-        require(returning ? (kind(descriptor) == 1) == wide : !wide);
         var scratch = new Variable[code.registers()];
         var step = wide ? DexWideDecoder.decode(words, pc, pc, scratch) : DexIntDecoder.decode(words, pc, pc, 0, scratch);
         require(step != null);
         int slot = ((Variable) step.instruction().resultValue()).slot();
-        require(!returning || slot == Short.toUnsignedInt(words[pc + size]) >>> 8);
+
         var value = (ConstantValue) step.instruction().operands().getFirst();
         long bits = ((Number) value.value()).longValue();
-        if (!returning) {
-            // 仅允许原始 int 字位作为 int 使用, 不能据此假设浮点, 布尔或空引用.
-            String type = bits == 0 ? nullArgument(pc + size, slot) : null;
-            if (type != null) {
-                bind(pc, slot, type, "null");
-            } else {
-                bind(pc, slot, "I", Long.toString(bits));
-            }
-            return size;
-        }
         String literal = switch (descriptor) {
             case "Z" -> { require(bits == 0 || bits == 1); yield Boolean.toString(bits != 0); }
             case "J" -> bits + "L";
@@ -356,32 +330,15 @@ final class DexTypedMethod {
             }
             default -> { require(kind(descriptor) == 2 && bits == 0); yield "null"; }
         };
-        // 直接返回的常量只有一个使用点, 不复制求值. 常量地址保留为结构锚点.
-        structural.add(pc);
-        slots.put(slot, descriptor, literal);
+        int next = pc + size;
+        if (next == words.length - 1 && (words[next] & 255) == 0xf + kind(descriptor)
+                && Short.toUnsignedInt(words[next]) >>> 8 == slot) {
+            structural.add(pc);
+            slots.put(slot, descriptor, literal);
+        } else {
+            bind(pc, slot, descriptor, literal);
+        }
         return size;
-    }
-
-    // 零常量仅在紧邻的调用按引用参数读取时解释为 null. 临时变量保留参数类型以固定重载.
-    private String nullArgument(int pc, int slot) {
-        int op = words[pc] & 255;
-        if (DexInvokeDecoder.width(op) == 0 || op >= 0x74) {
-            return null;
-        }
-        var target = code.methods().get(Short.toUnsignedInt(words[pc + 1]));
-        require(target != null);
-        int word = Short.toUnsignedInt(words[pc]);
-        int encoded = Short.toUnsignedInt(words[pc + 2]) | ((word & 0xf00) << 8);
-        int index = op == 0x71 ? 0 : 1;
-        for (var parameter : MethodTypeDesc.ofDescriptor(target.descriptor()).parameterList()) {
-            require(index < 5 && index < word >>> 12);
-            String descriptor = parameter.descriptorString();
-            if (DexInvokeDecoder.registerAt(false, encoded, index) == slot && kind(descriptor) == 2) {
-                return descriptor;
-            }
-            index += DexTypedRegisters.width(descriptor);
-        }
-        return null;
     }
 
     // 返回值与字段读写共用 DEX 宽度分类.
@@ -397,7 +354,7 @@ final class DexTypedMethod {
     private void bind(int pc, int slot, String descriptor, String expression) {
         String name = "value" + pc;
         slots.put(slot, descriptor, name);
-        statement(type(descriptor) + " " + name + " = " + expression);
+        statement(workspace.type(descriptor) + " " + name + " = " + expression);
     }
 
     // 语句与片段行表同步推进.

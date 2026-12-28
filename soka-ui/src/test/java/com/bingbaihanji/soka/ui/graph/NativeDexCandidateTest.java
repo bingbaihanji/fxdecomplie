@@ -38,6 +38,24 @@ class NativeDexCandidateTest {
         }
     }
 
+    /** 对照两版 Scalar 的整类候选, 逐条校验 10 个静态方法的源码和 CFG 映射. */
+    @Test
+    void crossCheckScalarMappings() throws Exception {
+        String owner = "Scalar";
+        // 固定完整签名, 避免遗漏的方法随候选一起被跳过, 也不把构造器计入样本.
+        var methods = List.of("add(FF)F", "subtract(DD)D", "toFloat(I)F", "scale(F)F", "divide(D)D", "offset(J)J",
+                "passTrue()Z", "echoBoolean(Z)Z", "passNull()Ljava/lang/Object;",
+                "echoObject(Ljava/lang/Object;)Ljava/lang/Object;");
+        for (String mode : List.of("debug", "release")) {
+            var bytes = read(owner, mode);
+            var whole = DexFrontend.assessClass(List.of(bytes), owner).preview().orElseThrow();
+            for (String key : methods) {
+                assertTrue(whole.lines().containsKey(key), mode + ": " + key);
+                verify(bytes, owner, key, whole);
+            }
+        }
+    }
+
     private static void verify(byte[] bytes, String owner, String key, DexFrontend.ClassPreview whole) throws Exception {
         String name = key.substring(0, key.indexOf('('));
         var flow = CfgAnalyzer.dexMethod(bytes, owner, name, key.substring(name.length()));

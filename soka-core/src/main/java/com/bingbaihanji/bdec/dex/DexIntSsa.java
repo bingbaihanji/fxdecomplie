@@ -1,7 +1,8 @@
 package com.bingbaihanji.bdec.dex;
 
 import java.util.Arrays;
-import java.util.BitSet;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 
@@ -39,58 +40,125 @@ final class DexIntSsa {
             return Optional.empty();
         }
         int steps = 0;
-        for (var block : blocks) {
+        int size = 0;
+        int[] starts = new int[blocks.size()];
+        for (int i = 0; i < blocks.size(); i++) {
+            var block = blocks.get(i);
             if (block == null || block.steps() == null || block.successors() == null
+                    || block.successors().size() > DexIntGraph.MAX_BLOCKS
                     || block.steps().size() > DexIntGraph.MAX_INSTRUCTIONS - steps) {
                 return Optional.empty();
             }
+            starts[i] = size;
             steps += block.steps().size();
+            size += Math.max(1, block.steps().size());
         }
-
         var result = new DexIntSsa(registers, parameterCount, steps);
-        var flow = new Flow(registers * blocks.size(), parameterCount + steps);
-        var predecessors = new BitSet[blocks.size()];
-        Arrays.setAll(predecessors, i -> new BitSet(blocks.size()));
+        try {
+            return result.bind(blocks, starts, size) ? Optional.of(result) : Optional.empty();
+        } catch (IllegalArgumentException invalid) {
+            // 任一前驱未初始化, 或共享 SSA 传播超预算.
+            return Optional.empty();
+        }
+    }
+
+    // 用稠密序号适配合并调用和空块, 原始 pc 仍是对外的唯一地址.
+    private boolean bind(List<Block> blocks, int[] starts, int size) {
+        var nodes = new ArrayList<DexExceptionGraph.Node>(size);
+        var destinations = new HashMap<Integer, Integer>();
+        int[] ordinal = new int[pcs.length];
+        // 按真实写入编号, 不让空块和无写入指令改变既有局部变量名.
+        int[] definitions = new int[size];
+        int definition = registers - parameterStart;
         int index = 0;
-        int definition = parameterCount;
-        for (int b = 0; b < blocks.size(); b++) {
-            var block = blocks.get(b);
+        for (var block : blocks) {
+            var exits = new ArrayList<Integer>();
             for (Integer next : block.successors()) {
                 if (next == null || next < 0 || next >= blocks.size()) {
-                    return Optional.empty();
+                    return false;
                 }
-                predecessors[next].set(b);
+                exits.add(starts[next]);
             }
-            int base = b * registers;
+            if (block.steps().isEmpty()) {
+                nodes.add(new DexExceptionGraph.Node(nodes.size(), 1, exits, List.of()));
+            }
+            int remaining = block.steps().size();
             for (var step : block.steps()) {
-                if (step == null || step.pc() < 0 || (index > 0 && step.pc() <= result.pcs[index - 1])
+                if (step == null || step.pc() < 0 || (index > 0 && step.pc() <= pcs[index - 1])
                         || step.reads() == null || step.reads().size() > DexIntGraph.MAX_REGISTERS
                         || step.write() < -1 || step.write() >= registers) {
-                    return Optional.empty();
+                    return false;
                 }
-                result.pcs[index] = step.pc();
+                int id = nodes.size();
+                ordinal[index] = id;
+                pcs[index] = step.pc();
                 int[] operands = new int[2 * step.reads().size()];
                 int pos = 0;
                 for (Integer reg : step.reads()) {
                     if (reg == null || reg < 0 || reg >= registers) {
-                        return Optional.empty();
+                        return false;
                     }
-                    operands[pos++] = reg;
-                    operands[pos++] = flow.use(base + reg);
+                    operands[pos] = reg;
+                    pos += 2;
                 }
-                result.reads[index] = operands;
-                // 即使源和目的相同, 本次写入也从独立定义开始.
+                reads[index] = operands;
                 if (step.write() >= 0) {
-                    flow.lastWrite[base + step.write()] = definition;
-                    result.writes[index] = definition++;
+                    destinations.put(id, step.write());
+                    definitions[id] = definition++;
+                    writes[index] = definitions[id];
                 }
+                var edges = --remaining == 0 ? exits : List.of(id + 1);
+                nodes.add(new DexExceptionGraph.Node(id, 1, edges, List.of()));
                 index++;
             }
         }
-        if (!flow.mergeInputs(predecessors, registers, result.parameterStart) || !result.bind(flow)) {
-            return Optional.empty();
+        var ssa = DexExceptionSsa.analyzeFlow(new DexExceptionGraph(nodes), registers,
+                registers - parameterStart, destinations);
+        return group(ssa, ordinal, definitions);
+    }
+
+    // 只对实际读取合并到达定义, 先覆盖再读的槽不产生 PHI. 参数优先作为代表.
+    private boolean group(DexExceptionSsa ssa, int[] ordinal, int[] definitions) {
+        int[] parent = new int[registers + definitions.length];
+        Arrays.setAll(parent, i -> i);
+        int budget = 1_048_576;
+        for (int i = 0; i < pcs.length; i++) {
+            for (int j = 0; j < reads[i].length; j += 2) {
+                var incoming = ssa.sources(ordinal[i], reads[i][j]);
+                budget -= incoming.size();
+                if (incoming.isEmpty() || budget < 0) {
+                    return false;
+                }
+                int group = -1;
+                for (int source : incoming) {
+                    int id = source < 0 ? parameter(-1 - source) : definitions[source];
+                    int next = root(parent, id);
+                    if (group >= 0) {
+                        parent[Math.max(group, next)] = Math.min(group, next);
+                    }
+                    group = parent[next];
+                }
+                reads[i][j + 1] = group;
+            }
         }
-        return Optional.of(result);
+        // 不让先处理的读取保留后续汇合前的临时编号.
+        for (int i = 0; i < pcs.length; i++) {
+            if (writes[i] >= 0) {
+                writes[i] = root(parent, writes[i]);
+            }
+            for (int j = 1; j < reads[i].length; j += 2) {
+                reads[i][j] = root(parent, reads[i][j]);
+            }
+        }
+        return true;
+    }
+
+    private static int root(int[] parent, int id) {
+        while (parent[id] != id) {
+            parent[id] = parent[parent[id]];
+            id = parent[id];
+        }
+        return id;
     }
 
     // 查询写入前的读取组, 非该指令的源槽返回 -1.
@@ -116,97 +184,5 @@ final class DexIntSsa {
     // 参数定义编号最小, 合并后仍是所在组的代表.
     int parameter(int reg) {
         return reg >= parameterStart && reg < registers ? reg - parameterStart : -1;
-    }
-
-    // 全部回边接入后再解析代表, 不让早期读取保留临时编号.
-    private boolean bind(Flow flow) {
-        for (int i = 0; i < pcs.length; i++) {
-            if (writes[i] >= 0) {
-                writes[i] = flow.root(writes[i]);
-            }
-            for (int j = 1; j < reads[i].length; j += 2) {
-                int group = flow.root(reads[i][j]);
-                // 防止缺少真实来源的孤立环泄漏入口占位编号.
-                if (group >= flow.firstEntry) {
-                    return false;
-                }
-                reads[i][j] = group;
-            }
-        }
-        return true;
-    }
-
-    /** 每个块槽用一个入口占位定义, 反向求活跃性时同步合并 PHI 等式. */
-    private static final class Flow {
-        // 槽索引为 block * registers + reg, 未写时沿用入口定义
-        private final int[] lastWrite;
-        // 定义依次为参数, 指令写入, 块入口
-        private final int firstEntry;
-        private final int[] parent;
-        // 每个活跃入口只入队一次
-        private final BitSet live;
-        private final int[] pending;
-        private int tail;
-
-        // 按模型上界分配原生数组, 不为每条边复制定义集合.
-        private Flow(int slots, int firstEntry) {
-            this.firstEntry = firstEntry;
-            lastWrite = new int[slots];
-            Arrays.fill(lastWrite, -1);
-            live = new BitSet(slots);
-            pending = new int[slots];
-            parent = new int[firstEntry + slots];
-            Arrays.setAll(parent, i -> i);
-        }
-
-        // 块内写入截断活跃性, 否则将需求传到块入口.
-        private int use(int slot) {
-            if (lastWrite[slot] >= 0) {
-                return lastWrite[slot];
-            }
-            if (!live.get(slot)) {
-                live.set(slot);
-                pending[tail++] = slot;
-            }
-            return firstEntry + slot;
-        }
-
-        // 工作队列耗尽即达到固定点. 已连接的入口随并查集传递后续定义, 环上无需重复扫描.
-        private boolean mergeInputs(BitSet[] predecessors, int registers, int parameterStart) {
-            for (int head = 0; head < tail; head++) {
-                int slot = pending[head];
-                int block = slot / registers;
-                int reg = slot % registers;
-                int entry = firstEntry + slot;
-                // 块 0 除真实回边外还有虚拟入边, 首轮只能读取参数.
-                if (block == 0) {
-                    if (reg < parameterStart) {
-                        return false;
-                    }
-                    merge(entry, reg - parameterStart);
-                }
-                var incoming = predecessors[block];
-                for (int p = incoming.nextSetBit(0); p >= 0; p = incoming.nextSetBit(p + 1)) {
-                    merge(entry, use(p * registers + reg));
-                }
-            }
-            return true;
-        }
-
-        // 同槽合并时保留较早的真实定义, 参数优先于写入, 写入优先于入口.
-        private void merge(int a, int b) {
-            int left = root(a);
-            int right = root(b);
-            parent[Math.max(left, right)] = Math.min(left, right);
-        }
-
-        // 迭代压缩路径, 避免深回边链递归.
-        private int root(int id) {
-            while (parent[id] != id) {
-                parent[id] = parent[parent[id]];
-                id = parent[id];
-            }
-            return id;
-        }
     }
 }

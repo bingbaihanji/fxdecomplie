@@ -12,7 +12,7 @@ import java.util.Set;
 final class DexExceptionSsa {
     // 与异常图的展开上限一致, 共享处理器也按实际边数计费.
     private static final int MAX_EXCEPTION_EDGES = 65_536;
-    // 每个位集至多含 256 个入口位和 2048 个写入位, 另限制回边导致的重复传播.
+    // 每个状态至多含 512 个入口位, 最多 2304 个指令和占位位和 512 个尾槽位, 另限制回边传播.
     private static final int MAX_WORK = 1_048_576;
 
     // 输入占据末尾的寄存器槽.
@@ -21,6 +21,8 @@ final class DexExceptionSsa {
     private final int[] pcs;
     // 每个槽的定义掩码, 包括一个表示输入或未定义的入口位.
     private final BitSet[] definitions;
+    // 宽参数和宽写入的定义位, 只标记首槽.
+    private final BitSet wide = new BitSet();
     // 每条指令执行前的全部到达定义, null 表示从入口不可达.
     private final BitSet[] before;
 
@@ -34,45 +36,76 @@ final class DexExceptionSsa {
 
     /** 写入表只列出有目的槽的指令, 不推断操作码或寄存器类型. */
     static DexExceptionSsa analyze(DexExceptionGraph graph, int registers, int inputs, Map<Integer, Integer> writes) {
-        require(graph != null && writes != null && registers >= 0 && registers <= DexIntGraph.MAX_REGISTERS);
+        require(registers <= DexIntGraph.MAX_REGISTERS);
+        return analyzeWide(graph, registers, inputs, writes, Set.of(), Set.of());
+    }
+
+    /** 写入表按地址记录首槽, wideWrites 指定宽写入地址, wideInputs 指定宽参数的绝对首槽. */
+    static DexExceptionSsa analyzeWide(DexExceptionGraph graph, int registers, int inputs,
+                                       Map<Integer, Integer> writes, Set<Integer> wideWrites, Set<Integer> wideInputs) {
+        return build(graph, registers, inputs, writes, wideWrites, wideInputs, false);
+    }
+
+    // 整数 IR 使用稠密编号, 每个空块可增加一个占位节点, switch 允许多个出口.
+    static DexExceptionSsa analyzeFlow(DexExceptionGraph graph, int registers, int inputs, Map<Integer, Integer> writes) {
+        return build(graph, registers, inputs, writes, Set.of(), Set.of(), true);
+    }
+
+    private static DexExceptionSsa build(DexExceptionGraph graph, int registers, int inputs,
+                                         Map<Integer, Integer> writes, Set<Integer> wideWrites,
+                                         Set<Integer> wideInputs, boolean flow) {
+        require(graph != null && writes != null && registers >= 0 && registers <= 512);
         require(inputs >= 0 && inputs <= registers);
+        require(wideWrites != null && wideWrites.size() <= writes.size());
+        require(wideInputs != null && wideInputs.size() <= inputs / 2);
         var nodes = graph.nodes();
-        require(!nodes.isEmpty() && nodes.size() <= DexIntGraph.MAX_INSTRUCTIONS && writes.size() <= nodes.size());
+        int limit = DexIntGraph.MAX_INSTRUCTIONS + (flow ? DexIntGraph.MAX_BLOCKS : 0);
+        require(!nodes.isEmpty() && nodes.size() <= limit && writes.size() <= nodes.size());
         var result = new DexExceptionSsa(registers, inputs, nodes.size());
-        int[][] targets = result.indexGraph(nodes);
+        int[][] targets = result.indexGraph(nodes, flow);
         int[] slots = result.indexWrites(writes);
+        result.indexWidths(slots, wideWrites, wideInputs);
         result.propagate(nodes, targets, slots);
         return result;
     }
 
-    /** 返回执行前可见的写入地址, 输入用 -1-register 表示. 不可达或任一路径未定义时拒绝查询. */
+    /** 返回执行前可见的同宽定义, 输入用 -1-register 表示. 任一路径未定义, 读尾槽或宽值残缺时拒绝查询. */
     Set<Integer> sources(int pc, int register) {
         require(register >= 0 && register < definitions.length);
         BitSet state = before[index(pc)];
-        require(state != null);
+        require(state != null && !state.get(tailBit(register)));
         var sources = new LinkedHashSet<Integer>();
-        if (state.get(register)) {
-            // 即使回边或其他前驱提供了定义, 也不能掩盖未初始化的入口路径.
-            require(register >= inputStart);
-            sources.add(-1 - register);
-        }
         BitSet mask = definitions[register];
-        for (int bit = mask.nextSetBit(definitions.length); bit >= 0; bit = mask.nextSetBit(bit + 1)) {
-            if (state.get(bit)) {
-                sources.add(pcs[bit - definitions.length]);
+        boolean isWide = false;
+        for (int bit = mask.nextSetBit(0); bit >= 0; bit = mask.nextSetBit(bit + 1)) {
+            if (!state.get(bit)) {
+                continue;
             }
+            require(sources.isEmpty() || isWide == wide.get(bit));
+            isWide = wide.get(bit);
+            // 入口位在局部槽上代表未初始化, 不能被其他前驱的定义掩盖.
+            require(bit != register || register >= inputStart);
+            sources.add(bit == register ? -1 - register : pcs[bit - definitions.length]);
+        }
+        if (isWide) {
+            // 仅有尾槽标记还不够, 另一条路径可能在该槽写入了独立定义.
+            require(state.get(tailBit(register + 1)) && !state.intersects(definitions[register + 1]));
         }
         return Collections.unmodifiableSet(sources);
     }
 
     // 先建立地址索引, 再校验并转换所有边, 包括不可达指令的后继.
-    private int[][] indexGraph(List<DexExceptionGraph.Node> nodes) {
+    private int[][] indexGraph(List<DexExceptionGraph.Node> nodes, boolean flow) {
         require(nodes.getFirst().pc() == 0);
         int remaining = MAX_EXCEPTION_EDGES;
+        int normal = MAX_EXCEPTION_EDGES + nodes.size();
         long end = 0;
         for (int i = 0; i < nodes.size(); i++) {
             var node = nodes.get(i);
-            require(node.pc() >= end && node.width() > 0 && node.next().size() <= 2);
+            require(node.pc() >= end && node.width() > 0);
+            require(node.next().size() <= (flow ? DexIntGraph.MAX_BLOCKS : 2));
+            normal -= node.next().size();
+            require(normal >= 0);
             end = (long) node.pc() + node.width();
             pcs[i] = node.pc();
             require(node.handlers().size() <= remaining);
@@ -114,11 +147,35 @@ final class DexExceptionSsa {
         return slots;
     }
 
+    // 定义位之后每槽保留一个尾槽标记, 首槽被覆盖后残留的尾槽仍不可读.
+    private int tailBit(int register) {
+        return definitions.length + pcs.length + register;
+    }
+
+    // 校验宽值边界并初始化入口, 宽参数的尾槽没有独立的参数编号.
+    private void indexWidths(int[] slots, Set<Integer> wideWrites, Set<Integer> wideInputs) {
+        int registers = definitions.length;
+        BitSet entry = new BitSet(registers + pcs.length);
+        entry.set(0, registers);
+        for (Integer reg : wideInputs) {
+            require(reg != null && reg >= inputStart && reg < registers - 1);
+            require(entry.get(reg) && !wide.get(reg + 1));
+            wide.set(reg);
+            entry.clear(reg + 1);
+            entry.set(tailBit(reg + 1));
+        }
+        before[0] = entry;
+        for (Integer pc : wideWrites) {
+            require(pc != null);
+            int i = index(pc);
+            require(slots[i] >= 0 && slots[i] < registers - 1);
+            wide.set(registers + i);
+        }
+    }
+
     // 从方法入口迭代到不动点, 仅在前驱带来新定义时重新调度后继.
     private void propagate(List<DexExceptionGraph.Node> nodes, int[][] targets, int[] slots) {
         var pending = new LinkedHashSet<Integer>();
-        before[0] = new BitSet(definitions.length + pcs.length);
-        before[0].set(0, definitions.length);
         pending.add(0);
         int budget = MAX_WORK;
         while (!pending.isEmpty()) {
@@ -130,8 +187,15 @@ final class DexExceptionSsa {
             if (slots[i] >= 0) {
                 // 只有正常完成才杀死同槽的旧定义, 不可原地修改异常边所需的入口状态.
                 outgoing = (BitSet) incoming.clone();
-                outgoing.andNot(definitions[slots[i]]);
-                outgoing.set(definitions.length + i);
+                int reg = slots[i];
+                int bit = definitions.length + i;
+                outgoing.andNot(definitions[reg]);
+                outgoing.clear(tailBit(reg));
+                outgoing.set(bit);
+                if (wide.get(bit)) {
+                    outgoing.andNot(definitions[reg + 1]);
+                    outgoing.set(tailBit(reg + 1));
+                }
             }
             int exceptional = nodes.get(i).handlers().size();
             for (int edge = 0; edge < targets[i].length; edge++) {

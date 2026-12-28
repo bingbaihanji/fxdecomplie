@@ -20,8 +20,9 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
     record Field(String name, String descriptor, int flags) {}
     record Method(String key, int flags, int offset, MethodTypeDesc proto, List<String> exceptions) {}
 
-    static Assessment assess(List<byte[]> files, String owner) {
-        if (files == null || files.isEmpty() || files.size() > 64 || owner == null || owner.length() > 512
+    // 先验证唯一声明, 再为整类共享解析上下文.
+    static Assessment assess(List<byte[]> files, String owner, DexClassPath libraries) {
+        if (libraries == null || files == null || files.isEmpty() || files.size() > 64 || owner == null || owner.length() > 512
                 || !DexTypes.validOwner(owner) || !owner.chars().allMatch(c -> c >= 32 && c < 127)) {
             return reject(Status.INVALID_INPUT);
         }
@@ -49,7 +50,7 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
             return reject(Status.NOT_FOUND);
         }
         try {
-            return found.layout().assemble(owner, new DexWorkspace(files));
+            return found.layout().assemble(owner, new DexWorkspace(files, libraries));
         } catch (IllegalArgumentException | IndexOutOfBoundsException | BufferUnderflowException invalid) {
             return reject(Status.UNSUPPORTED_CLASS);
         }
@@ -70,7 +71,7 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
         text.append("class ").append(owner.substring(split + 1)).append(" {\n");
         for (var field : fields) {
             modifiers(text.append("    "), field.flags);
-            text.append(DexTypedMethod.type(field.descriptor)).append(' ').append(field.name).append(";\n");
+            text.append(workspace.type(field.descriptor)).append(' ').append(field.name).append(";\n");
         }
         int count = (int) text.toString().lines().count();
         var rows = new HashMap<String, Map<Integer, Integer>>();

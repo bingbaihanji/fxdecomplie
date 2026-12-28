@@ -15,34 +15,34 @@ final class DexPureChoice {
         throw new AssertionError();
     }
 
-    static DexFrontend.Preview emit(DexCode code, DexTypedRegisters slots, String result, String header) {
+    static DexFrontend.Preview negate(DexCode code, DexTypedRegisters slots, String result, String header) {
+        short[] words = code.units();
+        // xor-int/lit8 仅在已证明源为 boolean 且立即数为 1 时等价于逻辑非.
+        require(words.length == 3 && result.equals("Z") && words[1] >>> 8 == 1);
+        require((words[2] & 255) == 0x0f && (words[2] & 0xff00) == (words[0] & 0xff00));
+        require(Short.toUnsignedInt(words[0]) >>> 8 < code.registers());
+        String expression = "!" + slots.read(words[1] & 255, result);
+        return new DexFrontend.Preview(header + "    return " + expression + ";\n}\n", Map.of(0, 2, 2, 2),
+                java.util.Set.of(2), List.of());
+    }
+
+    static DexFrontend.Preview emit(DexCode code, DexTypedRegisters slots, String result, String header,
+                                    DexTypedSsa ssa, DexWorkspace workspace) {
         short[] words = code.units();
         var lines = new HashMap<Integer, Integer>();
-        String expression;
-        if ((words[0] & 255) == 0xdf) {
-            // xor-int/lit8 仅在已证明源为 boolean 且立即数为 1 时等价于逻辑非.
-            require(words.length == 3 && result.equals("Z") && words[1] >>> 8 == 1);
-            require((words[2] & 255) == 0x0f && (words[2] & 0xff00) == (words[0] & 0xff00));
-            require(Short.toUnsignedInt(words[0]) >>> 8 < code.registers());
-            expression = "!" + slots.read(words[1] & 255, result);
-            lines.put(0, 2);
-            lines.put(2, 2);
-        } else {
-            var graph = DexExceptionGraph.read(code);
-            var nodes = new HashMap<Integer, DexExceptionGraph.Node>();
-            for (var node : graph.nodes()) {
-                nodes.put(node.pc(), node);
-            }
-            var test = DexCondition.read(words, 0, code.registers()).orElseThrow(IllegalArgumentException::new);
-            lines.put(0, 2);
-            String yes = arm(2, slots.copy(), result, words, nodes, lines);
-            String no = arm(test.target(), slots.copy(), result, words, nodes, lines);
-            require(nodes.keySet().equals(lines.keySet()));
-            boolean invert = yes.equals("false") && no.equals("true");
-            String predicate = predicate(slots, test, !invert);
-            expression = invert || yes.equals("true") && no.equals("false") ? predicate
-                    : predicate + " ? " + yes + " : " + no;
+        var nodes = new HashMap<Integer, DexExceptionGraph.Node>();
+        for (var node : ssa.graph().nodes()) {
+            nodes.put(node.pc(), node);
         }
+        var test = DexCondition.read(words, 0, code.registers()).orElseThrow(IllegalArgumentException::new);
+        lines.put(0, 2);
+        String yes = arm(2, slots.copy(), result, words, nodes, lines, ssa, workspace);
+        String no = arm(test.target(), slots.copy(), result, words, nodes, lines, ssa, workspace);
+        require(nodes.keySet().equals(lines.keySet()));
+        boolean invert = yes.equals("false") && no.equals("true");
+        String predicate = predicate(slots, test, !invert);
+        String expression = invert || yes.equals("true") && no.equals("false") ? predicate
+                : predicate + " ? " + yes + " : " + no;
         var structural = new HashSet<>(lines.keySet());
         structural.remove(0);
         return new DexFrontend.Preview(header + "    return " + expression + ";\n}\n", lines, structural, List.of());
@@ -50,7 +50,8 @@ final class DexPureChoice {
 
     // 只允许严格前向单后继. 可共享尾部, 不得有未消费的代码或其他副作用.
     private static String arm(int pc, DexTypedRegisters slots, String result, short[] words,
-                              Map<Integer, DexExceptionGraph.Node> nodes, Map<Integer, Integer> lines) {
+                              Map<Integer, DexExceptionGraph.Node> nodes, Map<Integer, Integer> lines,
+                              DexTypedSsa ssa, DexWorkspace workspace) {
         while (true) {
             var node = nodes.get(pc);
             int op = words[pc] & 255;
@@ -63,14 +64,20 @@ final class DexPureChoice {
                     default -> 0x0f;
                 };
                 require(expected == op);
-                return slots.read(a, result);
+                return workspace.argument(slots, a, result);
             }
             if (op >= 1 && op <= 9) {
                 slots.move(words, pc);
             } else if (op == 0x12) {
                 int value = words[pc] >> 12;
-                require(result.equals("I") || result.equals("Z") && (value == 0 || value == 1));
-                slots.put(a & 15, result, result.equals("I") ? Integer.toString(value) : Boolean.toString(value != 0));
+                String type = ssa.constantType(pc);
+                String literal = switch (type.charAt(0)) {
+                    case 'I' -> Integer.toString(value);
+                    case 'Z' -> { require(value == 0 || value == 1); yield Boolean.toString(value != 0); }
+                    case 'L', '[' -> { require(value == 0); yield "null"; }
+                    default -> throw new IllegalArgumentException();
+                };
+                slots.put(a & 15, type, literal);
             } else {
                 require(op >= 0x28 && op <= 0x2a);
             }
