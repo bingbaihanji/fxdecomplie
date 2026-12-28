@@ -18,9 +18,11 @@ import org.slf4j.LoggerFactory;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.CancellationException;
 
@@ -39,25 +41,46 @@ public final class BdecDecompiler implements Decompiler {
     private static final Logger log = LoggerFactory.getLogger(BdecDecompiler.class);
 
     /** 独立方法预览, 按可执行指令序号索引片段内的零基行. 不能用作整类 SourceMap. */
-    public record MethodPreview(List<String> lines, List<Integer> rows) {
+    public record MethodPreview(List<String> lines, List<Integer> rows, Set<Integer> structural) {
+        /** 兼容只有精确位置的片段. */
+        public MethodPreview(List<String> lines, List<Integer> rows) {
+            this(lines, rows, Set.of());
+        }
+
+        /** structural 只存放结构推断的指令序号, 不用源码行号代替指令序号. */
         public MethodPreview {
             lines = List.copyOf(lines);
             rows = List.copyOf(rows);
+            structural = Set.copyOf(structural);
+        }
+
+        /** 同一行可以关联多个块, 只要块内有真实来源即计为精确命中. */
+        public boolean exactAt(int row, int start, int end) {
+            for (int i = start; i < end; i++) {
+                if (rows.get(i) == row && !structural.contains(i)) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
     /** 两个解码器必须在每条指令的 code-unit 地址上达成一致. 否则只保留原图和 Smali. */
     public static Optional<MethodPreview> preview(byte[] dex, String owner, String name, MethodFlow flow) {
-        if (flow.instructions().isEmpty() || !flow.handlers().isEmpty()) {
+        if (flow.instructions().isEmpty()) {
             return Optional.empty();
         }
         try {
             return DexFrontend.decompile(dex, owner, name + flow.descriptor()).flatMap(fragment -> {
-                if (fragment.lines().size() != flow.instructions().size()) {
+                // 两侧独立解析的有序异常表必须逐项相同, 包括半开区间, 入口和 catch-all.
+                var protections = fragment.protections().stream().map(h ->
+                        new MethodFlow.Handler(h.start(), h.end(), h.target(), h.type())).toList();
+                if (!protections.equals(flow.handlers()) || fragment.lines().size() != flow.instructions().size()) {
                     return Optional.empty();
                 }
                 var lines = fragment.source().lines().toList();
                 var rows = new ArrayList<Integer>(flow.instructions().size());
+                var structural = new HashSet<Integer>();
                 var seen = new BitSet(lines.size());
                 var paired = new BitSet(flow.instructions().size());
                 int previous = -1;
@@ -67,19 +90,27 @@ public final class BdecDecompiler implements Decompiler {
                     if (offset <= previous || row < 0 || row >= lines.size()) {
                         return Optional.empty();
                     }
-                    // 多个偏移共享源码行仅限同一基本块内紧邻的 invoke / move-result 对.
                     int index = rows.size();
-                    if (seen.get(row)) {
-                        if (!instruction.opcode().startsWith("move-result") || rows.getLast() != row
+                    boolean result = instruction.opcode().startsWith("move-result");
+                    if (fragment.structural().contains(offset)) {
+                        // 合并的分配, 清理副本和跳板可共享锚点, 但不能冒充调用结果.
+                        if (result) {
+                            return Optional.empty();
+                        }
+                        structural.add(index);
+                    } else if (seen.get(row)) {
+                        // 精确位置仅允许同一基本块中相邻的 invoke / move-result 共享.
+                        if (!result || rows.getLast() != row || structural.contains(index - 1)
                                 || offset - previous != 3 || flow.transfers().containsKey(index - 1)
                                 || !flow.instructions().get(index - 1).opcode().startsWith("invoke-")) {
                             return Optional.empty();
                         }
                         paired.set(index);
-                    } else if (instruction.opcode().startsWith("move-result")) {
+                    } else if (result) {
                         return Optional.empty();
+                    } else {
+                        seen.set(row);
                     }
-                    seen.set(row);
                     previous = offset;
                     rows.add(row);
                 }
@@ -87,7 +118,12 @@ public final class BdecDecompiler implements Decompiler {
                         .anyMatch(target -> paired.get(target.index()))) {
                     return Optional.empty();
                 }
-                return Optional.of(new MethodPreview(lines, rows));
+                for (var handler : protections) {
+                    if (paired.get(handler.start()) || paired.get(handler.end()) || paired.get(handler.handler())) {
+                        return Optional.empty();
+                    }
+                }
+                return Optional.of(new MethodPreview(lines, rows, structural));
             });
         } catch (RuntimeException | LinkageError ex) {
             log.debug("忽略不可用的原生 DEX 方法预览: {}.{}", owner, name, ex);

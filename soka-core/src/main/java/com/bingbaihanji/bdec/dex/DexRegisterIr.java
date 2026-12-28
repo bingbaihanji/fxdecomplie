@@ -59,7 +59,8 @@ final class DexRegisterIr {
     }
 
     static Optional<Program> decode(DexCode code, String[] parameters, String owner) {
-        if (parameters.length > code.registers()) {
+        // 普通 CFG 不能忽略受保护区间或把处理器当作普通基本块.
+        if (!code.handlers().isEmpty() || parameters.length > code.registers()) {
             return Optional.empty();
         }
         short[] words = code.units();

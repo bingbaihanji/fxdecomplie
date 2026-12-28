@@ -266,7 +266,7 @@ final class DexCodeReader {
         int tries = dex.getChar(code + 6);
         int debug = dex.getInt(code + 8);
         int count = dex.getInt(code + 12);
-        require(tries == 0 && inputs <= registers && count > 0 && count <= MAX_UNITS);
+        require(inputs <= registers && count > 0 && count <= MAX_UNITS);
         checkData(code + 16, 2 * count);
         if (debug != 0) {
             checkData(debug, 1);
@@ -282,13 +282,23 @@ final class DexCodeReader {
         require(inputs == expected);
         short[] units = new short[count];
         dex.position(code + 16).asShortBuffer().get(units);
-        var references = readReferences(units, classEntry, declarations);
-        return new DexCode(flags, registers, inputs, units, declared, references, outputs);
+        var allocations = new HashMap<Integer, String>();
+        var references = readReferences(units, classEntry, declarations, allocations);
+        var handlers = DexTryTable.read(dex, code + 16 + 2 * count, count, tries, this::classOwner);
+        return new DexCode(flags, registers, inputs, units, declared, references, outputs, handlers, allocations);
     }
 
-    // 只收集当前代码中完整的普通 invoke 指令, 同一 method_id 只解析一次.
+    // 异常类型和 new-instance 均要求非数组类引用.
+    private String classOwner(int id) {
+        String type = typeText(id);
+        require(type.startsWith("L") && DexTypes.validType(type));
+        return type.substring(1, type.length() - 1);
+    }
+
+    // 只收集当前代码中完整的调用和分配指令, 同一 method_id 只解析一次.
     private Map<Integer, DexCode.Method> readReferences(short[] units, int classEntry,
-                                                        Map<Integer, Integer> declarations) {
+                                                        Map<Integer, Integer> declarations,
+                                                        Map<Integer, String> allocations) {
         var calls = new HashMap<Integer, Integer>();
         for (int pc = 0; pc < units.length;) {
             int op = units[pc] & 0xff;
@@ -297,7 +307,9 @@ final class DexCodeReader {
             if (width == 0 || width > units.length - pc) {
                 break;
             }
-            if (invokeWidth != 0) {
+            if (op == 0x22) {
+                allocations.computeIfAbsent(Short.toUnsignedInt(units[pc + 1]), this::classOwner);
+            } else if (invokeWidth != 0) {
                 // 3rc 与 35c 分派顺序相同. 同一目标的分派互相冲突时不提供引用.
                 int kind = op >= 0x74 ? op - 6 : op;
                 calls.merge(Short.toUnsignedInt(units[pc + 1]), kind, (a, b) -> a.equals(b) ? a : -1);
@@ -316,18 +328,24 @@ final class DexCodeReader {
                 int ownerId = dex.getChar(entry);
                 String type = typeText(ownerId);
                 String name = memberText(dex.getInt(entry + 4), MAX_MEMBER_NAME);
-                require(type.startsWith("L") && DexTypes.validType(type) && DexTypes.validName(name));
+                boolean constructor = name.equals("<init>") && kind == 0x70;
+                require(type.startsWith("L") && DexTypes.validType(type) && (constructor || DexTypes.validName(name)));
                 int flags = -1;
                 int current = dex.getInt(classEntry);
                 if (ownerId == current) {
                     flags = declarations.getOrDefault(id, -1);
                     boolean isInterface = (dex.getInt(classEntry + 4) & AccessFlags.ACC_INTERFACE) != 0;
-                    require(validMethodFlags(flags) && kind == dispatch(flags, isInterface));
+                    if (constructor) {
+                        require(!isInterface && DexConstructorPairs.validFlags(flags));
+                    } else {
+                        require(validMethodFlags(flags) && kind == dispatch(flags, isInterface));
+                    }
                 } else {
                     // 重复的 type_id 不能把未声明的本类方法伪装成外部引用.
                     require(!typeMatches(current, type));
                 }
                 String descriptor = referenceDescriptor(dex.getChar(entry + 2));
+                require(!constructor || descriptor.endsWith(")V"));
                 references.put(id, new DexCode.Method(type.substring(1, type.length() - 1), name, descriptor, flags));
             } catch (IllegalArgumentException | BufferUnderflowException invalid) {
                 // 不返回残缺引用, 由调用解码器拒绝缺少元数据的指令.
@@ -345,6 +363,9 @@ final class DexCodeReader {
         }
         return switch (op) {
             case 0 -> word == 0 ? 1 : 0;
+            case 7, 8, 9 -> op - 6; // move-object*
+            case 0x0d, 0x1d, 0x1e, 0x27 -> 1; // move-exception, monitor-*, throw
+            case 0x22 -> 2; // new-instance
             case 0x0a, 0x0b, 0x0c, 0x0e, 0x0f, 0x10, 0x11 -> 1; // move-result*, return*
             case 0x28, 0x29, 0x2a -> op - 0x28 + 1; // goto*
             case 0x2b, 0x2c -> 3; // switch

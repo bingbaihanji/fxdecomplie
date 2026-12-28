@@ -1,10 +1,26 @@
 package com.bingbaihanji.bdec.dex;
 
+import java.util.List;
 import java.util.Map;
 
 /** 只保存当前方法的代码单元和成员元数据, 不持有 DEX 缓冲区. */
 record DexCode(int accessFlags, int registers, int inputs, short[] units, Map<Integer, Field> fields,
-               Map<Integer, Method> methods, int outputs) {
+               Map<Integer, Method> methods, int outputs, List<Handler> handlers, Map<Integer, String> types) {
+    /** code-unit 半开区间. type 为内部名, null 表示最后的 catch-all. */
+    record Handler(int start, int end, int target, String type) {}
+
+    // 未提供分配类型时禁止猜测 new-instance 的类.
+    DexCode(int flags, int registers, int inputs, short[] units, Map<Integer, Field> fields,
+            Map<Integer, Method> methods, int outputs, List<Handler> handlers) {
+        this(flags, registers, inputs, units, fields, methods, outputs, handlers, Map.of());
+    }
+
+    // 普通控制流没有保护区间.
+    DexCode(int flags, int registers, int inputs, short[] units, Map<Integer, Field> fields,
+            Map<Integer, Method> methods, int outputs) {
+        this(flags, registers, inputs, units, fields, methods, outputs, List.of());
+    }
+
     /** 本类实例字段或静态数组字段及其写入限制. */
     record Field(String name, String descriptor, boolean isFinal, boolean isStatic) {
         // 旧调用方只提供实例字段.
@@ -36,6 +52,8 @@ record DexCode(int accessFlags, int registers, int inputs, short[] units, Map<In
         units = units.clone();
         fields = Map.copyOf(fields);
         methods = Map.copyOf(methods);
+        handlers = List.copyOf(handlers);
+        types = Map.copyOf(types);
     }
 
     /** 返回副本, 避免调用方修改已读取的代码. */

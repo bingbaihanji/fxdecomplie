@@ -129,12 +129,12 @@ final class DexInvokeDecoder {
     }
 
     // 按字索引读取 3rc 连续寄存器或 35c 的四位寄存器号.
-    private static int registerAt(boolean range, int encoded, int index) {
+    static int registerAt(boolean range, int encoded, int index) {
         return range ? encoded + index : (encoded >>> (4 * index)) & 15;
     }
 
     // 外部引用缺少声明标志时只信任普通分派, direct 必须有本类私有实例方法的证据.
-    private static boolean validTarget(DexCode.Method method, String owner, boolean isStatic, boolean direct) {
+    static boolean validTarget(DexCode.Method method, String owner, boolean isStatic, boolean direct) {
         if (method == null || method.descriptor() == null || !DexTypes.validOwner(method.owner())
                 || !DexTypes.validName(method.name()) || isStatic && method.owner().indexOf('$') >= 0) {
             return false;

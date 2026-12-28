@@ -3,12 +3,17 @@ package com.bingbaihanji.soka.ui.graph;
 import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
 import com.bingbaihanji.soka.bytecode.MethodFlow;
 import com.bingbaihanji.soka.decompiler.BdecDecompiler;
+import com.bingbaihanji.soka.decompiler.BdecDecompiler.MethodPreview;
 import com.bingbaihanji.soka.service.navigation.JavaFlowSource;
 import com.bingbaihanji.soka.service.navigation.JavaSymbolResolver;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -46,7 +51,111 @@ class CfgSourceMapTest {
             assertTrue(guarded.lines().get(guarded.rows().get(1)).contains(" / "));
             assertTrue(guarded.rows().stream().noneMatch(i -> guarded.lines().get(i).strip().startsWith("joined")));
             var handler = CfgAnalyzer.dexMethod(bytes, "Tiny", "fail", "(I)I");
-            assertTrue(BdecDecompiler.preview(bytes, "Tiny", "fail", handler).isEmpty());
+            var fail = BdecDecompiler.preview(bytes, "Tiny", "fail", handler).orElseThrow();
+            assertTrue(fail.structural().isEmpty());
+            assertTrue(fail.lines().get(fail.rows().get(1)).contains(" / "));
+            assertTrue(fail.lines().get(fail.rows().get(1) + 1).contains("catch (java.lang.ArithmeticException"));
+            assertTrue(fail.lines().get(fail.rows().getLast()).strip().startsWith("return "));
+        }
+    }
+
+    // 两种 D8 布局都要保留构造行的所有块, 但只有初始化调用是精确来源.
+    @Test
+    void nativeProtectedRowsKeepEveryMatchingBlock() throws Exception {
+        for (boolean debug : List.of(true, false)) {
+            String sample = debug ? "/dex/Protected-debug.dex" : "/dex/Protected-release.dex";
+            try (var in = getClass().getResourceAsStream(sample)) {
+                byte[] bytes = in.readAllBytes();
+                var create = protectedPreview(bytes, "create", List.of(7, 10, 13, 14));
+                assertTrue(create.lines().get(create.rows().getFirst()).contains("new Probe("));
+                assertEquals(create.rows().getFirst(), create.rows().get(6));
+                var locked = protectedPreview(bytes, "locked", List.of(0, 1, 3, 5));
+                assertTrue(locked.lines().get(locked.rows().getFirst()).contains("synchronized (this)"));
+                assertSharedRow(locked, "}", 3, 5, 6, 7);
+
+                // 期望值按原始 code-unit 地址列出, 不把处理器前缀和异常清理副本算作精确指令.
+                var check = protectedPreview(bytes, "check", debug
+                        ? List.of(0, 1, 4, 5, 6, 14, 17, 20, 21, 22, 24, 26, 27, 30, 33, 34, 37,
+                                49, 52, 65, 68, 69, 76, 79)
+                        : List.of(0, 1, 4, 5, 13, 16, 19, 20, 21, 24, 25, 28, 31, 42, 45, 50, 53, 54, 59, 62));
+                int allocation = debug ? 5 : 4;
+                assertSharedRow(check, "new Probe(", allocation, allocation + 5);
+                assertTrue(check.lines().get(check.rows().get(debug ? 22 : 17)).contains("Protected.close("));
+                if (debug) {
+                    assertSharedRow(check, "finally", 24, 25, 26, 27, 28);
+                    assertSharedRow(check, "IllegalArgumentException", 38, 39, 40, 50, 51, 52, 53, 54, 55);
+                    assertSharedRow(check, "SecurityException", 35, 36, 37, 41, 42, 43, 44, 45, 46);
+                } else {
+                    assertSharedRow(check, "finally", 19, 20, 21, 22);
+                    assertSharedRow(check, "IllegalArgumentException", 36, 37, 38, 39);
+                    assertSharedRow(check, "SecurityException", 29, 30, 31, 32);
+                }
+            }
+        }
+    }
+
+    // 按指令序号检查共享的结构锚点, 不依赖声明行数.
+    private static void assertSharedRow(MethodPreview preview, String token, int first, int... others) {
+        int row = preview.rows().get(first);
+        assertTrue(preview.lines().get(row).contains(token));
+        for (int index : others) {
+            assertEquals(row, preview.rows().get(index));
+        }
+    }
+
+    // 从真实 Smali 构图并逐行反查, 同一行的结构块不能借用其他块的精确标记.
+    private static MethodPreview protectedPreview(byte[] bytes, String name, List<Integer> exactOffsets)
+            throws Exception {
+        var flow = CfgAnalyzer.dexMethod(bytes, "Protected", name, name.equals("check") ? "(IIII)I" : "(I)I");
+        var graph = CfgAnalyzer.analyzeDex("Protected", name, flow);
+        var map = new CfgSourceMap(graph);
+        var preview = BdecDecompiler.preview(bytes, "Protected", name, flow).orElseThrow();
+        var code = flow.instructions();
+        assertEquals(code.size(), preview.rows().size());
+        assertEquals(exactOffsets, IntStream.range(0, code.size()).filter(i -> !preview.structural().contains(i))
+                .mapToObj(i -> code.get(i).dexOffset()).toList(), name);
+        for (int row : preview.rows().stream().distinct().toList()) {
+            assertTrue(row >= 0 && row < preview.lines().size());
+            var matches = graph.blocks().values().stream()
+                    .filter(b -> preview.rows().subList(b.start(), b.end()).contains(row)).toList();
+            var indices = IntStream.range(0, code.size()).filter(i -> preview.rows().get(i) == row).boxed().toList();
+            assertEquals(Set.copyOf(indices.stream().flatMap(i -> map.atInstruction(i).stream()).toList()),
+                    Set.copyOf(matches));
+            var exact = indices.stream().filter(i -> !preview.structural().contains(i)).toList();
+            for (var block : matches) {
+                assertEquals(exact.stream().anyMatch(i -> block.start() <= i && i < block.end()),
+                        preview.exactAt(row, block.start(), block.end()));
+            }
+            if (name.equals("check") && preview.lines().get(row).contains("new Probe(")) {
+                assertEquals(3, matches.size());
+            }
+            if (exact.size() > 1 || !exact.isEmpty() && code.get(exact.getLast()).opcode().equals("move-result")) {
+                assertEquals(List.of(exact.getFirst(), exact.getFirst() + 1), exact);
+                assertEquals(map.atInstruction(exact.getFirst()), map.atInstruction(exact.getLast()));
+                assertTrue(code.get(exact.getFirst()).opcode().startsWith("invoke-"));
+                assertEquals("move-result", code.get(exact.getLast()).opcode());
+            }
+        }
+        return preview;
+    }
+
+    // 指令完全相同也不能接受损坏的保护范围或颠倒的同区间捕获顺序.
+    @Test
+    void nativePreviewRejectsCorruptOrReorderedHandlers() throws Exception {
+        try (var in = getClass().getResourceAsStream("/dex/Protected-debug.dex")) {
+            byte[] bytes = in.readAllBytes();
+            var check = CfgAnalyzer.dexMethod(bytes, "Protected", "check", "(IIII)I");
+            var handlers = new ArrayList<>(check.handlers());
+            Collections.swap(handlers, 0, 1);
+            var wrong = new MethodFlow(check.descriptor(), check.instructions(), check.transfers(), handlers);
+            assertTrue(BdecDecompiler.preview(bytes, "Protected", "check", wrong).isEmpty());
+
+            // locked 的指令起点是 1036, 9 个代码单元加对齐后为 try_item, 将 insn_count 清零.
+            var locked = CfgAnalyzer.dexMethod(bytes, "Protected", "locked", "(I)I");
+            int count = 1036 + 20 + 4;
+            assertEquals(5, bytes[count]);
+            bytes[count] = 0;
+            assertTrue(BdecDecompiler.preview(bytes, "Protected", "locked", locked).isEmpty());
         }
     }
 

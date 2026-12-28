@@ -9,7 +9,9 @@ import com.bingbaihanji.bdec.type.JavaType;
 
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.Optional;
 
 /** 原生 DEX 方法前端. 直接读取 code_item, 不转换为 class, 不与 JVM 偏移混用. */
@@ -19,11 +21,26 @@ public final class DexFrontend {
         throw new AssertionError();
     }
 
+    /** 原始异常表按指令序号表示, end 不含尾, type 为内部名或 null. */
+    public record Protection(int start, int end, int target, String type) {}
+
     /** 方法片段和从 DEX 代码单元偏移到片段内行号的映射. 行号从 1 开始. */
-    public record Preview(String source, Map<Integer, Integer> lines) {
+    public record Preview(String source, Map<Integer, Integer> lines, Set<Integer> structural,
+                          List<Protection> protections) {
+        /** 普通方法只有精确位置, 不含异常区间. */
+        public Preview(String source, Map<Integer, Integer> lines) {
+            this(source, lines, Set.of(), List.of());
+        }
+
         /** 固化映射, 不保留输入字节或中间模型. */
         public Preview {
             lines = Map.copyOf(lines);
+            // structural 只标记被结构化消除的 code-unit, 不作为精确指令来源.
+            structural = Set.copyOf(structural);
+            protections = List.copyOf(protections);
+            if (!lines.keySet().containsAll(structural)) {
+                throw new IllegalArgumentException();
+            }
         }
     }
 
@@ -52,6 +69,9 @@ public final class DexFrontend {
             }
             String[] names = new String[params.length()];
             Arrays.setAll(names, i -> "p" + i);
+            if (!code.handlers().isEmpty() || !code.types().isEmpty()) {
+                return DexProtectedEmitter.emit(code, owner, name, names);
+            }
             return DexRegisterIr.decode(code, names, owner).flatMap(program -> emit(flags, name, names, program));
         });
     }

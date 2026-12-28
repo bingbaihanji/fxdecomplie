@@ -96,7 +96,22 @@ public final class DexCfgNavigation {
 
     /** 片段反查与编辑器使用同一个选块状态, 不把片段行号传给整类定位. */
     public void installPreview(MethodPreview preview) {
-        dialog.installPreview(graph, preview, matches -> reveal(matches, -1));
+        dialog.installPreview(graph, preview, (matches, row) -> {
+            selectBlocks(matches);
+            if (matches.isEmpty()) {
+                status.setText(I18nUtil.getString("cfg.noBlock"));
+                return;
+            }
+            if (matches.size() == 1) {
+                var block = matches.getFirst();
+                boolean exact = preview.exactAt(row, block.start(), block.end());
+                status.setText(I18nUtil.getString(exact ? "cfg.fragmentExact" : "cfg.fragmentInferred", row + 1));
+                return;
+            }
+            // 多块反查按片段本身的来源统计, 整类源码的行号不适用于这里.
+            long exact = matches.stream().filter(block -> preview.exactAt(row, block.start(), block.end())).count();
+            status.setText(I18nUtil.getString("cfg.multiple", matches.size(), exact, matches.size() - exact, 0));
+        });
     }
 
     // 关闭窗口后不允许编辑器的事件处理器继续保留图形和指令快照.
@@ -154,10 +169,15 @@ public final class DexCfgNavigation {
     }
 
     // 同一行的多个基本块同时高亮, 不隐式选中第一项.
-    private void reveal(List<Range> matches, int javaRow) {
+    private void selectBlocks(List<Range> matches) {
         sequence++;
         selected = matches.size() == 1 ? matches.getFirst() : null;
         dialog.revealBlocks(graph, matches);
+    }
+
+    // 从原始编辑器反查时才以整类源码行为匹配条件.
+    private void reveal(List<Range> matches, int javaRow) {
+        selectBlocks(matches);
         if (selected != null) {
             describe(selected, javaRow);
         } else if (matches.isEmpty()) {

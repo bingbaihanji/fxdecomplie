@@ -24,6 +24,7 @@ import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.ToggleButton;
+import javafx.scene.control.Tooltip;
 import javafx.scene.image.WritableImage;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -37,8 +38,10 @@ import javax.imageio.ImageIO;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.util.BitSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /**
@@ -350,7 +353,8 @@ public class GraphDialog extends Dialog<Void> {
     }
 
     /** 片段页签只在两个解码器位置完全匹配时出现, 不覆盖原始指令或编辑器的整类定位. */
-    void installPreview(CfgAnalyzer.Graph graph, MethodPreview preview, Consumer<List<CfgAnalyzer.Range>> reveal) {
+    void installPreview(CfgAnalyzer.Graph graph, MethodPreview preview,
+                        BiConsumer<List<CfgAnalyzer.Range>, Integer> reveal) {
         if (cfgCanvas == null || !graph.dex() || preview.rows().size() != cfgListing.getItems().size()) {
             return;
         }
@@ -359,6 +363,9 @@ public class GraphDialog extends Dialog<Void> {
         source.setStyle(cfgListing.getStyle());
         source.setFixedCellSize(22);
         source.getItems().setAll(preview.lines());
+        if (!preview.structural().isEmpty()) {
+            markPreviewRows(source, preview);
+        }
         source.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
         cfgDetails.getChildren().remove(cfgListing);
         var tabs = new TabPane(new Tab(I18nUtil.getString("cfg.instructions"), cfgListing),
@@ -391,7 +398,46 @@ public class GraphDialog extends Dialog<Void> {
             int row = cell.getIndex();
             var matches = graph.blocks().values().stream()
                     .filter(range -> preview.rows().subList(range.start(), range.end()).contains(row)).toList();
-            reveal.accept(matches);
+            reveal.accept(matches, row);
+        });
+    }
+
+    // 按片段行分别汇总两类指令, 只有同一行同时命中两类才是混合映射.
+    private static void markPreviewRows(ListView<String> source, MethodPreview preview) {
+        var inferred = new BitSet(preview.lines().size());
+        var exact = new BitSet(preview.lines().size());
+        for (int index = 0; index < preview.rows().size(); index++) {
+            var rows = preview.structural().contains(index) ? inferred : exact;
+            rows.set(preview.rows().get(index));
+        }
+        // 同类行共享提示, 避免滚动时反复创建弹窗.
+        var inferredTip = new Tooltip(I18nUtil.getString("cfg.previewInferred"));
+        var mixedTip = new Tooltip(I18nUtil.getString("cfg.previewMixed"));
+        source.setCellFactory(list -> new ListCell<>() {
+            // 固定标记栏宽度, 保留源码原文和缩进对齐.
+            private final Label marker = new Label();
+
+            {
+                marker.setMinWidth(18);
+                marker.textFillProperty().bind(textFillProperty());
+                marker.setMouseTransparent(true);
+            }
+
+            // 虚拟单元格复用时清除上一行的标记和提示.
+            @Override
+            protected void updateItem(String line, boolean empty) {
+                super.updateItem(line, empty);
+                setText(empty ? null : line);
+                setGraphic(empty ? null : marker);
+                marker.setText(null);
+                setTooltip(null);
+                int row = getIndex();
+                if (!empty && row >= 0 && inferred.get(row)) {
+                    boolean mixed = exact.get(row);
+                    marker.setText(mixed ? "=≈" : "≈");
+                    setTooltip(mixed ? mixedTip : inferredTip);
+                }
+            }
         });
     }
 
