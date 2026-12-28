@@ -230,7 +230,18 @@ class NativeDexCandidateTest {
             var files = List.of(client, box);
             var whole = DexFrontend.assessClass(files, owner).preview().orElseThrow();
             assertEquals(methods, whole.lines().keySet());
-            assertTrue(DexFrontend.assessClass(files, "example/GenericBox").preview().isEmpty());
+            // 第二个文件的泛型声明已能独立还原, 但方法地址仍然只能取自它自己的指令表.
+            String boxOwner = "example/GenericBox";
+            var generic = DexFrontend.assessClass(files, boxOwner).preview().orElseThrow();
+            assertTrue(generic.source().contains("class GenericBox<E>"));
+            assertTrue(generic.source().contains("public E value()"));
+            assertEquals(Set.of("<init>()V", "value()Ljava/lang/Object;", "identity(Ljava/lang/Object;)Ljava/lang/Object;",
+                    "wrap(Ljava/lang/Object;)Ljava/util/List;", "first(Ljava/util/List;)Ljava/lang/Object;"),
+                    generic.lines().keySet());
+            for (String key : generic.lines().keySet()) {
+                verify(box, boxOwner, key, generic);
+            }
+            assertEquals(DexFrontend.Status.DUPLICATE, DexFrontend.assessClass(List.of(client, box, box), boxOwner).status());
             var apk = dir.resolve(mode + ".apk");
             writeApk(apk, files);
             try (var workspace = ApkWorkspaceLoader.load(apk.toFile(), mode)) {

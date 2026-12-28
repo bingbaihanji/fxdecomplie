@@ -3,7 +3,7 @@ package com.bingbaihanji.bdec.dex;
 import java.util.ArrayList;
 import java.util.List;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** D8 直线资源获取与逆序释放. 不假定类实现 AutoCloseable, 保留显式异常抑制协议. */
 record DexResourceStack(List<Layer> layers, int body, int result, int ret) {

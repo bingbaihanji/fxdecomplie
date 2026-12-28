@@ -1,5 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
+
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.LinkedHashMap;
@@ -163,12 +165,5 @@ final class DexCatchArms {
     private static int next(DexExceptionGraph.Node node) {
         require(node.next().size() == 1 && node.next().getFirst() > node.pc());
         return node.next().getFirst();
-    }
-
-    // 无法证明等价时拒绝整个方法.
-    private static void require(boolean valid) {
-        if (!valid) {
-            throw new IllegalArgumentException();
-        }
     }
 }

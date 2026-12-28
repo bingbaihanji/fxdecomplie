@@ -5,7 +5,7 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 35c/3rc 调用的实参首槽. 约束与发射共用一次原型和宽参数校验. */
 record DexTypedCall(DexCode.Method method, int receiver, List<Argument> arguments, String result) {

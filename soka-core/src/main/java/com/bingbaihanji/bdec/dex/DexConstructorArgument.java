@@ -3,7 +3,7 @@ package com.bingbaihanji.bdec.dex;
 import java.util.ArrayList;
 import java.util.List;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 分配和初始化之间单次消费的数值表达式. 只改变当前直线段的槽快照, 不提前执行调用. */
 record DexConstructorArgument(int init, int slot, int callPc, List<Integer> arithmetic) {

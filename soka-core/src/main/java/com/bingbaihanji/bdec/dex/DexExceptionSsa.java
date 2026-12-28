@@ -1,5 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
+
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
@@ -224,12 +226,5 @@ final class DexExceptionSsa {
         int i = Arrays.binarySearch(pcs, pc);
         require(i >= 0);
         return i;
-    }
-
-    // 统一拒绝非法模型, 无效查询和超预算传播.
-    private static void require(boolean valid) {
-        if (!valid) {
-            throw new IllegalArgumentException();
-        }
     }
 }

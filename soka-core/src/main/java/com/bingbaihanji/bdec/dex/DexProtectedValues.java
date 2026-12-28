@@ -1,5 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
+
 import com.bingbaihanji.bdec.ir.ConstantValue;
 import com.bingbaihanji.bdec.ir.Variable;
 import com.bingbaihanji.bdec.type.JavaType;
@@ -282,12 +284,5 @@ final class DexProtectedValues {
             }
         }
         return new Call(method, receiver, List.copyOf(args), constructor);
-    }
-
-    // 类型缺失或合流冲突统一回退整个方法.
-    private static void require(boolean valid) {
-        if (!valid) {
-            throw new IllegalArgumentException();
-        }
     }
 }

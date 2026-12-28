@@ -5,7 +5,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 从已验证的创建点绑定匿名类捕获值. 方法体仍独立执行指令和成员检查. */
 record DexAnonymous(List<String> declarations, String expression) {

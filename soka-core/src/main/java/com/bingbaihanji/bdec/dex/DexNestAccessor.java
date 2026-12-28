@@ -6,7 +6,7 @@ import java.lang.constant.MethodTypeDesc;
 import java.lang.reflect.Modifier;
 import java.util.List;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 以原始名称和完整原型核验合成访问器, 仅在源码层使用别名或展开已证实的桥接体. */
 final class DexNestAccessor {

@@ -1,5 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
+import com.bingbaihanji.bdec.dex.DexTypeConstraints.Use;
+
 import java.lang.constant.MethodTypeDesc;
 import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
@@ -11,12 +13,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 按定义而非槽号求解类型. 正常边和异常边共享同一张指令图, PHI 的每个来源都必须满足使用点. */
 final class DexTypedSsa {
-    private record Use(int pc, int slot, String type) {}
-
     private final DexExceptionGraph graph;
     private final DexWorkspace workspace;
     private final String owner;
@@ -27,11 +27,8 @@ final class DexTypedSsa {
     private final Map<Integer, Integer> moves = new HashMap<>();
     private final Map<Integer, String> types = new HashMap<>();
     private final Set<Integer> constants = new HashSet<>();
-    // 按定义地址标记需要在使用点分别定型的空引用, 不按寄存器号传播.
-    private final BitSet sharedNulls = new BitSet();
-    // 仅记录可逐使用点重放的紧凑整数, 不能把普通整数变量当作布尔或引用.
-    private final BitSet sharedIntegers = new BitSet();
-    private final Map<Integer, String> joinedReturns = new HashMap<>();
+    // 只保留求解结果, 不持有求解器的工作集合.
+    private final DexTypeConstraints.Result constraints;
     private final Map<Integer, DexArrayOp> arrays = new java.util.LinkedHashMap<>();
     private final Map<Integer, DexFilledArray> filled = new HashMap<>();
     private final Map<Integer, DexReferenceOp> references = new HashMap<>();
@@ -51,15 +48,16 @@ final class DexTypedSsa {
     // 泛型输入按定义编号绑定, 不能因两者擦除相同而把不同的类型变量视为相等.
     DexTypedSsa(DexCode code, String owner, MethodTypeDesc proto, DexWorkspace workspace,
                 DexGenericSignature signature, DexGenericBindings bindings) {
-        this(code, owner, proto, workspace, signature, bindings, new DexDiagnostic.Progress());
+        this(new DexMethodAnalysis(code), owner, proto, workspace, signature, bindings, new DexDiagnostic.Progress());
     }
 
-    DexTypedSsa(DexCode code, String owner, MethodTypeDesc proto, DexWorkspace workspace,
+    DexTypedSsa(DexMethodAnalysis analysis, String owner, MethodTypeDesc proto, DexWorkspace workspace,
                 DexGenericSignature signature, DexGenericBindings bindings, DexDiagnostic.Progress progress) {
+        var code = analysis.code;
         this.workspace = workspace;
         this.owner = owner;
         progress.stage = DexDiagnostic.Reason.INSTRUCTION_GRAPH;
-        graph = DexExceptionGraph.read(code);
+        graph = analysis.graph();
         progress.stage = DexDiagnostic.Reason.REGISTER_TYPES;
         var parameters = new HashMap<Integer, String>();
         var wideInputs = new HashSet<Integer>();
@@ -107,9 +105,8 @@ final class DexTypedSsa {
             progress.stage = DexDiagnostic.Reason.REGISTER_TYPES;
         }
         reaching = DexExceptionSsa.analyzeWide(graph, code.registers(), code.inputs(), writes, wideWrites, wideInputs);
-        resolveArrays(words);
-        constrainBooleanChoices(words);
-        solve(reaching, workspace, owner, words);
+        constraints = new DexTypeConstraints(reaching, moves, wideWrites, constants, types)
+                .resolve(graph, words, arrays, uses, workspace, owner);
         inputs = solveLiveness(words, code.registers());
         for (var node : graph.nodes()) {
             int pc = node.pc();
@@ -136,7 +133,7 @@ final class DexTypedSsa {
 
     // 只在返回上下文使用更具体的公共类型, 调用实参仍需按声明类型固定重载.
     String returnType(int pc, String fallback) {
-        return joinedReturns.getOrDefault(pc, fallback);
+        return constraints.joinedReturns().getOrDefault(pc, fallback);
     }
 
     DexExceptionGraph graph() {
@@ -180,12 +177,12 @@ final class DexTypedSsa {
 
     // 同一定义同时具有不同引用类型或引用与整数约束.
     boolean sharedNull(int pc) {
-        return pc >= 0 && sharedNulls.get(pc);
+        return pc >= 0 && constraints.sharedNulls().contains(pc);
     }
 
     // 每个定义独立保存类型证据, 不让后续的槽复用改变解释.
     boolean sharedInteger(int pc) {
-        return pc >= 0 && sharedIntegers.get(pc);
+        return pc >= 0 && constraints.sharedIntegers().contains(pc);
     }
 
     // 被隐藏的构造器标记必须来自唯一的零常量, 不能跳过普通引用求值.
@@ -301,54 +298,6 @@ final class DexTypedSsa {
             uses.add(new Use(pc, math.left(), math.input()));
             if (math.right() >= 0) {
                 uses.add(new Use(pc, math.right(), math.rightInput()));
-            }
-        }
-    }
-
-    // 读取和写入都使用执行前的数组定义. 没有唯一分量类型时不猜测 aget 是 int 还是 float.
-    private void resolveArrays(short[] words) {
-        int budget = 65536;
-        for (var entry : arrays.entrySet()) {
-            int pc = entry.getKey();
-            var op = entry.getValue();
-            if (op.op() == 0x23) {
-                if (pc + 2 < words.length && (words[pc + 2] & 255) == 0x26) {
-                    DexArrayPayload.verifyLength(words, pc, op.index(), reaching);
-                }
-                continue;
-            }
-            var pending = new ArrayDeque<>(reaching.sources(pc, op.array()));
-            var seen = new HashSet<Integer>();
-            var descriptors = new HashSet<String>();
-            while (!pending.isEmpty()) {
-                require(--budget >= 0);
-                int definition = pending.removeFirst();
-                if (!seen.add(definition)) {
-                    continue;
-                }
-                if (moves.containsKey(definition)) {
-                    pending.addAll(reaching.sources(definition, moves.get(definition)));
-                } else {
-                    String actual = types.get(definition);
-                    require(actual != null && actual.startsWith("["));
-                    descriptors.add(actual);
-                }
-            }
-            require(!descriptors.isEmpty());
-            String descriptor;
-            if (descriptors.size() == 1) {
-                descriptor = descriptors.iterator().next();
-            } else {
-                // 只有读长度和读引用可使用公共数组类型. 写入和基本类型读取仍要求所有来源完全一致.
-                require(op.op() == 0x21 || op.op() == 0x46);
-                descriptor = workspace.joinReferences(descriptors, "Ljava/lang/Object;", owner);
-                require(descriptor.startsWith("["));
-            }
-            uses.add(new Use(pc, op.array(), descriptor));
-            if (op.store()) {
-                uses.add(new Use(pc, op.value(), op.component(descriptor)));
-            } else if (op.op() != 0x21) {
-                types.put(pc, op.component(descriptor));
             }
         }
     }
@@ -511,102 +460,6 @@ final class DexTypedSsa {
         writes.put(pc, slot);
         if (wide) {
             wideWrites.add(pc);
-        }
-    }
-
-    // 只重放已证明无副作用的 const/4. 先检查每个目标的值域, 再合并来源, 不依赖遍历顺序.
-    private void constrainConstant(int source, short word, String expected) {
-        require(wideWrites.contains(source) == (DexTypedRegisters.width(expected) == 2));
-        boolean reference = expected.startsWith("L") || expected.startsWith("[");
-        boolean compact = (word & 255) == 0x12;
-        int bits = word >> 12;
-        if (compact) {
-            require(!reference || bits == 0);
-            require(!expected.equals("Z") || bits == 0 || bits == 1);
-            require(!expected.equals("C") || bits >= 0);
-        }
-        String prior = types.putIfAbsent(source, expected);
-        if (prior != null && !prior.equals(expected)) {
-            boolean priorReference = prior.startsWith("L") || prior.startsWith("[");
-            require(compact && (reference || "IZBSC".contains(expected)) && (priorReference || "IZBSC".contains(prior)));
-            if (reference || priorReference) {
-                sharedNulls.set(source);
-            }
-            if (!reference || !priorReference) {
-                sharedIntegers.set(source);
-            }
-            types.put(source, sharedInteger(source) ? "I" : "Ljava/lang/Object;");
-        }
-    }
-
-    // 与已知布尔定义判等时, 只为完全由紧凑常量组成的 PHI 添加布尔约束. 不改写普通整数比较.
-    private void constrainBooleanChoices(short[] words) {
-        for (var node : graph.nodes()) {
-            int pc = node.pc();
-            int op = words[pc] & 255;
-            if (op != 0x32 && op != 0x33) {
-                continue;
-            }
-            int left = words[pc] >>> 8 & 15;
-            int right = Short.toUnsignedInt(words[pc]) >>> 12;
-            boolean knownLeft = knownBoolean(pc, left);
-            if (!knownLeft && !knownBoolean(pc, right)) {
-                continue;
-            }
-            int slot = knownLeft ? right : left;
-            var sources = reaching.sources(pc, slot);
-            if (sources.size() > 1 && sources.stream().allMatch(s -> constants.contains(s) && (words[s] & 255) == 0x12)) {
-                uses.add(new Use(pc, slot, "Z"));
-            }
-        }
-    }
-
-    // 只用原型或已解析的指令类型作为证据, 不根据寄存器号推测类型.
-    private boolean knownBoolean(int pc, int slot) {
-        var definitions = reaching.sources(pc, slot);
-        return definitions.size() == 1 && "Z".equals(types.get(definitions.iterator().next()));
-    }
-
-    // 各使用点分别穿透 move 链, 不让另一条路径的已访问标记截断 PHI. 所有遍历共享总预算.
-    private void solve(DexExceptionSsa ssa, DexWorkspace workspace, String owner, short[] words) {
-        int budget = 65_536;
-        for (Use root : uses) {
-            var pending = new ArrayDeque<Use>();
-            var seen = new HashSet<Use>();
-            var references = new HashSet<String>();
-            pending.add(root);
-            while (!pending.isEmpty()) {
-                var use = pending.removeFirst();
-                if (!seen.add(use)) {
-                    continue;
-                }
-                var sources = ssa.sources(use.pc(), use.slot());
-                budget -= sources.size();
-                require(!sources.isEmpty() && budget >= 0);
-                for (int source : sources) {
-                    if (moves.containsKey(source)) {
-                        // 穿透复制前核对指令类别, 避免窄复制被追溯成完整宽值或异常对象.
-                        require(wideWrites.contains(source) == (DexTypedRegisters.width(use.type()) == 2));
-                        require(((words[source] & 255) >= 7) == (use.type().startsWith("L") || use.type().startsWith("[")));
-                        pending.add(new Use(source, moves.get(source), use.type()));
-                    } else if (constants.contains(source)) {
-                        constrainConstant(source, words[source], use.type());
-                    } else {
-                        String actual = types.get(source);
-                        require(actual != null && (workspace.accepts(actual, use.type())
-                                || DexNumeric.acceptsShortPromotion(words[root.pc()] & 255, actual, use.type())));
-                        if (actual.startsWith("L") || actual.startsWith("[")) {
-                            references.add(actual);
-                        }
-                    }
-                }
-            }
-            if (references.size() > 1) {
-                String joined = workspace.joinReferences(references, root.type(), owner);
-                if ((words[root.pc()] & 255) == 0x11) {
-                    joinedReturns.put(root.pc(), joined);
-                }
-            }
         }
     }
 }

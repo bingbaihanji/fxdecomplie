@@ -1,5 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
+
 import com.bingbaihanji.bdec.dex.DexExceptionGraph.Node;
 
 import java.util.ArrayDeque;
@@ -117,12 +119,5 @@ final class DexNaturalLoops {
             }
         }
         return body;
-    }
-
-    // 拒绝不满足分析前提的图, 与指令图读取器保持一致.
-    private static void require(boolean valid) {
-        if (!valid) {
-            throw new IllegalArgumentException();
-        }
     }
 }

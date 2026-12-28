@@ -6,7 +6,7 @@ import java.util.List;
 import java.util.StringJoiner;
 import java.util.TreeSet;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 只合并直线代码中等长的新数组与紧邻的 fill-array-data. 数据区不参加 CFG 或异常 SSA. */
 final class DexArrayPayload {

@@ -2,7 +2,7 @@ package com.bingbaihanji.bdec.dex;
 
 import java.util.Map;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 末尾回跳之前的单一返回区间. 循环内只发射退出边, 带副作用的返回前缀在循环后只执行一次. */
 record DexLoopTail(int condition, int exit, int after, int skipped) {

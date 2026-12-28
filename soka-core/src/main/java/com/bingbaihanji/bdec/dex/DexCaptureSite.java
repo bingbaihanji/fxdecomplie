@@ -4,7 +4,7 @@ import java.lang.reflect.Modifier;
 import java.util.HashMap;
 import java.util.Set;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 只追踪外围方法的 this 槽. 同类型参数, 重写后的输入和无法证明身份的别名都不能当作外围实例. */
 final class DexCaptureSite {

@@ -1,6 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 import static java.util.Map.entry;
 
 import java.lang.reflect.Modifier;

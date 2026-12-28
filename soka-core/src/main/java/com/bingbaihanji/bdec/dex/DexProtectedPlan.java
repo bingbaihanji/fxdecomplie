@@ -1,5 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
+
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
@@ -24,7 +26,13 @@ final class DexProtectedPlan {
 
     // 结构推断仅用于前向无环子集, 不覆盖普通方法的循环实现.
     DexProtectedPlan(DexCode code, String owner) {
-        var graph = DexExceptionGraph.read(code);
+        this(new DexMethodAnalysis(code), owner);
+    }
+
+    // 结构化回退和发布校验使用同一张只读图.
+    DexProtectedPlan(DexMethodAnalysis analysis, String owner) {
+        var code = analysis.code;
+        var graph = analysis.graph();
         words = code.units();
         var indexes = new HashMap<Integer, Integer>();
         for (var node : graph.nodes()) {
@@ -184,12 +192,5 @@ final class DexProtectedPlan {
     // 仅在已验证的节点起点取操作码.
     int op(int pc) {
         return words[pc] & 255;
-    }
-
-    // 任一不一致均阻止发布整段预览.
-    static void require(boolean valid) {
-        if (!valid) {
-            throw new IllegalArgumentException();
-        }
     }
 }

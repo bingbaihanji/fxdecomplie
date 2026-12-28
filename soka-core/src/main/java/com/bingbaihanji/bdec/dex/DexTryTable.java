@@ -1,5 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
+
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -133,12 +135,5 @@ final class DexTryTable {
             return (int) value;
         }
         throw new IllegalArgumentException();
-    }
-
-    // 将异常表格式错误统一交给方法读取入口处理.
-    private static void require(boolean valid) {
-        if (!valid) {
-            throw new IllegalArgumentException();
-        }
     }
 }

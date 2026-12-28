@@ -5,7 +5,6 @@ import com.bingbaihanji.bdec.ir.Variable;
 import com.bingbaihanji.bdec.dex.DexDiagnostic.Reason;
 
 import java.lang.constant.MethodTypeDesc;
-import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -13,7 +12,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 类型化方法的声明和直线片段. 每次字段读取和调用都在原位置求值, 复制只传播不可变版本. */
 final class DexTypedMethod {
@@ -57,16 +56,17 @@ final class DexTypedMethod {
     // 解码失败时整段拒绝, 不发布部分副作用.
     static Optional<DexFrontend.Preview> emit(DexCode code, String owner, String name, String descriptor,
                                               DexWorkspace workspace) {
-        return emit(code, owner, name, descriptor, workspace, new DexDiagnostic.Progress());
+        return emit(new DexMethodAnalysis(code), owner, name, descriptor, workspace, new DexDiagnostic.Progress());
     }
 
-    static Optional<DexFrontend.Preview> emit(DexCode code, String owner, String name, String descriptor,
+    // 参数绑定与发射共享一次方法分析, 分支快照仍只持有寄存器和只读指令.
+    static Optional<DexFrontend.Preview> emit(DexMethodAnalysis analysis, String owner, String name, String descriptor,
                                               DexWorkspace workspace, DexDiagnostic.Progress progress) {
         try {
             progress.stage = Reason.SIGNATURE;
             var proto = MethodTypeDesc.ofDescriptor(descriptor);
             progress.stage = Reason.SIZE_LIMIT;
-            return Optional.of(new DexTypedMethod(code, owner, workspace).method(name, proto, progress));
+            return Optional.of(new DexTypedMethod(analysis.code, owner, workspace).method(name, proto, analysis, progress));
         } catch (IllegalArgumentException | IndexOutOfBoundsException | java.nio.BufferUnderflowException invalid) {
             return Optional.empty();
         }
@@ -81,98 +81,35 @@ final class DexTypedMethod {
                 : java.lang.constant.ClassDesc.ofDescriptor(element).displayName()) + "[]".repeat(dims);
     }
 
-    // 保留实参类型和源参数名, 不使用重复或遮蔽限定名的调试名.
-    private DexFrontend.Preview method(String name, MethodTypeDesc proto, DexDiagnostic.Progress progress) {
+    // 合流变量与普通局部变量使用相同的成员类可见性证明.
+    String localType(String descriptor) {
+        return workspace.type(descriptor, owner);
+    }
+
+    // 声明绑定完成后按控制流选择发射路径, 直线方法才继续写入当前缓冲区.
+    private DexFrontend.Preview method(String name, MethodTypeDesc proto, DexMethodAnalysis analysis,
+                                       DexDiagnostic.Progress progress) {
         methodKey = name + proto.descriptorString();
         progress.stage = Reason.SIGNATURE;
         boolean init = name.equals("<init>");
         constructor = init;
         boolean clinit = name.equals("<clinit>");
         classInitializer = clinit;
-        require(!clinit || proto.descriptorString().equals("()V") && Modifier.isStatic(code.accessFlags())
-                && code.exceptions().isEmpty());
-        int slot = code.registers() - code.inputs();
-        int flags = code.accessFlags();
-        if (!Modifier.isStatic(flags)) {
-            slots.put(slot++, "L" + owner + ";", "this");
-        }
-        String result = proto.returnType().descriptorString();
-        DexGenericSignature signature = null;
-        var bindings = code.signature().isEmpty() ? null : new DexGenericBindings(workspace, owner);
-        if (bindings != null) {
-            var variables = Modifier.isStatic(flags) ? java.util.List.<String>of() : bindings.variables(owner);
-            signature = bindings.parse(code.signature(), proto, variables);
-        }
-        require(signature == null || !init && !clinit && code.handlers().isEmpty() && kind(result) == 2);
-        var params = new ArrayList<String>();
-        // 调试名不能隐藏生成的临时变量或静态调用限定名, 有冲突时整组回退.
-        var debug = code.parameterNames();
-        var roots = new HashSet<String>();
-        code.methods().values().forEach(m -> roots.add(m.owner().split("/", 2)[0]));
-        code.fieldRefs().values().forEach(field -> roots.add(field.owner().split("/", 2)[0]));
-        // 泛型形参也可能遮蔽静态调用的首段, 此时换用调试参数名无法消除歧义.
-        require(signature == null || java.util.Collections.disjoint(roots, signature.bounds().keySet()));
-        var loop = init || clinit || !code.handlers().isEmpty() ? DexLoopShape.NONE
-                : DexLoopShape.detect(words, proto.descriptorString());
-        roots.addAll(loop.reserved());
-        if (!code.handlers().isEmpty()) {
-            require(!init && !clinit);
-            roots.add("caught");
-        }
-        // 匿名体的静态限定名不在外围方法的引用表中. 内联时避免调试形参名遮蔽其包名.
-        boolean anonymous = !debug.isEmpty() && code.types().values().stream()
-                .anyMatch(t -> DexWorkspace.anonymousCandidate(t, owner));
-        boolean named = !anonymous && debug.size() == proto.parameterCount() && debug.stream()
-                .noneMatch(n -> n.matches("value[0-9]+") || roots.contains(n));
-        boolean capturesOuter = init && (words[0] & 255) == 0x5b;
-        if (capturesOuter) {
-            require(proto.parameterCount() > 0);
-            workspace.verifyOuterCapture(owner, code, proto.parameterType(0).descriptorString());
-            slot++;
-        }
-        for (int i = capturesOuter ? 1 : 0; i < proto.parameterCount(); i++) {
-            var arg = proto.parameterType(i);
-            String descriptor = arg.descriptorString();
-            String param = named ? debug.get(i) : "p" + params.size();
-            String sourceType = signature == null ? workspace.type(descriptor, owner) : signature.parameters().get(i);
-            roots.add(param);
-            params.add(sourceType + " " + param);
-            slots.put(slot, descriptor, param);
-            slot += DexTypedRegisters.width(descriptor);
-        }
-        require(slot == code.registers());
-        String modifiers = Modifier.toString(flags & Modifier.methodModifiers());
-        if (!modifiers.isEmpty()) {
-            text.append(modifiers).append(' ');
-        }
-        if (!clinit) {
-            if (init) {
-                require((flags & ~0x10007) == 0);
-                progress.stage = Reason.NESTED_CONSTRUCTOR;
-                text.append(workspace.constructorName(owner, capturesOuter));
-                progress.stage = Reason.SIGNATURE;
-            } else {
-                if (signature != null && !signature.prefix().isEmpty()) {
-                    text.append(signature.prefix()).append(' ');
-                }
-                text.append(signature == null ? workspace.type(result, owner) : signature.result()).append(' ').append(name);
-            }
-            text.append('(').append(String.join(", ", params)).append(") ");
-            if (!code.exceptions().isEmpty()) {
-                var exceptions = code.exceptions().stream().map(t -> workspace.type("L" + t + ";")).toList();
-                text.append("throws ").append(String.join(", ", exceptions)).append(' ');
-            }
-        }
-        text.append("{\n");
+        var header = DexTypedHeader.bind(code, owner, name, proto, words, workspace, slots, progress);
+        String result = header.result();
+        var signature = header.signature();
+        var bindings = header.bindings();
+        var loop = header.loop();
+        var roots = header.reserved();
         if (loop != DexLoopShape.NONE) {
             progress.stage = Reason.LOOP;
-            return loop.emit(code, slots, owner, text.toString());
+            return loop.emit(code, slots, owner, header.source());
         }
         if (!init && !clinit && code.handlers().isEmpty() && result.equals("Z") && (words[0] & 255) == 0xdf) {
             progress.stage = Reason.BRANCH;
-            return DexPureChoice.negate(code, slots, result, text.toString());
+            return DexPureChoice.negate(code, slots, result, header.source());
         }
-        ssa = new DexTypedSsa(code, owner, proto, workspace, signature, bindings, progress);
+        ssa = new DexTypedSsa(analysis, owner, proto, workspace, signature, bindings, progress);
         boolean cyclic = ssa.graph().nodes().stream().anyMatch(node ->
                 node.next().stream().anyMatch(next -> next <= node.pc()));
         if (!code.handlers().isEmpty()) {
@@ -181,53 +118,54 @@ final class DexTypedMethod {
                 var first = code.handlers().getFirst();
                 if (first.type() == null && result.equals("V")) {
                     if (code.handlers().size() == 1) {
-                        return new DexLoopRegions(code, ssa, this, result, text.toString(), roots, ssa.loopInputs())
+                        return new DexLoopRegions(code, ssa, this, result, header.source(), roots, ssa.loopInputs())
                                 .emitMonitorLoop(slots);
                     }
                     var plan = DexMonitorFinally.analyze(code, ssa);
-                    return new DexLoopRegions(code, ssa, this, result, text.toString(), roots, ssa.loopInputs())
+                    return new DexLoopRegions(code, ssa, this, result, header.source(), roots, ssa.loopInputs())
                             .emitMonitor(slots, plan);
                 }
                 if (ssa.graph().nodes().stream().anyMatch(node -> node.next().stream()
                         .anyMatch(next -> next <= node.pc() && next >= first.target()))) {
                     var prefix = DexTryPrefix.analyze(code, ssa);
                     var inputs = ssa.loopInputs();
-                    return new DexLoopRegions(code, ssa, this, result, text.toString(), roots, inputs)
+                    return new DexLoopRegions(code, ssa, this, result, header.source(), roots, inputs)
                             .emitPrefix(slots, prefix);
                 }
                 var guard = DexLoopCatch.analyze(code, ssa.graph());
                 var live = ssa.loopInputs();
-                return new DexLoopRegions(code, ssa, this, result, text.toString(), roots, live)
+                return new DexLoopRegions(code, ssa, this, result, header.source(), roots, live)
                         .emitGuarded(slots, guard);
             }
-            return new DexTypedTry(code, result, this, text.toString(), ssa).emit(slots);
+            return new DexTypedTry(code, result, this, header.source(), ssa).emit(slots);
         }
         progress.stage = cyclic ? Reason.LOOP : Reason.BRANCH;
         if (!init && !clinit && (words[words.length - 1] & 255) == 0x27
                 && ssa.graph().nodes().getLast().pc() == words.length - 1) {
             var loops = cyclic ? DexNaturalLoops.analyze(ssa.graph()) : java.util.List.<DexNaturalLoops.Loop>of();
-            return new DexLoopRegions(code, ssa, this, result, text.toString(), roots, ssa.loopInputs())
+            return new DexLoopRegions(code, ssa, this, result, header.source(), roots, ssa.loopInputs())
                     .emit(slots, loops);
         }
         if (!init && !clinit && cyclic) {
-            return new DexCountedLoop(code, ssa, this, result, text.toString()).emit(slots, roots);
+            return new DexCountedLoop(code, ssa, this, result, header.source()).emit(slots, roots);
         }
         if (!init && !clinit && ssa.graph().nodes().stream().anyMatch(node -> node.next().size() == 2)) {
             if (DexPureChoice.supports(words, ssa.graph())) {
-                return DexPureChoice.emit(code, slots, result, text.toString(), ssa, workspace);
+                return DexPureChoice.emit(code, slots, result, header.source(), ssa, workspace);
             }
             try {
-                return new DexBranchTree(code, ssa.graph(), this, result, text.toString()).emit(slots.copy());
+                return new DexBranchTree(code, ssa.graph(), this, result, header.source()).emit(slots.copy());
             } catch (IllegalArgumentException unsupportedTree) {
                 // 共享尾部有可观察操作时不能复制路径. 从原始输入重新按合流区间验证.
                 require(signature == null && ssa.graph().nodes().stream().allMatch(node ->
                         node.next().stream().allMatch(next -> next > node.pc())));
-                return new DexLoopRegions(code, ssa, this, result, text.toString(), roots, ssa.loopInputs())
+                return new DexLoopRegions(code, ssa, this, result, header.source(), roots, ssa.loopInputs())
                         .emit(slots, java.util.List.of());
             }
         }
+        text.append(header.source());
         progress.stage = Reason.SUPER_CONSTRUCTOR;
-        int pc = init ? superCall(capturesOuter) : 0;
+        int pc = init ? superCall(header.capturesOuter()) : 0;
         progress.stage = init ? Reason.CONSTRUCTOR : Reason.STRAIGHT_LINE;
         int last = ssa.graph().nodes().getLast().pc();
         straight(pc, last);

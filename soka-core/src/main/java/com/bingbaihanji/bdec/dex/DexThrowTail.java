@@ -1,6 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -146,6 +146,23 @@ final class DexThrowTail {
             require(result(source, invoke) == builder);
         }
         source.append(".append(").append(value).append(')');
+    }
+
+    // 只有异常构造和构造消息所用的 append 可以折叠到 throw 行. toString 必须与结果共用精确行.
+    static boolean foldedCall(DexCode.Method target, int op) {
+        if (target == null) {
+            return false;
+        }
+        if (op == 0x70 || op == 0x76) {
+            return target.name().equals("<init>") && (BUILDER.equals(target.owner()) || UNCHECKED.contains(target.owner()))
+                    && (target.descriptor().equals("()V") || target.descriptor().equals(STRING_INIT));
+        }
+        return (op == 0x6e || op == 0x74) && BUILDER.equals(target.owner()) && target.name().equals("append")
+                && switch (target.descriptor()) {
+                    case "(I)Ljava/lang/StringBuilder;", "(F)Ljava/lang/StringBuilder;",
+                            "(Ljava/lang/String;)Ljava/lang/StringBuilder;" -> true;
+                    default -> false;
+                };
     }
 
     // 同时核对分派方式, 完整原型, 接收者和实参来源.

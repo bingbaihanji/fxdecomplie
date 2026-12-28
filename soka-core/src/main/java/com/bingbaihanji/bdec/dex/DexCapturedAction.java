@@ -1,7 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_PUBLIC;
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 证明匿名 Runnable 只在唯一捕获对象上顺序执行已核准的无返回值调用. */
 final class DexCapturedAction {

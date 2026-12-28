@@ -1,5 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
+
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
@@ -33,6 +35,16 @@ record DexExceptionGraph(List<Node> nodes) {
 
     /** 先顺序解码所有指令, 再按真实边界连接两类边. 不支持或损坏的代码统一拒绝. */
     static DexExceptionGraph read(DexCode code) {
+        return read(code, false);
+    }
+
+    // 整数路径的单个末尾分支表只开放给发布校验. 二路结构化器不能把多路跳转当成条件分支.
+    static DexExceptionGraph readForPreview(DexCode code) {
+        return read(code, true);
+    }
+
+    // 切除载荷后再按剩余指令建立边, 不允许分支或异常处理器指向填充单元.
+    private static DexExceptionGraph read(DexCode code, boolean allowSwitch) {
         require(code != null && code.registers() >= 0 && code.registers() <= 512);
         require(code.inputs() >= 0 && code.inputs() <= code.registers() && code.outputs() >= 0
                 && code.outputs() <= 0xffff && code.handlers().size() <= MAX_HANDLERS);
@@ -42,6 +54,7 @@ record DexExceptionGraph(List<Node> nodes) {
         int count = 0;
         int previous = -1;
         var fills = new ArrayList<Integer>();
+        DexSwitchPayload table = null;
         for (int pc = 0; pc < words.length; pc += widths[pc]) {
             if (!fills.isEmpty() && previous >= 0x0e && previous <= 0x11) {
                 DexArrayPayload.verifyTail(words, pc, fills, widths, code);
@@ -51,12 +64,26 @@ record DexExceptionGraph(List<Node> nodes) {
             require(count < DexIntGraph.MAX_INSTRUCTIONS);
             count++;
             int op = words[pc] & 0xff;
-            int width = width(op);
+            int width;
+            if (allowSwitch && (op == 0x2b || op == 0x2c)) {
+                require(table == null && fills.isEmpty() && code.handlers().isEmpty());
+                table = DexSwitchPayload.read(words, pc, code.registers()).orElseThrow(IllegalArgumentException::new);
+                int end = table.payload();
+                if (words[end - 1] == 0) {
+                    end--;
+                }
+                require((words[end - 1] & 255) == 0x0f);
+                words = java.util.Arrays.copyOf(words, end);
+                width = 3;
+            } else {
+                width = width(op);
+            }
             require(width <= words.length - pc);
             // 不从 pc - 3 猜测调用, 该地址也可能只是另一条指令的操作数.
             require(!isResult(op) || isInvoke(previous) || op == 0x0c && DexFilledArray.supports(previous));
             checkOperands(code, words, pc, op);
             if (op == 0x26) {
+                require(table == null);
                 fills.add(pc);
             }
             widths[pc] = width;
@@ -72,6 +99,14 @@ record DexExceptionGraph(List<Node> nodes) {
             int op = words[pc] & 0xff;
             require(op != 0x0d || pc != 0 && entries.get(pc));
             var next = successors(words, widths, pc, op, code.registers());
+            if (op == 0x2b || op == 0x2c) {
+                var targets = new java.util.LinkedHashSet<>(next);
+                for (int target : table.targets().values()) {
+                    require(target < words.length);
+                    targets.add(branchTarget(words, widths, target));
+                }
+                next = List.copyOf(targets);
+            }
             // monitor-exit 抛错时指令指针已经推进, 避免再次进入同一清理区.
             int throwPc = DexEffects.throwAddress(op, pc, widths[pc]);
             List<DexCode.Handler> handlers = canThrow(op) ? coverage.get(throwPc) : List.of();
@@ -240,12 +275,5 @@ record DexExceptionGraph(List<Node> nodes) {
     // 构图和结构化共享同一套异常来源, 不用源码表达式的外形判断能否跨越保护边界.
     static boolean canThrow(int op) {
         return DexEffects.of(op).canThrow();
-    }
-
-    // 将格式错误和预算超限统一交给读取方处理.
-    private static void require(boolean valid) {
-        if (!valid) {
-            throw new IllegalArgumentException();
-        }
     }
 }

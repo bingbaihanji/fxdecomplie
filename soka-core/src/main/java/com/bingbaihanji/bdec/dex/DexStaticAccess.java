@@ -1,6 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 21c 静态字段指令. 源码保留符号所有者, 不能因父类中有同名声明而改变绑定. */
 record DexStaticAccess(DexCode.Field field, String qualifier, int slot, boolean store, boolean local) {

@@ -7,7 +7,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 不含可抛动作的条件返回. 两臂分别解释, 只接受输入复制和由结果类型约束的常量. */
 final class DexPureChoice {

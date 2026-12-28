@@ -6,7 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 受保护循环的正常图与异常出口. 不将处理器指令计入循环回边或正常路径写集. */
 record DexLoopCatch(DexNaturalLoops.Loop loop, int bodyEnd, int reset, List<Arm> arms,

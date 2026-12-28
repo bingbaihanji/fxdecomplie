@@ -7,7 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 类型化调用的异常分派. 每条异常边使用调用前的槽定义, 不传播未完成的 move-result. */
 final class DexTypedTry {

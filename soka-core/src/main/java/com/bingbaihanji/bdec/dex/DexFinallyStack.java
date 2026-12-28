@@ -7,7 +7,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 所有返回出口具有相同清理栈时, 从正常后缀和异常重抛链双向核对每一层. */
 record DexFinallyStack(List<Layer> layers, Set<Integer> releases) {

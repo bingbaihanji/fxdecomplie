@@ -1,5 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
+
 import com.bingbaihanji.bdec.dex.DexExceptionGraph.Node;
 
 import java.util.ArrayList;
@@ -185,13 +187,6 @@ record DexCleanupRegion(int start, int release, int resume, List<Integer> except
             int entry = handler.target();
             require(entry < start || entry > release);
             require(handler.type() == null || entry < target || entry > end);
-        }
-    }
-
-    // 不发布仅部分匹配的清理区.
-    private static void require(boolean valid) {
-        if (!valid) {
-            throw new IllegalArgumentException();
         }
     }
 }

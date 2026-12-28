@@ -17,11 +17,23 @@ import java.util.Set;
 import java.util.function.Function;
 
 /** 请求内的类声明快照. 按需读取各方法, 不缓存原始字节或已释放的工作区. */
-record DexClassLayout(int flags, String contract, List<Field> fields, List<Method> methods,
+record DexClassLayout(int flags, String parent, List<String> contracts, DexClassHeader header,
+                      List<Field> fields, List<Method> methods,
                       Function<Method, DexCode> reader) {
     /** 非默认的编码值禁止再作为空白 final 写入, 默认占位则由实际写指令决定. */
     record Field(String name, String descriptor, int flags, String sourceType, String literal, boolean initialized) {}
-    record Method(String key, int flags, int offset, MethodTypeDesc proto, DexCodeReader.Annotations annotations) {}
+    record Method(String key, int flags, int offset, MethodTypeDesc proto, DexCodeReader.Annotations annotations) {
+        // 父类和接口共用同一组特殊原型, 不能随宿主运行时版本变化.
+        private static final Set<String> OBJECT_METHODS = Set.of("getClass()", "hashCode()", "equals(Ljava/lang/Object;)",
+                "clone()", "toString()", "notify()", "notifyAll()", "wait()", "wait(J)", "wait(JI)", "finalize()");
+
+        // Java 重载键不含返回值. 无法证明对 Object 的覆盖是否合法时不发布继承声明.
+        static String inheritedKey(String key) {
+            String signature = key.substring(0, key.indexOf(')') + 1);
+            DexChecks.require(!OBJECT_METHODS.contains(signature));
+            return signature;
+        }
+    }
 
     // 先验证唯一声明, 再为整类共享解析上下文.
     static Assessment assess(List<byte[]> files, String owner, DexClassPath libraries) {
@@ -72,50 +84,10 @@ record DexClassLayout(int flags, String contract, List<Field> fields, List<Metho
         return new Assessment(status, Optional.empty(), List.of());
     }
 
-    // 不凭同名方法猜测接口. 逐个验证返回值, 参数, 可见性与异常声明, 不省略未实现的契约.
-    private boolean implementsContract(String owner, DexWorkspace workspace) {
-        if (contract.contains("$") || contract.equals(owner)) {
-            return false;
-        }
-        workspace.verifyPackageRoot(contract, owner);
-        var def = workspace.definition(contract).orElseThrow(IllegalArgumentException::new);
-        var node = def.reader().plainInterface(def.entry());
-        if (!DexHierarchy.visibleType(contract, owner, node.flags()) || node.methods().size() > methods.size()) {
-            return false;
-        }
-        var implementations = new HashSet<String>();
-        for (var method : methods) {
-            if (Modifier.isPublic(method.flags) && !Modifier.isStatic(method.flags)
-                    && method.annotations.signature().isEmpty() && method.annotations.exceptions().isEmpty()) {
-                implementations.add(method.key);
-            }
-        }
-        for (var declaration : node.methods()) {
-            if (declaration.accessFlags() != (Modifier.PUBLIC | Modifier.ABSTRACT)
-                    || !DexTypes.validName(declaration.name())
-                    || !implementations.remove(declaration.name() + declaration.descriptor())) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     // 方法片段先独立验证, 然后统一平移行号. 所有方法完整才发布, 不混拼另一条转换链的行号.
     private Assessment assemble(String owner, DexWorkspace workspace) {
-        int split = owner.lastIndexOf('/');
-        var text = new StringBuilder();
-        if (split >= 0) {
-            text.append("package ").append(owner.substring(0, split).replace('/', '.')).append(";\n\n");
-        }
-        modifiers(text, flags);
-        text.append("class ").append(owner.substring(split + 1));
-        if (!contract.isEmpty()) {
-            if (!implementsContract(owner, workspace)) {
-                return reject(Status.UNSUPPORTED_CLASS);
-            }
-            text.append(" implements ").append(contract.replace('/', '.'));
-        }
-        text.append(" {\n");
+        var declaration = header.declaration(owner, workspace, this);
+        var text = new StringBuilder(declaration.source());
         var pendingFinals = new HashSet<String>();
         for (var field : fields) {
             if (Modifier.isStatic(field.flags) && Modifier.isFinal(field.flags) && !field.initialized) {
@@ -131,6 +103,17 @@ record DexClassLayout(int flags, String contract, List<Field> fields, List<Metho
         for (var method : methods) {
             if (Thread.currentThread().isInterrupted()) {
                 return reject(Status.CANCELLED);
+            }
+            if (method.offset == 0) {
+                String source = DexClassHeader.abstractMethod(owner, workspace, method, declaration.variables());
+                text.append("\n    ").append(source).append(";\n");
+                if (text.length() >= 1_048_576) {
+                    return reject(Status.UNSUPPORTED_CLASS);
+                }
+                count += 2;
+                rows.put(method.key, Map.of());
+                structural.put(method.key, Set.of());
+                continue;
             }
             var code = reader.apply(method);
             var result = DexFrontend.decodeMethod(code, owner, method.key, workspace);
@@ -162,7 +145,7 @@ record DexClassLayout(int flags, String contract, List<Field> fields, List<Metho
         var declarations = new StringBuilder();
         for (var field : fields) {
             modifiers(declarations.append("    "), field.flags);
-            String type = field.sourceType.isEmpty() ? workspace.type(field.descriptor) : field.sourceType;
+            String type = field.sourceType.isEmpty() ? workspace.type(field.descriptor, owner) : field.sourceType;
             declarations.append(type).append(' ').append(field.name);
             boolean blank = Modifier.isFinal(field.flags) && !field.initialized && !pendingFinals.contains(field.name);
             if (!blank && !field.literal.isEmpty()) {
@@ -176,6 +159,27 @@ record DexClassLayout(int flags, String contract, List<Field> fields, List<Metho
             return reject(Status.UNSUPPORTED_CLASS);
         }
         text.insert(insertion, declarations);
+        // 成员的方法有自己的指令地址空间, 不能把它们混入外围类的同签名方法表.
+        for (String nested : header.members()) {
+            if (Thread.currentThread().isInterrupted()) {
+                return reject(Status.CANCELLED);
+            }
+            var child = workspace.definition(nested).orElseThrow(IllegalArgumentException::new).layout();
+            var member = child.header.member();
+            if (member == null || !owner.equals(member.enclosing()) || !Modifier.isStatic(member.accessFlags())
+                    || Modifier.isInterface(flags) && !Modifier.isPublic(member.accessFlags())) {
+                return reject(Status.UNSUPPORTED_CLASS);
+            }
+            var result = child.assemble(nested, workspace);
+            if (result.preview().isEmpty()) {
+                return reject(result.status() == Status.CANCELLED ? Status.CANCELLED : Status.UNSUPPORTED_CLASS);
+            }
+            text.append('\n').append(result.preview().get().source().indent(4));
+            if (text.length() >= 1_048_576) {
+                return reject(Status.UNSUPPORTED_CLASS);
+            }
+        }
+        header.verifyScope(text, declaration.variables());
         var candidate = new ClassPreview(text.append("}\n").toString(), rows, structural);
         return new Assessment(Status.CANDIDATE, Optional.of(candidate), List.of());
     }

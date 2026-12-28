@@ -1,0 +1,123 @@
+package com.bingbaihanji.bdec.dex;
+
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
+
+import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
+
+import java.lang.reflect.Modifier;
+import java.nio.BufferUnderflowException;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+
+/** 仅为可完整核准的本地普通父类开放整类 extends 声明. */
+final class DexClassParent {
+    // 桥接, 合成和可变参数方法不能仅用擦除原型证明源码分派.
+    private static final int UNSUPPORTED = AccessFlags.ACC_BRIDGE | AccessFlags.ACC_SYNTHETIC | AccessFlags.ACC_VARARGS;
+
+    // 校验过程不保留工作区或类布局.
+    private DexClassParent() {
+        throw new AssertionError();
+    }
+
+    /** 验证非 Object 直接父类, 无法证明源码继承安全时抛出 IllegalArgumentException. */
+    static Map<String, DexClassLayout.Method> verify(String owner, DexWorkspace workspace, DexClassLayout layout) {
+        require(DexTypes.validOwner(owner) && workspace != null && layout != null);
+        String parent = layout.parent();
+        require(DexTypes.validOwner(parent) && !parent.contains("$") && !parent.equals(owner)
+                && !parent.equals("java/lang/Object") && !owner.equals("java/lang/Object")
+                && !Modifier.isInterface(layout.flags()) && layout.header().signature().isEmpty()
+                && !layout.contracts().contains(parent));
+        try {
+            workspace.verifyPackageRoot(parent, owner);
+            var base = workspace.definition(parent).orElseThrow(IllegalArgumentException::new).layout();
+            // 不沿未知祖先或接口推断成员, 也不把泛型父类擦除为普通类.
+            require((base.flags() & ~Modifier.PUBLIC) == 0 && DexHierarchy.visibleType(parent, owner, base.flags())
+                    && "java/lang/Object".equals(base.parent()) && base.contracts().isEmpty()
+                    && DexClassHeader.EMPTY.equals(base.header()));
+            var inherited = verifyMembers(owner, layout, base);
+            // 父类即使有匹配的构造器声明, 也不能缺少通向 Object 的初始化调用.
+            verifyConstructors(parent, workspace, base);
+            verifyConstructors(owner, workspace, layout);
+            return inherited;
+        } catch (IndexOutOfBoundsException | BufferUnderflowException invalid) {
+            throw new IllegalArgumentException(invalid);
+        }
+    }
+
+    // 字段隐藏可能改变源码绑定. 方法按 Java 签名定位, 再对照包含返回类型的完整原型.
+    private static Map<String, DexClassLayout.Method> verifyMembers(String owner, DexClassLayout layout,
+                                                                     DexClassLayout base) {
+        var fields = new HashSet<String>();
+        for (var field : base.fields()) {
+            require(field.sourceType().isEmpty());
+            fields.add(field.name());
+        }
+        for (var field : layout.fields()) {
+            require(!fields.contains(field.name()));
+        }
+        var inherited = new HashMap<String, DexClassLayout.Method>();
+        var constructors = new HashSet<Integer>();
+        for (var method : base.methods()) {
+            require(method.annotations().signature().isEmpty() && (method.flags() & UNSUPPORTED) == 0);
+            if (method.key().startsWith("<init>(")) {
+                // 同元数构造器可能让源码实参重新选择重载.
+                require(constructors.add(method.proto().parameterCount()));
+            } else if (!method.key().equals("<clinit>()V")) {
+                inherited.put(DexClassLayout.Method.inheritedKey(method.key()), method);
+            }
+        }
+        for (var method : layout.methods()) {
+            if (method.key().startsWith("<")) {
+                continue;
+            }
+            var previous = inherited.remove(DexClassLayout.Method.inheritedKey(method.key()));
+            if (previous == null) {
+                continue;
+            }
+            int flags = previous.flags();
+            // 只接纳精确实例覆盖, 不推断协变返回值, 泛型替换或受检异常的子类型关系.
+            require(!Modifier.isFinal(flags) && !Modifier.isStatic(flags)
+                    && (method.flags() & (Modifier.STATIC | UNSUPPORTED)) == 0
+                    && (Modifier.isProtected(flags) || DexHierarchy.visibleType(layout.parent(), owner, flags))
+                    && visibility(method.flags()) >= visibility(flags) && previous.key().equals(method.key())
+                    && method.annotations().signature().isEmpty() && method.annotations().exceptions().isEmpty());
+        }
+        return Map.copyOf(inherited);
+    }
+
+    // 按 Java 覆盖允许的可见性顺序比较, 不能直接比较修饰符位值.
+    private static int visibility(int flags) {
+        if (Modifier.isPublic(flags)) {
+            return 3;
+        }
+        if (Modifier.isProtected(flags)) {
+            return 2;
+        }
+        return Modifier.isPrivate(flags) ? 0 : 1;
+    }
+
+    // 逐个核对实际 super 调用, 不用某个可访问的无参构造器替代调用点证据.
+    private static void verifyConstructors(String owner, DexWorkspace workspace, DexClassLayout layout) {
+        boolean found = false;
+        for (var method : layout.methods()) {
+            if (!method.key().startsWith("<init>(")) {
+                continue;
+            }
+            var code = layout.reader().apply(method);
+            // 父类不会经过当前整类的发射循环, 必须另行证明接收者是 this, 参数字数和赋值顺序正确.
+            if (layout.parent().equals("java/lang/Object")) {
+                require(DexFrontend.decodeMethod(code, owner, method.key(), workspace).isPresent());
+                found = true;
+                continue;
+            }
+            int pc = DexConstructorPairs.firstCall(code.units());
+            require(pc >= 0);
+            var target = code.methods().get(Short.toUnsignedInt(code.units()[pc + 1]));
+            require(target != null && layout.parent().equals(target.owner()));
+            workspace.verifySuperConstructor(target, owner, code, pc);
+            found = true;
+        }
+        require(found);
+    }
+}

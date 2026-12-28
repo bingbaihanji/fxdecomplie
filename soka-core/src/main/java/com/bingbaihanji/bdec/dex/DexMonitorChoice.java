@@ -3,7 +3,7 @@ package com.bingbaihanji.bdec.dex;
 import java.util.ArrayList;
 import java.util.List;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 锁内前向菱形的两个直线臂及汇合后仍需读取的值. */
 record DexMonitorChoice(DexFrontend.Preview first, DexFrontend.Preview second, List<Value> values) {

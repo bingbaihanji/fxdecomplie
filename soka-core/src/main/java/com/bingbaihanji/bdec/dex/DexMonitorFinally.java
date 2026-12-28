@@ -4,7 +4,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 锁内提前返回, 锁外自然循环, 三条路径共享同一清理调用. 所有地址均沿用原始指令边界. */
 record DexMonitorFinally(int start, int enter, int test, int exit, int cleanup, int inner,

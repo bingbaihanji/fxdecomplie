@@ -1,5 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
+
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_PRIVATE;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_PROTECTED;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_PUBLIC;
@@ -153,12 +155,5 @@ final class DexConstructorPairs {
         int dest = op == 1 ? (word >>> 8) & 15 : op == 2 ? word >>> 8 : Short.toUnsignedInt(words[pc + 1]);
         int source = op == 1 ? word >>> 12 : Short.toUnsignedInt(words[pc + op - 1]);
         require(dest != register && source != register);
-    }
-
-    // 配对失败时拒绝整个方法, 不返回部分结果.
-    private static void require(boolean valid) {
-        if (!valid) {
-            throw new IllegalArgumentException();
-        }
     }
 }

@@ -5,7 +5,7 @@ import java.util.HashMap;
 import java.util.List;
 
 import static com.bingbaihanji.bdec.dex.DexMonitorFinally.register;
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 单个同步块的正常出口和异常解锁. 只对去掉清理臂后的正常图分析循环. */
 record DexMonitorLoop(int enter, int exit, int handler, int lock, List<DexNaturalLoops.Loop> loops,

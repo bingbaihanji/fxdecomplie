@@ -5,7 +5,7 @@ import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.reflect.Modifier;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 验证构造器桥接体只丢弃末尾空标记, 所有实际参数按原顺序透传. */
 final class DexConstructorBridge {

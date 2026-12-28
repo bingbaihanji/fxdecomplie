@@ -15,7 +15,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 在已验证的异常区间上输出前向分支. 每条原指令只能被消费一次, 禁止丢弃未识别的尾部. */
 final class DexProtectedEmitter {
@@ -37,8 +37,14 @@ final class DexProtectedEmitter {
 
     /** 只有完整且无歧义的代码单元覆盖才能成为公开预览. */
     static Optional<DexFrontend.Preview> emit(DexCode code, String owner, String name, String[] params) {
+        return emit(new DexMethodAnalysis(code), owner, name, params);
+    }
+
+    // 复用本次解码已经核准的指令边界和异常边.
+    static Optional<DexFrontend.Preview> emit(DexMethodAnalysis analysis, String owner, String name, String[] params) {
+        var code = analysis.code;
         try {
-            var plan = new DexProtectedPlan(code, owner);
+            var plan = new DexProtectedPlan(analysis, owner);
             require(params.length == code.registers() - plan.values.firstParameter());
             var emitter = new DexProtectedEmitter(plan);
             return Optional.of(emitter.method(code, name, params));

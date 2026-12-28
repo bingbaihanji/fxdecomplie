@@ -4,7 +4,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 单入口逐元素循环: 以数组长度为上界, 读取两个元素, 调用同型二元函数并写回. */
 final class DexArrayLoop {

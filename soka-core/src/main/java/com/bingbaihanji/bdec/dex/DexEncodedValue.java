@@ -1,6 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;

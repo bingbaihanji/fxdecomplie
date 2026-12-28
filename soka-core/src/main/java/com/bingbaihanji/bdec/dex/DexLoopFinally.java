@@ -1,6 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 import com.bingbaihanji.bdec.ast.expr.BinExpr;
 import com.bingbaihanji.bdec.ast.expr.LitExpr;
@@ -35,8 +35,9 @@ final class DexLoopFinally {
     private final Set<Integer> structural = new HashSet<>();
 
     // 先由公共解码器验证操作数, 目标边界和异常分派.
-    private DexLoopFinally(DexCode code, String owner) {
-        var graph = DexExceptionGraph.read(code);
+    private DexLoopFinally(DexMethodAnalysis analysis, String owner) {
+        var code = analysis.code;
+        var graph = analysis.graph();
         require(graph.nodes().size() <= 256 && code.registers() <= 64);
         this.code = code;
         this.owner = owner;
@@ -51,6 +52,12 @@ final class DexLoopFinally {
 
     /** 供整数原型分支调用. 双层时除了循环体, 三份内层清理各有一个外层 catch-all. */
     static Optional<DexFrontend.Preview> emit(DexCode code, String owner, String name, String[] params) {
+        return emit(new DexMethodAnalysis(code), owner, name, params);
+    }
+
+    // 复用本次解码已经核准的指令边界和异常边.
+    static Optional<DexFrontend.Preview> emit(DexMethodAnalysis analysis, String owner, String name, String[] params) {
+        var code = analysis.code;
         try {
             require(code != null && params != null && DexTypes.validOwner(owner) && DexTypes.validName(name));
             int flags = code.accessFlags();
@@ -59,7 +66,7 @@ final class DexLoopFinally {
             require(code.exceptions().isEmpty() && "".equals(code.signature()) && params.length == code.inputs());
             require((code.handlers().size() == 1 || code.handlers().size() == 4)
                     && code.handlers().stream().allMatch(handler -> handler.type() == null));
-            return Optional.of(new DexLoopFinally(code, owner).method(name, params));
+            return Optional.of(new DexLoopFinally(analysis, owner).method(name, params));
         } catch (IllegalArgumentException | IndexOutOfBoundsException invalid) {
             return Optional.empty();
         }

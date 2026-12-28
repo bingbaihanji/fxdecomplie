@@ -1,0 +1,138 @@
+package com.bingbaihanji.bdec.dex;
+
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
+
+import java.lang.reflect.Modifier;
+import java.nio.BufferUnderflowException;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+
+/** 单次类声明校验的接口图, 只合并本地可见的朴素抽象方法. */
+final class DexClassContracts {
+    // 直接接口为第一层, 限制任意继承路径的长度.
+    private static final int MAX_DEPTH = 32;
+    // 接口只声明公开抽象方法.
+    private static final int DECLARATION = Modifier.PUBLIC | Modifier.ABSTRACT;
+    // 复用请求内的唯一定义查找和限定名检查.
+    private final DexWorkspace workspace;
+    // 当前路径用于识别环, 不将已完成的菱形祖先当成回边.
+    private final Set<String> active = new HashSet<>();
+    // 每条新路径仍需核准可见性和总深度.
+    private final Map<String, Verified> completed = new HashMap<>();
+    // 键为方法名和参数描述符, 值为含返回类型的完整方法键.
+    private final Map<String, String> requirements = new HashMap<>();
+    // 与层级查询一样限制整张图的边和成员总量, 重复继承边也计入预算.
+    private int remainingEdges = 512;
+    private int remainingMethods = 8192;
+
+    /** 已验证接口的访问标志及从该接口起算的最长路径长度. */
+    private record Verified(int flags, int height) {}
+
+    // 每次校验单独持有遍历状态, 不跨工作区缓存.
+    private DexClassContracts(DexWorkspace workspace) {
+        this.workspace = workspace;
+    }
+
+    /** 验证直接及继承契约, 无法证明时拒绝整个声明. */
+    static void verify(String owner, DexWorkspace workspace, DexClassLayout layout) {
+        verify(owner, workspace, layout, Map.of());
+    }
+
+    // 只把未被覆盖的父类方法与子类自己的声明合并, 抽象子类也不能忽略已有实现与契约的冲突.
+    static void verify(String owner, DexWorkspace workspace, DexClassLayout layout,
+                       Map<String, DexClassLayout.Method> inherited) {
+        require(DexTypes.validOwner(owner) && workspace != null && layout != null);
+        if (layout.contracts().isEmpty()) {
+            return;
+        }
+        require(layout.header().signature().isEmpty());
+        var graph = new DexClassContracts(workspace);
+        graph.active.add(owner);
+        try {
+            // 同一父列表不能重复声明接口, 不同分支可以共享祖先.
+            var direct = new HashSet<String>();
+            for (String contract : layout.contracts()) {
+                require(direct.add(contract));
+                graph.visit(owner, contract, 1);
+            }
+            graph.checkMethods(layout, inherited);
+        } catch (IndexOutOfBoundsException | BufferUnderflowException invalid) {
+            throw new IllegalArgumentException("接口声明数据不完整", invalid);
+        }
+    }
+
+    // 每条边独立核准访问权限, 仅在整条父链验证完毕后复用节点.
+    private int visit(String caller, String contract, int depth) {
+        remainingEdges--;
+        require(depth <= MAX_DEPTH && remainingEdges >= 0);
+        require(DexTypes.validOwner(contract) && !contract.contains("$"));
+        workspace.verifyPackageRoot(contract, caller);
+        var known = completed.get(contract);
+        if (known != null) {
+            // 同一祖先可能先从短路径到达, 复用时不能漏算它自己的父链.
+            require(depth - 1 + known.height() <= MAX_DEPTH);
+            require(DexHierarchy.visibleType(contract, caller, known.flags()));
+            return known.height();
+        }
+        require(active.add(contract));
+        var definition = workspace.definition(contract).orElseThrow(IllegalArgumentException::new);
+        var node = definition.reader().plainInterface(definition.entry());
+        require(DexHierarchy.visibleType(contract, caller, node.flags()));
+        merge(node);
+        int height = 1;
+        for (String parent : node.interfaces()) {
+            height = Math.max(height, 1 + visit(contract, parent, depth + 1));
+        }
+        active.remove(contract);
+        completed.put(contract, new Verified(node.flags(), height));
+        return height;
+    }
+
+    // 单个接口内不允许重复声明, 不同接口可声明完全相同的方法.
+    private void merge(DexHierarchy.Node node) {
+        remainingMethods -= node.methods().size();
+        require(remainingMethods >= 0);
+        var local = new HashSet<String>();
+        for (var method : node.methods()) {
+            require(method.accessFlags() == DECLARATION && DexTypes.validName(method.name()));
+            String key = method.name() + method.descriptor();
+            String signature = DexClassLayout.Method.inheritedKey(key);
+            require(local.add(signature));
+            String previous = requirements.putIfAbsent(signature, key);
+            require(previous == null || previous.equals(key));
+        }
+    }
+
+    // 抽象类和子接口可以延后实现, 但不能用不兼容的声明掩盖同一契约.
+    private void checkMethods(DexClassLayout layout, Map<String, DexClassLayout.Method> inherited) {
+        boolean deferred = Modifier.isAbstract(layout.flags());
+        boolean iface = Modifier.isInterface(layout.flags());
+        var matched = new HashSet<String>();
+        for (var method : layout.methods()) {
+            String signature = DexClassLayout.Method.inheritedKey(method.key());
+            String expected = requirements.get(signature);
+            if (expected == null && !iface) {
+                continue;
+            }
+            // 逐个核对重载的返回类型, 不能依靠擦除或协变推断实现关系.
+            require(matched.add(signature) && (expected == null || expected.equals(method.key())));
+            require(method.annotations().signature().isEmpty() && method.annotations().exceptions().isEmpty());
+            if (Modifier.isAbstract(method.flags())) {
+                require(deferred && method.flags() == DECLARATION);
+            } else {
+                require(!iface && (method.flags() & ~Modifier.FINAL) == Modifier.PUBLIC);
+            }
+        }
+        for (var entry : requirements.entrySet()) {
+            var parent = inherited.get(entry.getKey());
+            if (parent != null) {
+                require(matched.add(entry.getKey()) && parent.key().equals(entry.getValue())
+                        && (parent.flags() & ~Modifier.FINAL) == Modifier.PUBLIC
+                        && parent.annotations().exceptions().isEmpty() && parent.annotations().signature().isEmpty());
+            }
+        }
+        require(deferred || matched.containsAll(requirements.keySet()));
+    }
+}

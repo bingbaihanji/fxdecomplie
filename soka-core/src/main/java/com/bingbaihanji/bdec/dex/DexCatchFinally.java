@@ -11,7 +11,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 从两个返回出口和逐层重抛链恢复带单个类型捕获的 finally 栈. */
 final class DexCatchFinally {
@@ -37,6 +37,12 @@ final class DexCatchFinally {
 
     /** 由整数原型入口调用, 不依赖旧保护区识别器已执行任何校验. */
     static Optional<DexFrontend.Preview> emit(DexCode code, String owner, String name, String[] params) {
+        return emit(new DexMethodAnalysis(code), owner, name, params);
+    }
+
+    // 复用本次解码已经核准的指令边界和异常边.
+    static Optional<DexFrontend.Preview> emit(DexMethodAnalysis analysis, String owner, String name, String[] params) {
+        var code = analysis.code;
         try {
             require(code != null && DexTypes.validOwner(owner) && DexTypes.validName(name) && params != null);
             int flags = code.accessFlags();
@@ -46,7 +52,7 @@ final class DexCatchFinally {
             var typed = code.handlers().stream().filter(h -> h.type() != null).findFirst()
                     .orElseThrow(IllegalArgumentException::new);
             require(UNCHECKED.contains(typed.type()) && code.handlers().stream().anyMatch(h -> h.type() == null));
-            var emitter = new DexCatchFinally(code, owner, params);
+            var emitter = new DexCatchFinally(analysis, owner, params);
             return Optional.of(emitter.method(code, name, params, typed));
         } catch (IllegalArgumentException | IndexOutOfBoundsException invalid) {
             return Optional.empty();
@@ -54,8 +60,9 @@ final class DexCatchFinally {
     }
 
     // 建图后排除没有覆盖任何可抛指令的区间, 只保留整数调用和清理所需的指令.
-    private DexCatchFinally(DexCode code, String owner, String[] params) {
-        graph = DexExceptionGraph.read(code);
+    private DexCatchFinally(DexMethodAnalysis analysis, String owner, String[] params) {
+        var code = analysis.code;
+        graph = analysis.graph();
         words = code.units();
         var used = new HashSet<DexCode.Handler>();
         for (var node : graph.nodes()) {
@@ -120,8 +127,10 @@ final class DexCatchFinally {
             }
             int action = normal.actions.get(i);
             writer.dedent();
-            verifyUnwind(fallback.target(), action);
+            int cleanup = verifyUnwind(fallback.target(), action);
             writer.write("} finally {").newLine().indent();
+            // 异常副本与正常出口共享清理语句, 只有处理器入口和重抛定位到 finally 头.
+            mark(cleanup, true);
             if (i >= catchLayer) {
                 // 恢复调用出错不能再进入本层 catch, 但一定要进入同一个清理入口.
                 require(handlers(recovered).size() == 1 && matches(handlers(recovered).getFirst(), fallback));
@@ -158,26 +167,27 @@ final class DexCatchFinally {
     }
 
     // 清理副本失败与原异常重抛必须具有和正常清理完全相同的外层分派.
-    private void verifyUnwind(int entry, int action) {
+    private int verifyUnwind(int entry, int action) {
         require(op(entry) == 0x0d);
         mark(entry, true);
         int pc = next(entry);
-        boolean cleaned = false;
+        int cleanup = -1;
         while (op(pc) != 0x27) {
-            mark(pc, true);
             if (values.call(pc) != null) {
-                require(!cleaned);
+                require(cleanup < 0);
                 DexCleanupRegion.verifyCall(graph, words, values, 0, action, pc);
                 verifyOuter(action, pc);
-                cleaned = true;
+                cleanup = pc;
             } else {
+                mark(pc, true);
                 require(op(pc) == 0 || op(pc) >= 0x28 && op(pc) <= 0x2a);
             }
             pc = next(pc);
         }
-        require(cleaned && values.reference(pc, Short.toUnsignedInt(words[pc]) >>> 8).equals("caught" + entry));
+        require(cleanup >= 0 && values.reference(pc, Short.toUnsignedInt(words[pc]) >>> 8).equals("caught" + entry));
         verifyOuter(action, pc);
         mark(pc, true);
+        return cleanup;
     }
 
     // 不同代码区间只比较有序分派, 不比较起止地址.

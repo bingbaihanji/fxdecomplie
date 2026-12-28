@@ -7,7 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 单归纳变量自然循环. 从图上验证出口和更新位置, 直线片段沿用类型化求值器. */
 final class DexCountedLoop {

@@ -1,6 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** check-cast 和 instance-of 先读原引用. 转换成功才覆盖同槽, 类型测试则写独立的布尔定义. */
 record DexReferenceOp(int input, int output, String target, boolean test) {

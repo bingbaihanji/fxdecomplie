@@ -6,7 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 无异常边的前向判定树. 各路径独立求值, 不把字段读取或调用提升到短路条件之前. */
 final class DexBranchTree {

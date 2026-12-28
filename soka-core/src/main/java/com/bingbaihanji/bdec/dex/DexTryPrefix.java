@@ -5,7 +5,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 先尝试快速路径再进入自然循环. 异常臂只能丢弃异常并进入同一后继. */
 record DexTryPrefix(int start, int normalEnd, int fallback, int exit, List<DexNaturalLoops.Loop> loops,

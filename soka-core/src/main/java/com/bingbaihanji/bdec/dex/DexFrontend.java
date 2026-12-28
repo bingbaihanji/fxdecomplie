@@ -126,8 +126,11 @@ public final class DexFrontend {
                                                    DexDiagnostic.Progress progress) {
         try {
             progress.stage = Reason.METHOD_FLAGS;
-            var preview = render(code, owner, key, workspace, progress);
+            var analysis = new DexMethodAnalysis(code);
+            var preview = render(analysis, owner, key, workspace, progress);
             if (preview.isPresent()) {
+                progress.stage = Reason.PUBLICATION;
+                DexPreviewVerifier.verify(analysis, preview.get());
                 progress.stage = Reason.EXTERNAL_MEMBER;
                 workspace.verifyExternal(code, owner, preview.get().lines().keySet());
             }
@@ -138,8 +141,9 @@ public final class DexFrontend {
     }
 
     // 两条生成路径共享发布前的外部声明校验, 不把指令操作数当成调用点.
-    private static Optional<Preview> render(DexCode code, String owner, String key, DexWorkspace workspace,
+    private static Optional<Preview> render(DexMethodAnalysis analysis, String owner, String key, DexWorkspace workspace,
                                              DexDiagnostic.Progress progress) {
+        var code = analysis.code;
         int split = key.indexOf('(');
         String name = key.substring(0, split);
         int flags = code.accessFlags();
@@ -149,7 +153,7 @@ public final class DexFrontend {
         if (DexNestAccessor.matches(name)) {
             String descriptor = key.substring(split);
             String alias = workspace.accessorName(owner, name, descriptor, flags);
-            return DexTypedMethod.emit(code, owner, alias, descriptor, workspace, progress);
+            return DexTypedMethod.emit(analysis, owner, alias, descriptor, workspace, progress);
         }
         int supported = AccessFlags.ACC_PUBLIC | AccessFlags.ACC_PROTECTED | AccessFlags.ACC_PRIVATE
                 | AccessFlags.ACC_STATIC | AccessFlags.ACC_FINAL;
@@ -159,29 +163,30 @@ public final class DexFrontend {
         }
         String descriptor = key.substring(split);
         if (!descriptor.matches("\\(I*\\)I")) {
-            return DexTypedMethod.emit(code, owner, name, descriptor, workspace, progress);
+            return DexTypedMethod.emit(analysis, owner, name, descriptor, workspace, progress);
         }
         progress.stage = Reason.INTEGER_FLOW;
-        var original = renderInteger(code, owner, key, name, flags, split);
+        var original = renderInteger(analysis, owner, key, name, flags, split);
         if (original.isPresent() || code.types().isEmpty() && code.fieldRefs().isEmpty() && code.fields().isEmpty()
                 && code.methods().isEmpty()) {
             return original;
         }
         // 保留既有整数路径. 只按指令边界识别需要类型化求值的静态访问, 类型检查或数组构造.
         short[] words = code.units();
-        for (var node : DexExceptionGraph.read(code).nodes()) {
+        for (var node : analysis.graph().nodes()) {
             int op = words[node.pc()] & 255;
             if (op == 0x1f || op == 0x20 || DexFilledArray.supports(op) || op >= 0x60 && op <= 0x6d
                     || DexInvokeDecoder.isSuper(op) || op == 0x6e || op == 0x74) {
-                return DexTypedMethod.emit(code, owner, name, descriptor, workspace, progress);
+                return DexTypedMethod.emit(analysis, owner, name, descriptor, workspace, progress);
             }
         }
         return Optional.empty();
     }
 
     // 整数专用 AST 和异常结构化.
-    private static Optional<Preview> renderInteger(DexCode code, String owner, String key, String name,
+    private static Optional<Preview> renderInteger(DexMethodAnalysis analysis, String owner, String key, String name,
                                                    int flags, int split) {
+        var code = analysis.code;
         // 整数 AST 尚不能表达 throws 声明, 不能悄悄丢弃.
         if (!code.exceptions().isEmpty() || !code.signature().isEmpty()) {
             return Optional.empty();
@@ -191,13 +196,13 @@ public final class DexFrontend {
         Arrays.setAll(names, i -> "p" + i);
         if (!code.handlers().isEmpty() || !code.types().isEmpty()) {
             // 优先保留既有已验证方案. 新结构必须独立消费完整 CFG, 不拼接失败路径的部分源码.
-            var original = DexProtectedEmitter.emit(code, owner, name, names);
+            var original = DexProtectedEmitter.emit(analysis, owner, name, names);
             if (original.isPresent() || code.handlers().stream().noneMatch(h -> h.type() == null)) {
                 return original;
             }
             return code.handlers().stream().allMatch(h -> h.type() == null)
-                    ? DexLoopFinally.emit(code, owner, name, names)
-                    : DexCatchFinally.emit(code, owner, name, names);
+                    ? DexLoopFinally.emit(analysis, owner, name, names)
+                    : DexCatchFinally.emit(analysis, owner, name, names);
         }
         return DexRegisterIr.decode(code, names, owner).flatMap(program -> emit(flags, name, names, program));
     }

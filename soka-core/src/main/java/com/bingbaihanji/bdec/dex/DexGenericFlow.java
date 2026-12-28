@@ -6,7 +6,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 在擦除约束通过后按 SSA 定义传播源码类型. 不从使用点反推未经证明的类型实参. */
 final class DexGenericFlow {

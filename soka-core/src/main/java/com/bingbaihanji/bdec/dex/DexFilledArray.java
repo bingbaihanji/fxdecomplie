@@ -4,7 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.StringJoiner;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 35c 和 3rc 数组构造. 所有元素在 move-result-object 覆盖原槽之前求值. */
 record DexFilledArray(String descriptor, List<Integer> sources) {

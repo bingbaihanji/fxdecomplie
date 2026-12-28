@@ -7,7 +7,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 
-import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
+import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 依据工作区声明求解泛型调用. 每次调用独立绑定类型变量, 不跨方法共享同名变量. */
 final class DexGenericBindings {
