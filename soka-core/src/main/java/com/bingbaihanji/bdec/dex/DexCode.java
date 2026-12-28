@@ -10,7 +10,16 @@ import java.util.Map;
 record DexCode(int accessFlags, int registers, int inputs, short[] units, Map<Integer, Field> fields,
                Map<Integer, Method> methods, int outputs, List<Handler> handlers, Map<Integer, String> types,
                List<String> parameterNames, Map<Integer, String> strings, Map<Integer, FieldRef> fieldRefs,
-               List<String> exceptions) {
+               List<String> exceptions, String signature) {
+    // 未携带 Signature 注解的受控输入沿用擦除原型.
+    DexCode(int flags, int registers, int inputs, short[] units, Map<Integer, Field> fields,
+            Map<Integer, Method> methods, int outputs, List<Handler> handlers, Map<Integer, String> types,
+            List<String> parameterNames, Map<Integer, String> strings, Map<Integer, FieldRef> fieldRefs,
+            List<String> exceptions) {
+        this(flags, registers, inputs, units, fields, methods, outputs, handlers, types, parameterNames, strings,
+                fieldRefs, exceptions, "");
+    }
+
     /** 字段引用尚未通过声明和继承检查, 不与已核准的本类字段混用. */
     record FieldRef(String owner, String name, String descriptor) {}
 

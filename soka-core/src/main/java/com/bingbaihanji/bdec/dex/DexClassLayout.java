@@ -18,7 +18,7 @@ import java.util.function.Function;
 /** 请求内的类声明快照. 按需读取各方法, 不缓存原始字节或已释放的工作区. */
 record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Function<Method, DexCode> reader) {
     record Field(String name, String descriptor, int flags) {}
-    record Method(String key, int flags, int offset, MethodTypeDesc proto, List<String> exceptions) {}
+    record Method(String key, int flags, int offset, MethodTypeDesc proto, DexCodeReader.Annotations annotations) {}
 
     // 先验证唯一声明, 再为整类共享解析上下文.
     static Assessment assess(List<byte[]> files, String owner, DexClassPath libraries) {

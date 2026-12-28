@@ -14,7 +14,7 @@ import java.util.Set;
 
 import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
 
-/** 非纯整数原型的直线方法. 每次字段读取和调用都在原位置求值, 复制只传播不可变版本. */
+/** 类型化方法的声明和直线片段. 每次字段读取和调用都在原位置求值, 复制只传播不可变版本. */
 final class DexTypedMethod {
     private final DexCode code;
     private final String owner;
@@ -79,26 +79,27 @@ final class DexTypedMethod {
             slots.put(slot++, "L" + owner + ";", "this");
         }
         String result = proto.returnType().descriptorString();
+        var signature = code.signature().isEmpty() ? null : DexGenericSignature.parse(code.signature(), proto);
+        require(signature == null || !init && !clinit && code.handlers().isEmpty() && kind(result) == 2);
         var params = new ArrayList<String>();
         // 调试名不能隐藏生成的临时变量或静态调用限定名, 有冲突时整组回退.
         var debug = code.parameterNames();
         var roots = new HashSet<String>();
         code.methods().values().forEach(m -> roots.add(m.owner().split("/", 2)[0]));
-        boolean arrayLoop = !init && !clinit && result.equals("V") && (words[0] & 255) == 0x12
-                && words.length > 1 && (words[1] & 255) == 0x21;
+        var loop = init || clinit || !code.handlers().isEmpty() ? DexLoopShape.NONE
+                : DexLoopShape.detect(words, proto.descriptorString());
+        roots.addAll(loop.reserved());
         if (!code.handlers().isEmpty()) {
             require(!init && !clinit);
             roots.add("caught");
-        }
-        if (arrayLoop) {
-            roots.addAll(Set.of("index", "firstValue", "secondValue", "combined"));
         }
         boolean named = debug.size() == proto.parameterCount() && debug.stream()
                 .noneMatch(n -> n.matches("value[0-9]+") || roots.contains(n));
         for (var arg : proto.parameterList()) {
             String descriptor = arg.descriptorString();
             String param = named ? debug.get(params.size()) : "p" + params.size();
-            params.add(workspace.type(descriptor) + " " + param);
+            String sourceType = signature == null ? workspace.type(descriptor) : signature.parameters().get(params.size());
+            params.add(sourceType + " " + param);
             slots.put(slot, descriptor, param);
             slot += DexTypedRegisters.width(descriptor);
         }
@@ -112,7 +113,10 @@ final class DexTypedMethod {
                 require(!owner.contains("$") && (flags & ~0x10007) == 0);
                 text.append(owner.substring(owner.lastIndexOf('/') + 1));
             } else {
-                text.append(workspace.type(result)).append(' ').append(name);
+                if (signature != null && !signature.prefix().isEmpty()) {
+                    text.append(signature.prefix()).append(' ');
+                }
+                text.append(signature == null ? workspace.type(result) : signature.result()).append(' ').append(name);
             }
             text.append('(').append(String.join(", ", params)).append(") ");
             if (!code.exceptions().isEmpty()) {
@@ -121,18 +125,21 @@ final class DexTypedMethod {
             }
         }
         text.append("{\n");
-        if (arrayLoop && code.handlers().isEmpty()) {
-            return DexArrayLoop.emit(code, slots, owner, text.toString());
+        if (loop != DexLoopShape.NONE) {
+            return loop.emit(code, slots, owner, text.toString());
         }
         if (!init && !clinit && code.handlers().isEmpty() && (words[0] & 255) == 0xdf) {
             return DexPureChoice.negate(code, slots, result, text.toString());
         }
-        ssa = new DexTypedSsa(code, owner, proto, workspace);
+        ssa = new DexTypedSsa(code, owner, proto, workspace, signature);
         if (!code.handlers().isEmpty()) {
             return new DexTypedTry(code, result, this, text.toString(), ssa.graph()).emit(slots);
         }
-        if (!init && !clinit && DexCondition.supports(words[0] & 255)) {
-            return DexPureChoice.emit(code, slots, result, text.toString(), ssa, workspace);
+        if (!init && !clinit && ssa.graph().nodes().stream().anyMatch(node -> node.next().size() == 2)) {
+            if (DexPureChoice.supports(words, ssa.graph())) {
+                return DexPureChoice.emit(code, slots, result, text.toString(), ssa, workspace);
+            }
+            return new DexBranchTree(code, ssa.graph(), this, result, text.toString()).emit(slots);
         }
         int pc = init ? superCall() : 0;
         straight(pc, words.length - 1);
@@ -171,6 +178,10 @@ final class DexTypedMethod {
                 pc += 2;
             } else if (op >= 0x12 && op <= 0x19) {
                 pc += constant(pc, op);
+            } else if (DexFloatCompare.supports(op)) {
+                var compare = DexFloatCompare.read(words, pc, code.registers());
+                bind(pc, compare.dest(), "I", compare.expression(slots));
+                pc += 2;
             } else if (DexNumeric.width(op) != 0) {
                 var math = DexNumeric.read(words, pc, code.registers());
                 bind(pc, math.dest(), math.result(), math.expression(slots));
@@ -331,8 +342,8 @@ final class DexTypedMethod {
             default -> { require(kind(descriptor) == 2 && bits == 0); yield "null"; }
         };
         int next = pc + size;
-        if (next == words.length - 1 && (words[next] & 255) == 0xf + kind(descriptor)
-                && Short.toUnsignedInt(words[next]) >>> 8 == slot) {
+        if (!code.signature().isEmpty() && literal.equals("null") || next == words.length - 1
+                && (words[next] & 255) == 0xf + kind(descriptor) && Short.toUnsignedInt(words[next]) >>> 8 == slot) {
             structural.add(pc);
             slots.put(slot, descriptor, literal);
         } else {

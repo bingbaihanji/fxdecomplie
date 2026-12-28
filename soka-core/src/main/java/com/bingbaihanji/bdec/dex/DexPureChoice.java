@@ -26,6 +26,14 @@ final class DexPureChoice {
                 java.util.Set.of(2), List.of());
     }
 
+    // 只有首条条件和无副作用的两个分支才可折叠为单个返回表达式.
+    static boolean supports(short[] words, DexExceptionGraph graph) {
+        return DexCondition.supports(words[0] & 255) && graph.nodes().stream().allMatch(node -> {
+            int op = words[node.pc()] & 255;
+            return node.pc() == 0 || op >= 1 && op <= 9 || op >= 0xf && op <= 0x12 || op >= 0x28 && op <= 0x2a;
+        });
+    }
+
     static DexFrontend.Preview emit(DexCode code, DexTypedRegisters slots, String result, String header,
                                     DexTypedSsa ssa, DexWorkspace workspace) {
         short[] words = code.units();
@@ -64,7 +72,7 @@ final class DexPureChoice {
                     default -> 0x0f;
                 };
                 require(expected == op);
-                return workspace.argument(slots, a, result);
+                return workspace.argument(slots, a, ssa.returnType(pc, result));
             }
             if (op >= 1 && op <= 9) {
                 slots.move(words, pc);
@@ -87,7 +95,7 @@ final class DexPureChoice {
     }
 
     // 浮点有 NaN, 不套用整数比较取反规则. 引用只与 null 或同型引用判等.
-    private static String predicate(DexTypedRegisters slots, DexCondition test, boolean inverse) {
+    static String predicate(DexTypedRegisters slots, DexCondition test, boolean inverse) {
         String type = slots.descriptor(test.left());
         String left = slots.read(test.left(), type);
         var op = test.operator();

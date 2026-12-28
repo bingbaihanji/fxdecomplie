@@ -129,7 +129,7 @@ public final class DexFrontend {
             return DexTypedMethod.emit(code, owner, name, descriptor, workspace);
         }
         // 整数 AST 尚不能表达 throws 声明, 不能悄悄丢弃.
-        if (!code.exceptions().isEmpty()) {
+        if (!code.exceptions().isEmpty() || !code.signature().isEmpty()) {
             return Optional.empty();
         }
         String params = key.substring(split + 1, key.length() - 2);

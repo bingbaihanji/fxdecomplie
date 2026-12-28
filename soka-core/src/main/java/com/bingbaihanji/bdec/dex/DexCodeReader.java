@@ -221,7 +221,7 @@ final class DexCodeReader {
         int direct = uleb(cursor);
         int virtual = uleb(cursor);
         require(statics == 0 && instances <= 128 && direct > 0 && direct <= 128 - virtual);
-        var thrown = declaredExceptions(dex.getInt(entry + 20), direct + virtual);
+        var annotations = declaredAnnotations(dex.getInt(entry + 20), direct + virtual);
         var members = new ArrayList<DexClassLayout.Field>();
         var declared = readFields(cursor, 0, instances, owner, false, members);
         require(declared.size() == instances);
@@ -254,15 +254,15 @@ final class DexCodeReader {
             }
             // Java 不允许仅靠返回类型重载, 也不能在生成时覆盖已有位置表.
             require(signatures.add(name + descriptor.substring(0, descriptor.indexOf(')') + 1)));
-            var exceptions = thrown.remove(index);
-            require(exceptions == null || !name.equals("<clinit>"));
+            var metadata = annotations.remove(index);
+            require(metadata == null || !name.equals("<clinit>"));
             pending.add(new DexClassLayout.Method(name + descriptor, access, code,
-                    MethodTypeDesc.ofDescriptor(descriptor), exceptions == null ? List.of() : exceptions));
+                    MethodTypeDesc.ofDescriptor(descriptor), metadata == null ? Annotations.EMPTY : metadata));
         }
-        require(constructor && thrown.isEmpty());
+        require(constructor && annotations.isEmpty());
         return new DexClassLayout(flags, List.copyOf(members), List.copyOf(pending),
                 method -> readCode(method.offset(), method.flags(), method.proto(), declared, entry, declarations,
-                        method.exceptions()));
+                        method.annotations()));
     }
 
     // 只从唯一匹配类的声明方法中选择实现, 不接受静态标记与方法分组冲突的定义.
@@ -324,7 +324,7 @@ final class DexCodeReader {
             return Optional.empty();
         }
         return Optional.of(readCode(selectedCode, selectedFlags, proto, declared, classEntry, declarations,
-                exceptions(dex.getInt(classEntry + 20), selectedId)));
+                annotations(dex.getInt(classEntry + 20), selectedId)));
     }
 
     // 两组字段分别累加编号. 无法完整检查同名冲突时只校验结构, 不返回部分字段表.
@@ -438,7 +438,7 @@ final class DexCodeReader {
 
     // 校验入参字数和代码范围, 保留每个代码单元的全部位.
     private DexCode readCode(int code, int flags, MethodTypeDesc proto, Map<Integer, DexCode.Field> declared,
-                             int classEntry, Map<Integer, Integer> declarations, List<String> exceptions) {
+                             int classEntry, Map<Integer, Integer> declarations, Annotations annotations) {
         int registers = dex.getChar(code);
         int inputs = dex.getChar(code + 2);
         int outputs = dex.getChar(code + 4);
@@ -464,12 +464,17 @@ final class DexCodeReader {
         var references = readReferences(units, classEntry, declarations, allocations, literals, refs);
         var handlers = DexTryTable.read(dex, code + 16 + 2 * count, count, tries, this::classOwner);
         return new DexCode(flags, registers, inputs, units, declared, references, outputs, handlers, allocations,
-                readParameterNames(debug, proto.parameterCount()), literals, refs, exceptions);
+                readParameterNames(debug, proto.parameterCount()), literals, refs, annotations.exceptions(), annotations.signature());
     }
 
-    // 整类模式只接受可无损写回的 Throws 注解. 其他注解或不属于本类的方法使整类回退.
-    private Map<Integer, List<String>> declaredExceptions(int directory, int methodCount) {
-        var result = new HashMap<Integer, List<String>>();
+    /** 只解释可以完整还原到方法声明中的系统注解. */
+    record Annotations(List<String> exceptions, String signature) {
+        private static final Annotations EMPTY = new Annotations(List.of(), "");
+    }
+
+    // 整类模式拒绝其他注解以及不属于本类的方法.
+    private Map<Integer, Annotations> declaredAnnotations(int directory, int methodCount) {
+        var result = new HashMap<Integer, Annotations>();
         if (directory == 0) {
             return result;
         }
@@ -491,19 +496,17 @@ final class DexCodeReader {
             require(method > previous);
             int set = dex.getInt(entry + 4);
             checkData(set, 4);
-            require(dex.getInt(set) == 1);
-            var types = exceptionTypes(set);
-            require(!types.isEmpty());
-            result.put(method, types);
+            require(dex.getInt(set) > 0 && dex.getInt(set) <= 2);
+            result.put(method, readAnnotations(set, true));
             previous = method;
         }
         return result;
     }
 
-    // 只读取目标方法的系统 Throws 注解. 不能从调用名称猜测受检异常或静默丢失损坏的声明.
-    private List<String> exceptions(int directory, int methodId) {
+    // 只读取目标方法的系统注解. 不能从调用名称猜测受检异常或静默丢失损坏的声明.
+    private Annotations annotations(int directory, int methodId) {
         if (directory == 0) {
-            return List.of();
+            return Annotations.EMPTY;
         }
         checkData(directory, 16);
         int fieldsCount = dex.getInt(directory + 4);
@@ -520,23 +523,31 @@ final class DexCodeReader {
             }
         }
         if (set == 0) {
-            return List.of();
+            return Annotations.EMPTY;
         }
-        return exceptionTypes(set);
+        return readAnnotations(set, false);
     }
 
-    // 注解内的填充值必须是非重复的类引用数组.
-    private List<String> exceptionTypes(int set) {
+    // 预览只取方法签名和异常表. 整类模式不得静默丢失其他注解.
+    private Annotations readAnnotations(int set, boolean strict) {
         int size = dex.getInt(set);
         require(set % 4 == 0 && size >= 0 && size <= 256);
         checkData(set + 4, size * 4);
+        String signature = "";
         var names = new LinkedHashSet<String>();
         for (int i = 0; i < size; i++) {
             int offset = dex.getInt(set + 4 + i * 4);
             checkData(offset, 3);
             var cursor = dex.duplicate().position(offset);
             int visibility = Byte.toUnsignedInt(cursor.get());
-            if (!typeMatches(uleb(cursor), "Ldalvik/annotation/Throws;")) {
+            int type = uleb(cursor);
+            if (typeMatches(type, "Ldalvik/annotation/Signature;")) {
+                require(signature.isEmpty() && visibility == 2);
+                signature = readSignature(cursor);
+                continue;
+            }
+            if (!typeMatches(type, "Ldalvik/annotation/Throws;")) {
+                require(!strict);
                 continue;
             }
             require(names.isEmpty() && visibility == 2 && uleb(cursor) == 1);
@@ -554,7 +565,27 @@ final class DexCodeReader {
                 require(names.add(classOwner(id)));
             }
         }
-        return List.copyOf(names);
+        return new Annotations(List.copyOf(names), signature);
+    }
+
+    // Signature.value 是按顺序拼接的 VALUE_STRING 数组, 不是原型描述符索引.
+    private String readSignature(ByteBuffer cursor) {
+        require(uleb(cursor) == 1 && stringMatches(uleb(cursor), "value") && cursor.get() == 0x1c);
+        int count = uleb(cursor);
+        require(count > 0 && count <= 256);
+        var result = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            int tag = Byte.toUnsignedInt(cursor.get());
+            require((tag & 31) == 0x17 && (tag >>> 5) <= 3);
+            int id = 0;
+            for (int j = 0; j <= (tag >>> 5); j++) {
+                id |= Byte.toUnsignedInt(cursor.get()) << (8 * j);
+            }
+            String piece = memberText(id, 4096 - result.length());
+            require(!piece.isEmpty());
+            result.append(piece);
+        }
+        return result.toString();
     }
 
     // 仅读取 debug_info_item 参数头, 不解释后续调试指令. 参数数不含接收者, 宽参数只计一次.
@@ -678,7 +709,7 @@ final class DexCodeReader {
         if (DexNumeric.width(op) != 0) {
             return DexNumeric.width(op);
         }
-        if (DexCondition.supports(op)) {
+        if (DexCondition.supports(op) || DexFloatCompare.supports(op)) {
             return 2;
         }
         return switch (op) {
@@ -686,7 +717,8 @@ final class DexCodeReader {
             case 7, 8, 9 -> op - 6; // move-object*
             case 0x0d, 0x1d, 0x1e, 0x27 -> 1; // move-exception, monitor-*, throw
             case 0x53, 0x55, 0x56, 0x57, 0x58, 0x5a, 0x5c, 0x5d, 0x5e, 0x5f -> 2;
-            case 0x1a, 0x22 -> 2; // const-string, new-instance
+            case 0x21 -> 1; // array-length
+            case 0x1a, 0x22, 0x46 -> 2; // const-string, new-instance, aget-object
             case 0x0a, 0x0b, 0x0c, 0x0e, 0x0f, 0x10, 0x11 -> 1; // move-result*, return*
             case 0x28, 0x29, 0x2a -> op - 0x28 + 1; // goto*
             case 0x2b, 0x2c -> 3; // switch

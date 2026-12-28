@@ -23,11 +23,19 @@ final class DexTypedSsa {
     private final Map<Integer, Integer> moves = new HashMap<>();
     private final Map<Integer, String> types = new HashMap<>();
     private final Set<Integer> constants = new HashSet<>();
+    private final Map<Integer, String> joinedReturns = new HashMap<>();
     private final List<Use> uses = new ArrayList<>();
 
     // 输入使用负编号, 与到达定义表一致. 未使用的常量不猜测引用或浮点类型.
     DexTypedSsa(DexCode code, String owner, MethodTypeDesc proto, DexWorkspace workspace) {
+        this(code, owner, proto, workspace, null);
+    }
+
+    // 泛型输入按定义编号绑定, 不能因两者擦除相同而把不同的类型变量视为相等.
+    DexTypedSsa(DexCode code, String owner, MethodTypeDesc proto, DexWorkspace workspace,
+                DexGenericSignature signature) {
         graph = DexExceptionGraph.read(code);
+        var parameters = new HashMap<Integer, String>();
         var wideInputs = new HashSet<Integer>();
         int slot = code.registers() - code.inputs();
         if (!Modifier.isStatic(code.accessFlags())) {
@@ -35,6 +43,9 @@ final class DexTypedSsa {
         }
         for (var param : proto.parameterList()) {
             String type = param.descriptorString();
+            if (signature != null) {
+                parameters.put(-1 - slot, signature.parameters().get(parameters.size()));
+            }
             types.put(-1 - slot, type);
             int width = DexTypedRegisters.width(type);
             if (width == 2) {
@@ -45,10 +56,21 @@ final class DexTypedSsa {
         require(slot == code.registers());
         short[] words = code.units();
         for (var node : graph.nodes()) {
+            if (signature != null) {
+                // 只传播引用副本, 分支和空值. 尚未证明实参替换的调用和写入不能借擦除类型通过.
+                int op = words[node.pc()] & 255;
+                require(op >= 7 && op <= 9 || op == 0x11 || op == 0x12 || op >= 0x28 && op <= 0x2a
+                        || op == 0x38 || op == 0x39);
+            }
             visit(code, owner, words, node, proto.returnType().descriptorString(), workspace);
         }
         var ssa = DexExceptionSsa.analyzeWide(graph, code.registers(), code.inputs(), writes, wideWrites, wideInputs);
-        solve(ssa, workspace);
+        solve(ssa, workspace, owner, words, signature, parameters);
+    }
+
+    // 只在返回上下文使用更具体的公共类型, 调用实参仍需按声明类型固定重载.
+    String returnType(int pc, String fallback) {
+        return joinedReturns.getOrDefault(pc, fallback);
     }
 
     DexExceptionGraph graph() {
@@ -117,6 +139,11 @@ final class DexTypedSsa {
             for (var arg : call.arguments()) {
                 uses.add(new Use(pc, arg.slot(), arg.type()));
             }
+        } else if (DexFloatCompare.supports(op)) {
+            var compare = DexFloatCompare.read(words, pc, code.registers());
+            define(pc, compare.dest(), "I");
+            uses.add(new Use(pc, compare.left(), compare.input()));
+            uses.add(new Use(pc, compare.right(), compare.input()));
         } else if (DexNumeric.width(op) != 0) {
             var math = DexNumeric.read(words, pc, code.registers());
             define(pc, math.dest(), math.result());
@@ -139,29 +166,44 @@ final class DexTypedSsa {
         }
     }
 
-    // 使用点沿 move 链反向传播, 同一约束只展开一次. 不允许靠遍历顺序为零选择类型.
-    private void solve(DexExceptionSsa ssa, DexWorkspace workspace) {
-        var pending = new ArrayDeque<>(uses);
-        var seen = new HashSet<Use>();
+    // 各使用点分别穿透 move 链, 不让另一条路径的已访问标记截断 PHI. 所有遍历共享总预算.
+    private void solve(DexExceptionSsa ssa, DexWorkspace workspace, String owner, short[] words,
+                       DexGenericSignature signature, Map<Integer, String> parameters) {
         int budget = 65_536;
-        while (!pending.isEmpty()) {
-            var use = pending.removeFirst();
-            if (!seen.add(use)) {
-                continue;
+        for (Use root : uses) {
+            var pending = new ArrayDeque<Use>();
+            var seen = new HashSet<Use>();
+            var references = new HashSet<String>();
+            pending.add(root);
+            while (!pending.isEmpty()) {
+                var use = pending.removeFirst();
+                if (!seen.add(use)) {
+                    continue;
+                }
+                var sources = ssa.sources(use.pc(), use.slot());
+                budget -= sources.size();
+                require(!sources.isEmpty() && budget >= 0);
+                for (int source : sources) {
+                    if (moves.containsKey(source)) {
+                        pending.add(new Use(source, moves.get(source), use.type()));
+                    } else if (constants.contains(source)) {
+                        require(wideWrites.contains(source) == (DexTypedRegisters.width(use.type()) == 2));
+                        String prior = types.putIfAbsent(source, use.type());
+                        require(prior == null || prior.equals(use.type()));
+                    } else {
+                        String actual = types.get(source);
+                        require(actual != null && workspace.accepts(actual, use.type()));
+                        require(signature == null || signature.result().equals(parameters.get(source)));
+                        if (actual.startsWith("L") || actual.startsWith("[")) {
+                            references.add(actual);
+                        }
+                    }
+                }
             }
-            var sources = ssa.sources(use.pc(), use.slot());
-            budget -= sources.size();
-            require(!sources.isEmpty() && budget >= 0);
-            for (int source : sources) {
-                if (moves.containsKey(source)) {
-                    pending.add(new Use(source, moves.get(source), use.type()));
-                } else if (constants.contains(source)) {
-                    require(wideWrites.contains(source) == (DexTypedRegisters.width(use.type()) == 2));
-                    String prior = types.putIfAbsent(source, use.type());
-                    require(prior == null || prior.equals(use.type()));
-                } else {
-                    String actual = types.get(source);
-                    require(actual != null && workspace.accepts(actual, use.type()));
+            if (references.size() > 1) {
+                String joined = workspace.joinReferences(references, root.type(), owner);
+                if ((words[root.pc()] & 255) == 0x11) {
+                    joinedReturns.put(root.pc(), joined);
                 }
             }
         }

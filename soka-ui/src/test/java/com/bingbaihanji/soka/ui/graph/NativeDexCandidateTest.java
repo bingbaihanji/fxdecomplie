@@ -56,6 +56,30 @@ class NativeDexCandidateTest {
         }
     }
 
+    /** 泛型方法仍按擦除原型反查, 数组访问和浮点比较必须能区分源码行. */
+    @Test
+    void crossCheckGenericPhisAndBranchLoops() throws Exception {
+        for (String mode : List.of("debug", "release")) {
+            for (String owner : List.of("GenericPhi", "BranchLoops")) {
+                byte[] bytes = read(owner, mode);
+                var candidate = DexFrontend.assessClass(List.of(bytes), owner);
+                var whole = candidate.preview().orElseThrow(() -> new AssertionError(mode + ": " + candidate));
+                assertEquals(6, whole.lines().size());
+                for (String key : whole.lines().keySet()) {
+                    verify(bytes, owner, key, whole);
+                }
+                if (owner.equals("GenericPhi")) {
+                    assertTrue(whole.source().contains("<T> T choose("));
+                    assertTrue(whole.source().contains("java.util.List<java.lang.String> list("));
+                } else {
+                    var rows = whole.lines().get("search([FIF)I");
+                    assertTrue(rows.get(1) < rows.get(3) && rows.get(3) < rows.get(5));
+                    assertEquals(Set.of(7, 11), whole.structural().get("search([FIF)I"));
+                }
+            }
+        }
+    }
+
     private static void verify(byte[] bytes, String owner, String key, DexFrontend.ClassPreview whole) throws Exception {
         String name = key.substring(0, key.indexOf('('));
         var flow = CfgAnalyzer.dexMethod(bytes, owner, name, key.substring(name.length()));

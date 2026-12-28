@@ -141,7 +141,7 @@ record DexExceptionGraph(List<Node> nodes) {
         if (DexNumeric.width(op) != 0) {
             return DexNumeric.width(op);
         }
-        if (DexCondition.supports(op) || op >= 0x52 && op <= 0x5f) {
+        if (DexCondition.supports(op) || DexFloatCompare.supports(op) || op >= 0x52 && op <= 0x5f) {
             return 2;
         }
         if (isInvoke(op)) {
@@ -164,6 +164,10 @@ record DexExceptionGraph(List<Node> nodes) {
         int registers = code.registers();
         if (DexNumeric.width(op) != 0) {
             DexNumeric.read(words, pc, registers);
+            return;
+        }
+        if (DexFloatCompare.supports(op)) {
+            DexFloatCompare.read(words, pc, registers);
             return;
         }
         if (op >= 0x52 && op <= 0x5f) {

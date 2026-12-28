@@ -167,6 +167,15 @@ final class DexWorkspace {
         return actual.equals(expected) || linked && hierarchy.assignable(actual, expected);
     }
 
+    // 仅在工作区内合并不同的来源. 即使未提供平台声明, Object 根上界仍可由描述符证明.
+    String joinReferences(Set<String> types, String expected, String caller) {
+        require(linked && types.size() > 1);
+        if (expected.equals("Ljava/lang/Object;") && types.contains(expected)) {
+            return expected;
+        }
+        return hierarchy.joinReferences(List.copyOf(types), expected, caller).orElseThrow(IllegalArgumentException::new);
+    }
+
     // 显式向上转型固定 Java 重载选择, 禁止用向下强转掩盖未知类型.
     String argument(DexTypedRegisters slots, int slot, String expected) {
         String actual = slots.descriptor(slot);

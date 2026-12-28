@@ -26,6 +26,9 @@ import java.util.function.Function;
 final class DexHierarchy {
     // Object 是无需平台 DEX 即可确定的根, 不假设它声明了任何成员.
     private static final String OBJECT = "java/lang/Object";
+    // 数组的固有非数组父类型不依赖宿主类路径.
+    private static final Set<String> ARRAY_SUPERTYPES = Set.of(
+            "Ljava/lang/Object;", "Ljava/lang/Cloneable;", "Ljava/io/Serializable;");
     // 分别限制递归深度和节点数, 重复边及单次查询扫描的声明总数.
     private static final int MAX_TYPES = 128;
     private static final int MAX_EDGES = 512;
@@ -68,8 +71,7 @@ final class DexHierarchy {
             return true;
         }
         if (actual.startsWith("[")) {
-            return expected.equals("Ljava/lang/Object;") || expected.equals("Ljava/lang/Cloneable;")
-                    || expected.equals("Ljava/io/Serializable;");
+            return ARRAY_SUPERTYPES.contains(expected);
         }
         if (!actual.startsWith("L") || !expected.startsWith("L")) {
             return false;
@@ -78,6 +80,74 @@ final class DexHierarchy {
         var graph = new Graph();
         return OBJECT.equals(target) || graph.load(actual.substring(1, actual.length() - 1), null)
                 && graph.nodes.containsKey(target);
+    }
+
+    /** 求满足期望上界的最小可见公共引用类型, 无唯一解时只返回已证明的上界. */
+    Optional<String> joinReferences(List<String> descriptors, String expected, String caller) {
+        if (descriptors == null || descriptors.isEmpty() || descriptors.size() > MAX_TYPES
+                || !validReference(expected) || !DexTypes.validOwner(caller)) {
+            return Optional.empty();
+        }
+        // 即使类型相同也先验证整个继承图, 所有分支共用节点和边预算.
+        var graph = new Graph();
+        int dimensions = Integer.MAX_VALUE;
+        for (String descriptor : descriptors) {
+            if (!validReference(descriptor)) {
+                return Optional.empty();
+            }
+            int depth = descriptor.lastIndexOf('[') + 1;
+            if (descriptor.charAt(depth) == 'L' && !graph.load(descriptor.substring(depth + 1,
+                    descriptor.length() - 1), null)) {
+                return Optional.empty();
+            }
+            dimensions = Math.min(dimensions, depth);
+        }
+
+        // 一次剥离共有维度. 更浅的上界只能是数组固有父类型, 更深的上界无法满足.
+        int boundDepth = expected.lastIndexOf('[') + 1;
+        String bound = expected.substring(boundDepth);
+        if (boundDepth > dimensions || boundDepth < dimensions && !ARRAY_SUPERTYPES.contains(bound)) {
+            return Optional.empty();
+        }
+        Set<String> common = null;
+        for (String descriptor : descriptors) {
+            var types = graph.supertypes(descriptor.substring(dimensions));
+            if (common == null) {
+                common = new HashSet<>(types);
+            } else {
+                common.retainAll(types);
+            }
+        }
+        if (boundDepth == dimensions && !common.contains(bound) || !graph.visibleComponent(bound, caller)) {
+            return Optional.empty();
+        }
+
+        // 先限制上界和可见性, 再剔除仍有更具体候选的父类型, 避免依赖输入或遍历顺序.
+        Set<String> minimal = new HashSet<>();
+        Set<String> broader = new HashSet<>();
+        for (String candidate : common) {
+            if (!graph.visibleComponent(candidate, caller)) {
+                continue;
+            }
+            var types = graph.supertypes(candidate);
+            if (boundDepth == dimensions && !types.contains(bound)) {
+                continue;
+            }
+            minimal.add(candidate);
+            for (String type : types) {
+                if (!candidate.equals(type)) {
+                    broader.add(type);
+                }
+            }
+        }
+        minimal.removeAll(broader);
+        return Optional.of(minimal.size() == 1 ? "[".repeat(dimensions) + minimal.iterator().next() : expected);
+    }
+
+    // 仅允许完整的对象或数组描述符, 不接受基本类型和空值占位符.
+    private static boolean validReference(String descriptor) {
+        return descriptor != null && descriptor.length() <= 4096 && DexTypes.validType(descriptor)
+                && (descriptor.startsWith("L") || descriptor.startsWith("["));
     }
 
     /** 返回实际声明的方法, 不把仅返回类型不同的声明当作可区分的 Java 重载. */
@@ -197,6 +267,46 @@ final class DexHierarchy {
                 nodes.put(owner, node);
             }
             return expectInterface == null || expectInterface == ((node.flags() & ACC_INTERFACE) != 0);
+        }
+
+        // 剥离公共维度后, 剩余数组只有三个非数组父类型, 基本类型分量只与自身相容.
+        private Set<String> supertypes(String component) {
+            if (component.startsWith("[")) {
+                return ARRAY_SUPERTYPES;
+            }
+            if (!component.startsWith("L")) {
+                return Set.of(component);
+            }
+            var types = new HashSet<String>();
+            collectTypes(component.substring(1, component.length() - 1), types);
+            types.add("Ljava/lang/Object;");
+            return types;
+        }
+
+        // 按分支收集已验证的可达类型, 菱形继承只遍历一次, 不混入其他输入的声明.
+        private void collectTypes(String owner, Set<String> types) {
+            if (!types.add("L" + owner + ";")) {
+                return;
+            }
+            Node node = nodes.get(owner);
+            if (node == null) {
+                return;
+            }
+            if (node.parent() != null) {
+                collectTypes(node.parent(), types);
+            }
+            for (String iface : node.interfaces()) {
+                collectTypes(iface, types);
+            }
+        }
+
+        // 只有数组固有父类型可以在未加载声明时直接证明可见.
+        private boolean visibleComponent(String component, String caller) {
+            if (!component.startsWith("L")) {
+                return true;
+            }
+            String owner = component.substring(1, component.length() - 1);
+            return nodes.containsKey(owner) ? visible(owner, caller) : ARRAY_SUPERTYPES.contains(component);
         }
 
         // 没有内部类访问上下文时, 不推断私有或受保护类型的外部可见性.
