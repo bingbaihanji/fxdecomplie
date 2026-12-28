@@ -215,8 +215,8 @@ final class DexHierarchy {
         if (!graph.load(owner, null) || !graph.visible(owner, caller)) {
             return Optional.empty();
         }
-        var search = new Search(graph.nodes, name, parameters);
-        if (!search.find(owner, constructor) || search.match == null) {
+        var search = new Search(graph, name, parameters);
+        if (!search.find(owner, constructor, caller) || search.match == null) {
             return Optional.empty();
         }
         Member match = search.match;
@@ -390,7 +390,7 @@ final class DexHierarchy {
     /** 在已验证的图上查找一个源码可表达的声明, 不复制整张成员表. */
     private static final class Search {
         // 当前查询的类型快照.
-        private final Map<String, Node> nodes;
+        private final Graph graph;
         // 查询名和方法参数前缀, 字段没有参数前缀.
         private final String name;
         private final String parameters;
@@ -401,17 +401,17 @@ final class DexHierarchy {
         private Member match;
 
         // 方法和字段共用继承与歧义处理.
-        private Search(Map<String, Node> nodes, String name, String parameters) {
-            this.nodes = nodes;
+        private Search(Graph graph, String name, String parameters) {
+            this.graph = graph;
             this.name = name;
             this.parameters = parameters;
         }
 
         // 类方法优先于接口方法, 字段还需检查更近的子类引入的接口常量.
-        private boolean find(String owner, boolean constructor) {
+        private boolean find(String owner, boolean constructor, String caller) {
             var interfaces = new ArrayList<String>();
-            for (String type = owner; type != null; type = nodes.get(type).parent()) {
-                Node node = nodes.get(type);
+            for (String type = owner; type != null; type = graph.nodes.get(type).parent()) {
+                Node node = graph.nodes.get(type);
                 if (!scan(type, node)) {
                     return false;
                 }
@@ -426,26 +426,63 @@ final class DexHierarchy {
                     break;
                 }
             }
-            return inherited(interfaces);
+            var methods = new ArrayList<Member>();
+            if (!inherited(interfaces, methods)) {
+                return false;
+            }
+            if (methods.size() == 1) {
+                match = methods.getFirst();
+            } else if (!methods.isEmpty()) {
+                return mostSpecific(methods, caller);
+            }
+            return true;
+        }
+
+        // 只合并原型相同且可见的普通接口实例方法. 去掉所有候选的严格祖先后必须只剩一个声明.
+        private boolean mostSpecific(List<Member> methods, String caller) {
+            String descriptor = methods.getFirst().descriptor();
+            var ancestors = new HashSet<String>();
+            for (Member method : methods) {
+                if ((method.flags() & ~ACC_ABSTRACT) != ACC_PUBLIC || !descriptor.equals(method.descriptor())
+                        || !graph.visible(method.owner(), caller)) {
+                    return false;
+                }
+                for (String parent : graph.nodes.get(method.owner()).interfaces()) {
+                    graph.collectTypes(parent, ancestors);
+                }
+            }
+            for (Member method : methods) {
+                if (!ancestors.contains("L" + method.owner() + ";")) {
+                    if (match != null) {
+                        return false;
+                    }
+                    match = method;
+                }
+            }
+            return match != null;
         }
 
         // 同一分支遇到声明即停止, 不把接口静态方法或私有方法当作继承成员.
-        private boolean inherited(List<String> interfaces) {
+        private boolean inherited(List<String> interfaces, List<Member> methods) {
             for (String type : interfaces) {
                 if (!visited.add(type)) {
                     continue;
                 }
-                Node node = nodes.get(type);
+                Node node = graph.nodes.get(type);
                 Member before = match;
                 if (!scan(type, node)) {
                     return false;
                 }
                 if (match == before) {
-                    if (!inherited(node.interfaces())) {
+                    if (!inherited(node.interfaces(), methods)) {
                         return false;
                     }
-                } else if (parameters != null && (match.flags() & (ACC_STATIC | ACC_PRIVATE)) != 0) {
-                    return false;
+                } else if (parameters != null) {
+                    if ((match.flags() & (ACC_STATIC | VISIBILITY)) != ACC_PUBLIC) {
+                        return false;
+                    }
+                    methods.add(match);
+                    match = null;
                 }
             }
             return true;

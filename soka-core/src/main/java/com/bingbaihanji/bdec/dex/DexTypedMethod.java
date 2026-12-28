@@ -2,6 +2,7 @@ package com.bingbaihanji.bdec.dex;
 
 import com.bingbaihanji.bdec.ir.ConstantValue;
 import com.bingbaihanji.bdec.ir.Variable;
+import com.bingbaihanji.bdec.dex.DexDiagnostic.Reason;
 
 import java.lang.constant.MethodTypeDesc;
 import java.lang.reflect.Modifier;
@@ -26,6 +27,7 @@ final class DexTypedMethod {
     private int line = 2;
     private final Set<String> initialized = new HashSet<>();
     private boolean classInitializer;
+    private boolean constructor;
 
     private final DexWorkspace workspace;
     private DexTypedSsa ssa;
@@ -54,9 +56,16 @@ final class DexTypedMethod {
     // 解码失败时整段拒绝, 不发布部分副作用.
     static Optional<DexFrontend.Preview> emit(DexCode code, String owner, String name, String descriptor,
                                               DexWorkspace workspace) {
+        return emit(code, owner, name, descriptor, workspace, new DexDiagnostic.Progress());
+    }
+
+    static Optional<DexFrontend.Preview> emit(DexCode code, String owner, String name, String descriptor,
+                                              DexWorkspace workspace, DexDiagnostic.Progress progress) {
         try {
+            progress.stage = Reason.SIGNATURE;
             var proto = MethodTypeDesc.ofDescriptor(descriptor);
-            return Optional.of(new DexTypedMethod(code, owner, workspace).method(name, proto));
+            progress.stage = Reason.SIZE_LIMIT;
+            return Optional.of(new DexTypedMethod(code, owner, workspace).method(name, proto, progress));
         } catch (IllegalArgumentException | IndexOutOfBoundsException | java.nio.BufferUnderflowException invalid) {
             return Optional.empty();
         }
@@ -72,8 +81,10 @@ final class DexTypedMethod {
     }
 
     // 保留实参类型和源参数名, 不使用重复或遮蔽限定名的调试名.
-    private DexFrontend.Preview method(String name, MethodTypeDesc proto) {
+    private DexFrontend.Preview method(String name, MethodTypeDesc proto, DexDiagnostic.Progress progress) {
+        progress.stage = Reason.SIGNATURE;
         boolean init = name.equals("<init>");
+        constructor = init;
         boolean clinit = name.equals("<clinit>");
         classInitializer = clinit;
         require(!clinit || proto.descriptorString().equals("()V") && Modifier.isStatic(code.accessFlags())
@@ -124,7 +135,11 @@ final class DexTypedMethod {
         }
         if (!clinit) {
             if (init) {
-                require(!owner.contains("$") && (flags & ~0x10007) == 0);
+                if (owner.contains("$")) {
+                    progress.stage = Reason.NESTED_CONSTRUCTOR;
+                    throw new IllegalArgumentException();
+                }
+                require((flags & ~0x10007) == 0);
                 text.append(owner.substring(owner.lastIndexOf('/') + 1));
             } else {
                 if (signature != null && !signature.prefix().isEmpty()) {
@@ -140,15 +155,18 @@ final class DexTypedMethod {
         }
         text.append("{\n");
         if (loop != DexLoopShape.NONE) {
+            progress.stage = Reason.LOOP;
             return loop.emit(code, slots, owner, text.toString());
         }
         if (!init && !clinit && code.handlers().isEmpty() && result.equals("Z") && (words[0] & 255) == 0xdf) {
+            progress.stage = Reason.BRANCH;
             return DexPureChoice.negate(code, slots, result, text.toString());
         }
-        ssa = new DexTypedSsa(code, owner, proto, workspace, signature, bindings);
+        ssa = new DexTypedSsa(code, owner, proto, workspace, signature, bindings, progress);
         boolean cyclic = ssa.graph().nodes().stream().anyMatch(node ->
                 node.next().stream().anyMatch(next -> next <= node.pc()));
         if (!code.handlers().isEmpty()) {
+            progress.stage = Reason.EXCEPTION_FLOW;
             if (cyclic) {
                 var first = code.handlers().getFirst();
                 if (ssa.graph().nodes().stream().anyMatch(node -> node.next().stream()
@@ -163,8 +181,9 @@ final class DexTypedMethod {
                 return new DexLoopRegions(code, ssa, this, result, text.toString(), roots, live)
                         .emitGuarded(slots, guard);
             }
-            return new DexTypedTry(code, result, this, text.toString(), ssa.graph()).emit(slots);
+            return new DexTypedTry(code, result, this, text.toString(), ssa.graph()).emit(slots, ssa);
         }
+        progress.stage = cyclic ? Reason.LOOP : Reason.BRANCH;
         if (!init && !clinit && (words[words.length - 1] & 255) == 0x27
                 && ssa.graph().nodes().getLast().pc() == words.length - 1) {
             var loops = cyclic ? DexNaturalLoops.analyze(ssa.graph()) : java.util.List.<DexNaturalLoops.Loop>of();
@@ -188,9 +207,16 @@ final class DexTypedMethod {
                         .emit(slots, java.util.List.of());
             }
         }
+        progress.stage = Reason.SUPER_CONSTRUCTOR;
         int pc = init ? superCall() : 0;
+        progress.stage = init ? Reason.CONSTRUCTOR : Reason.STRAIGHT_LINE;
         int last = ssa.graph().nodes().getLast().pc();
         straight(pc, last);
+        // 构造器只走直线路径. 每个重载都必须独立完成全部实例 final 赋值.
+        if (init) {
+            require(code.fields().values().stream().allMatch(field -> field.isStatic() || !field.isFinal()
+                    || initialized.contains(field.name())));
+        }
         finish(last, result, clinit || init);
         // 返回后的对齐填充和数组载荷不是可执行指令, 不生成 PC 映射.
         return new DexFrontend.Preview(text.append("}\n").toString(), lines, structural, java.util.List.of());
@@ -320,12 +346,13 @@ final class DexTypedMethod {
         }
     }
 
-    // 只接受读取器已确认直接继承 Object 的构造器, 首条必须在原始 this 上调用 Object().
+    // 首条必须在原始 this 上调用已核准的直接父类无参构造器.
     private int superCall() {
-        require(words.length >= 4 && words[0] == 0x1070 && code.outputs() >= 1);
-        require(Short.toUnsignedInt(words[2]) == code.registers() - code.inputs() && Short.toUnsignedInt(words[2]) < 16);
+        require(words.length >= 4 && code.outputs() >= 1 && (words[0] == 0x0176
+                || words[0] == 0x1070 && Short.toUnsignedInt(words[2]) < 16));
+        require(Short.toUnsignedInt(words[2]) == code.registers() - code.inputs());
         var method = code.methods().get(Short.toUnsignedInt(words[1]));
-        require(new DexCode.Method("java/lang/Object", "<init>", "()V", -1).equals(method));
+        workspace.verifySuperConstructor(method, owner);
         lines.put(0, line);
         statement("super()");
         return 3;
@@ -381,6 +408,7 @@ final class DexTypedMethod {
         int slot = word >>> 8 & 15;
         String target = receiver + "." + field.name();
         if (op == 0x52 + offset) {
+            require(!constructor || !field.isFinal() || !receiver.equals("this") || initialized.contains(field.name()));
             // 只有相邻返回且读取同一槽时才直接输出字段, 保留 volatile 的原始读取次数.
             int next = pc + 2;
             if (!DexEffects.of(op, field).volatileAccess() && next == words.length - 1
@@ -392,7 +420,11 @@ final class DexTypedMethod {
                 bind(pc, slot, descriptor, target, field.sourceType());
             }
         } else {
-            require(op == 0x59 + offset && !field.isFinal());
+            require(op == 0x59 + offset);
+            if (field.isFinal()) {
+                require(constructor && code.fields().containsKey(index) && receiver.equals("this")
+                        && !field.encoded() && initialized.add(field.name()));
+            }
             statement(target + " = " + fieldValue(field, slot));
         }
     }
@@ -420,7 +452,8 @@ final class DexTypedMethod {
         int word = Short.toUnsignedInt(words[invoke]);
         var call = ssa.call(invoke);
         var method = call.method();
-        require((word & 255) == 0x70 && method.owner().equals(target) && method.name().equals("<init>"));
+        require(((word & 255) == 0x70 || (word & 255) == 0x76)
+                && method.owner().equals(target) && method.name().equals("<init>"));
         require(call.receiver() == slot && call.result().equals("V"));
         var args = new ArrayList<String>();
         for (var arg : call.arguments()) {

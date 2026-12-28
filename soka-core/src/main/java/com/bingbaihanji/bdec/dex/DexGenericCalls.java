@@ -45,6 +45,11 @@ final class DexGenericCalls {
                 yield readable(types.getFirst());
             }
             case "java/util/Map" -> {
+                if (isMapValues(target)) {
+                    require(args.isEmpty());
+                    // 值视图尚未读取元素, 保留 V 的通配符和嵌套实参.
+                    yield "java.util.Collection<" + types.get(1) + ">";
+                }
                 require(matches(target, "get", "(Ljava/lang/Object;)Ljava/lang/Object;"));
                 // get 的形参是 Object 而非 K, 键的具体类型不参与 V 的推断.
                 referenceArgument(args);
@@ -77,6 +82,9 @@ final class DexGenericCalls {
             require(opcode == 0x6e || opcode == 0x74);
         }
         var arguments = parameters(receiver, 0);
+        if (isMapValues(method)) {
+            return "java.util.Collection<" + arguments.get(1) + ">";
+        }
         if (owner.equals("java/util/Map") || owner.equals("java/util/HashMap")) {
             if (matches(method, "get", "(Ljava/lang/Object;)Ljava/lang/Object;")) {
                 return "";
@@ -102,6 +110,11 @@ final class DexGenericCalls {
             return "";
         }
         return null;
+    }
+
+    // 仅核准 Map 接口声明的无参值视图, 不从同名实现类猜测类型映射.
+    private static boolean isMapValues(DexCode.Method target) {
+        return "java/util/Map".equals(target.owner()) && matches(target, "values", "()Ljava/util/Collection;");
     }
 
     // 泛型调用链仅为这个精确的接口方法接受普通 move-result.

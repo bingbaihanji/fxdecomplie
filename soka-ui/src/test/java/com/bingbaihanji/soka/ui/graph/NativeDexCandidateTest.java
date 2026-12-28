@@ -376,12 +376,14 @@ class NativeDexCandidateTest {
                 int row = preview.rows().get(i);
                 if (preview.lines().get(row).contains("Actions.clean(")) {
                     assertTrue(preview.structural().contains(i));
+                    assertTrue(flow.instructions().get(i).text().contains("LActions;->clean(I)V"));
                     offsets.add(flow.instructions().get(i).dexOffset());
                     blocks.addAll(links.atInstruction(i));
                 }
             }
-            assertEquals(Set.of(6, 15), offsets);
-            assertEquals(2, blocks.size());
+            // 两个正常出口和异常重抛前的清理副本均对应同一动作, 不是 finally 头.
+            assertEquals(Set.of(6, 15, 20), offsets);
+            assertEquals(3, blocks.size());
         }
     }
 

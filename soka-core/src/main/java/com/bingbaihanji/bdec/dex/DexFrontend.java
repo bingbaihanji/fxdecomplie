@@ -6,6 +6,7 @@ import com.bingbaihanji.bdec.emit.ExpressionEmitter;
 import com.bingbaihanji.bdec.emit.IndentWriter;
 import com.bingbaihanji.bdec.emit.StatementEmitter;
 import com.bingbaihanji.bdec.type.JavaType;
+import com.bingbaihanji.bdec.dex.DexDiagnostic.Reason;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -62,9 +63,15 @@ public final class DexFrontend {
     /** 以调用方提供的只读平台和依赖声明补充工作区, 不加载目标代码. */
     public static Optional<Preview> decompileWorkspace(List<byte[]> files, String owner, String key,
                                                         DexClassPath libraries) {
-        if (libraries == null || files == null || files.size() > 64
+        return diagnoseWorkspace(files, owner, key, libraries).preview();
+    }
+
+    /** 在原有解码和发布校验过程中记录拒绝阶段, 不重试或发布未校验的部分源码. */
+    public static DexDiagnostic diagnoseWorkspace(List<byte[]> files, String owner, String key,
+                                                   DexClassPath libraries) {
+        if (libraries == null || files == null || files.isEmpty() || files.size() > 64
                 || files.stream().anyMatch(java.util.Objects::isNull)) {
-            return Optional.empty();
+            return new DexDiagnostic(Optional.empty(), Reason.INVALID_INPUT);
         }
         return preview(new DexWorkspace(files, libraries), owner, key);
     }
@@ -81,19 +88,27 @@ public final class DexFrontend {
     public static Optional<Preview> decompileIndexed(Function<String, Optional<byte[]>> index, String owner,
                                                       String key, DexClassPath libraries) {
         return index == null || libraries == null ? Optional.empty()
-                : preview(new DexWorkspace(index, libraries), owner, key);
+                : preview(new DexWorkspace(index, libraries), owner, key).preview();
     }
 
     // 不把工作区或原始字节保存在返回值中.
-    private static Optional<Preview> preview(DexWorkspace workspace, String owner, String key) {
-        if (key == null || key.length() > 4096 || owner == null || owner.length() > 512) {
-            return Optional.empty();
+    private static DexDiagnostic preview(DexWorkspace workspace, String owner, String key) {
+        var progress = new DexDiagnostic.Progress();
+        if (key == null || key.length() > 4096 || key.indexOf('(') <= 0 || owner == null || owner.length() > 512
+                || owner.isEmpty() || Thread.currentThread().isInterrupted()) {
+            return progress.finish(Optional.empty());
         }
         try {
-            return workspace.definition(owner).flatMap(definition -> definition.read(owner, key))
-                    .flatMap(code -> decodeMethod(code, owner, key, workspace));
+            progress.stage = Reason.CLASS_UNAVAILABLE;
+            var definition = workspace.definition(owner);
+            if (definition.isEmpty()) {
+                return progress.finish(Optional.empty());
+            }
+            progress.stage = Reason.METHOD_UNAVAILABLE;
+            var code = definition.get().read(owner, key, progress);
+            return progress.finish(code.flatMap(value -> decodeMethod(value, owner, key, workspace, progress)));
         } catch (IllegalArgumentException | IndexOutOfBoundsException | java.nio.BufferUnderflowException invalid) {
-            return Optional.empty();
+            return progress.finish(Optional.empty());
         }
     }
 
@@ -104,9 +119,18 @@ public final class DexFrontend {
 
     // 原始签名贯穿两种方法路径, 不使用短名称推测重载.
     static Optional<Preview> decodeMethod(DexCode code, String owner, String key, DexWorkspace workspace) {
+        return decodeMethod(code, owner, key, workspace, new DexDiagnostic.Progress());
+    }
+
+    private static Optional<Preview> decodeMethod(DexCode code, String owner, String key, DexWorkspace workspace,
+                                                   DexDiagnostic.Progress progress) {
         try {
-            var preview = render(code, owner, key, workspace);
-            preview.ifPresent(result -> workspace.verifyExternal(code, owner, result.lines().keySet()));
+            progress.stage = Reason.METHOD_FLAGS;
+            var preview = render(code, owner, key, workspace, progress);
+            if (preview.isPresent()) {
+                progress.stage = Reason.EXTERNAL_MEMBER;
+                workspace.verifyExternal(code, owner, preview.get().lines().keySet());
+            }
             return preview;
         } catch (IllegalArgumentException | IndexOutOfBoundsException | java.nio.BufferUnderflowException invalid) {
             return Optional.empty();
@@ -114,7 +138,8 @@ public final class DexFrontend {
     }
 
     // 两条生成路径共享发布前的外部声明校验, 不把指令操作数当成调用点.
-    private static Optional<Preview> render(DexCode code, String owner, String key, DexWorkspace workspace) {
+    private static Optional<Preview> render(DexCode code, String owner, String key, DexWorkspace workspace,
+                                             DexDiagnostic.Progress progress) {
         int split = key.indexOf('(');
         String name = key.substring(0, split);
         int flags = code.accessFlags();
@@ -126,8 +151,9 @@ public final class DexFrontend {
         }
         String descriptor = key.substring(split);
         if (!descriptor.matches("\\(I*\\)I")) {
-            return DexTypedMethod.emit(code, owner, name, descriptor, workspace);
+            return DexTypedMethod.emit(code, owner, name, descriptor, workspace, progress);
         }
+        progress.stage = Reason.INTEGER_FLOW;
         var original = renderInteger(code, owner, key, name, flags, split);
         if (original.isPresent() || code.types().isEmpty() && code.fieldRefs().isEmpty() && code.fields().isEmpty()) {
             return original;
@@ -137,7 +163,7 @@ public final class DexFrontend {
         for (var node : DexExceptionGraph.read(code).nodes()) {
             int op = words[node.pc()] & 255;
             if (op == 0x1f || op == 0x20 || DexFilledArray.supports(op) || op >= 0x60 && op <= 0x6d) {
-                return DexTypedMethod.emit(code, owner, name, descriptor, workspace);
+                return DexTypedMethod.emit(code, owner, name, descriptor, workspace, progress);
             }
         }
         return Optional.empty();

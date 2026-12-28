@@ -11,8 +11,14 @@ import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
 
 /** 所有返回出口具有相同清理栈时, 从正常后缀和异常重抛链双向核对每一层. */
 record DexFinallyStack(List<Layer> layers, Set<Integer> releases) {
-    /** 按内到外顺序记录正常副本和异常副本, 不把多份调用标成唯一精确来源. */
-    record Layer(List<Integer> copies, List<Integer> exceptional) {}
+    /** 同一个动作在每个正常出口及异常臂中的调用位置. */
+    record Action(List<Integer> copies, int exceptional) {}
+
+    /** 动作按执行顺序排列, 其余异常臂指令映射到 finally 头. */
+    record Layer(List<Action> actions, List<Integer> structural) {}
+
+    /** 异常臂的重抛目标决定外层, 不依赖处理器在文件中的先后次序. */
+    private record Arm(int entry, int outer, List<Integer> calls, List<Integer> structural) {}
 
     // 只移动紧邻 return 的无返回值调用, return 只读取已计算的局部值.
     static DexFinallyStack read(DexProtectedPlan plan, DexExceptionGraph graph, BitSet normal) {
@@ -38,60 +44,73 @@ record DexFinallyStack(List<Layer> layers, Set<Integer> releases) {
             }
         }
         require(!exits.isEmpty() && !targets.isEmpty() && targets.size() <= 16);
+        // 一个外层只能有一个直接内层. 从方法出口反向消费整条重抛链, 拒绝分叉和环.
+        var byOuter = new HashMap<Integer, Arm>();
+        for (int entry : targets) {
+            var arm = readArm(plan, normal, entry);
+            require(byOuter.putIfAbsent(arm.outer(), arm) == null);
+        }
         var releases = new HashSet<Integer>();
-        var levels = new ArrayList<List<Integer>>();
-        for (int i = 0; i < targets.size(); i++) {
-            var copies = new ArrayList<Integer>();
-            for (int j = 0; j < exits.size(); j++) {
-                int pc = previous.getOrDefault(exits.get(j), -1);
-                require(pc >= 0 && plan.values.call(pc) != null && releases.add(pc));
-                copies.add(pc);
-                exits.set(j, pc);
+        var layers = new ArrayList<Layer>();
+        int inner = -1;
+        while (!byOuter.isEmpty()) {
+            var arm = byOuter.remove(inner);
+            require(arm != null);
+            // 从每条 return 同步向前匹配, 不允许跳过中间指令或从分支进入动作序列中间.
+            var actions = new ArrayList<Action>();
+            for (int exceptional : arm.calls().reversed()) {
+                var copies = new ArrayList<Integer>();
+                for (int j = 0; j < exits.size(); j++) {
+                    int pc = previous.getOrDefault(exits.get(j), -1);
+                    require(pc >= 0 && releases.add(pc) && target(plan.nodes.get(pc)) == arm.outer());
+                    DexCleanupRegion.verifyCall(graph, plan.words, plan.values, 0, pc, exceptional);
+                    copies.add(pc);
+                    exits.set(j, pc);
+                }
+                actions.add(new Action(List.copyOf(copies), exceptional));
             }
-            levels.add(List.copyOf(copies));
+            layers.add(new Layer(List.copyOf(actions.reversed()), arm.structural()));
+            inner = arm.entry();
         }
         // 清理前所有可能失败的动作必须先到最内层, 不得有未受保护的调用.
-        int inner = -1;
+        boolean protectedBody = false;
         for (var node : graph.nodes()) {
             int pc = node.pc();
             if (normal.get(pc) && !releases.contains(pc) && DexExceptionGraph.canThrow(plan.op(pc))) {
-                int target = target(node);
-                require(target >= 0 && (inner < 0 || inner == target));
-                inner = target;
+                require(target(node) == inner);
+                protectedBody = true;
             }
         }
-        var layers = new ArrayList<Layer>();
-        for (var copies : levels.reversed()) {
-            require(targets.remove(inner));
-            int outer = target(plan.nodes.get(copies.getFirst()));
-            var arm = new ArrayList<Integer>();
-            int action = -1;
-            for (int pc = inner; ; ) {
-                var node = plan.nodes.get(pc);
-                require(!normal.get(pc));
-                arm.add(pc);
-                if (pc == inner) {
-                    require(plan.op(pc) == 0x0d);
-                } else if (plan.op(pc) == 0x27) {
-                    require(action >= 0 && target(node) == outer);
-                    require(plan.values.reference(pc, Short.toUnsignedInt(plan.words[pc]) >>> 8).equals("caught" + inner));
-                    break;
-                } else if (plan.op(pc) != 0) {
-                    require(action < 0 && plan.values.call(pc) != null && target(node) == outer);
-                    action = pc;
+        require(protectedBody);
+        return new DexFinallyStack(List.copyOf(layers.reversed()), Set.copyOf(releases));
+    }
+
+    // 只接受捕获, 非空直线调用序列和原异常重抛. 每次调用失败也必须进入同一个外层.
+    private static Arm readArm(DexProtectedPlan plan, BitSet normal, int entry) {
+        require(plan.op(entry) == 0x0d);
+        var calls = new ArrayList<Integer>();
+        var structural = new ArrayList<Integer>();
+        for (int pc = entry; ; ) {
+            var node = plan.nodes.get(pc);
+            require(!normal.get(pc));
+            if (pc == entry || plan.op(pc) == 0) {
+                structural.add(pc);
+            } else if (plan.op(pc) == 0x27) {
+                int slot = Short.toUnsignedInt(plan.words[pc]) >>> 8;
+                require(!calls.isEmpty() && plan.values.reference(pc, slot).equals("caught" + entry));
+                int outer = target(node);
+                for (int call : calls) {
+                    require(target(plan.nodes.get(call)) == outer);
                 }
-                require(node.next().size() == 1);
-                pc = node.next().getFirst();
+                structural.add(pc);
+                return new Arm(entry, outer, List.copyOf(calls), List.copyOf(structural));
+            } else {
+                require(plan.values.call(pc) != null);
+                calls.add(pc);
             }
-            for (int pc : copies) {
-                require(target(plan.nodes.get(pc)) == outer);
-                DexCleanupRegion.verifyCall(graph, plan.words, plan.values, 0, pc, action);
-            }
-            layers.add(new Layer(copies, List.copyOf(arm)));
-            inner = outer;
+            require(node.next().size() == 1);
+            pc = node.next().getFirst();
         }
-        require(inner < 0 && targets.isEmpty());
-        return new DexFinallyStack(List.copyOf(layers), Set.copyOf(releases));
     }
 
     // 此路径只接受单一兜底入口, 最外层失败直接离开方法.

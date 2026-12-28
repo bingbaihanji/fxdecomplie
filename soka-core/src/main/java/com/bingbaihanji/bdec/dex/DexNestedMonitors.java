@@ -24,15 +24,15 @@ final class DexNestedMonitors {
         require(code != null && graph != null && values != null);
         short[] words = code.units();
         var nodes = graph.nodes();
-        int depth = 0;
-        while (depth < nodes.size() && (words[nodes.get(depth).pc()] & 255) == MONITOR_ENTER) {
-            depth++;
-        }
-        // 每层占一条加锁, 一条正常解锁和三条异常指令. 其余为调用, 取值和返回.
-        int returnIndex = 2 * depth + 2;
-        require(depth >= 2 && nodes.size() == returnIndex + 1 + 3 * depth);
-        int invoke = nodes.get(depth).pc();
-        int result = nodes.get(depth + 1).pc();
+        var entries = lockEntries(nodes, words, values);
+        int depth = entries.size();
+        require(depth >= 2);
+        // 最内层加锁后为调用, 取值, 逐层解锁和返回. 每层的异常臂另占三条指令.
+        int body = entries.getLast() + 1;
+        int returnIndex = body + 2 + depth;
+        require(nodes.size() == returnIndex + 1 + 3 * depth);
+        int invoke = nodes.get(body).pc();
+        int result = nodes.get(body + 1).pc();
         int ret = nodes.get(returnIndex).pc();
         verifyBody(words, values, invoke, result, ret);
 
@@ -44,11 +44,13 @@ final class DexNestedMonitors {
         var regions = new ArrayList<DexCleanupRegion>(depth);
         int[] owner = new int[words.length];
         int parent = -1;
+        int start = 0;
         for (int i = 0; i < depth; i++) {
-            int enter = nodes.get(i).pc();
+            int entry = entries.get(i);
+            int enter = nodes.get(entry).pc();
             int exit = nodes.get(returnIndex - 1 - i).pc();
             // 下一次加锁或最内层调用失败时, 首先释放本层锁.
-            int target = dispatch(nodes.get(i + 1));
+            int target = dispatch(nodes.get(i + 1 < depth ? entries.get(i + 1) : body));
             Integer arm = arms.remove(target);
             require(arm != null);
             int unlock = nodes.get(arm + 1).pc();
@@ -60,8 +62,11 @@ final class DexNestedMonitors {
             require(lock.equals(values.reference(unlock, register(words, unlock))));
             require(values.reference(rethrow, register(words, rethrow)).equals("caught" + target));
 
-            // 加锁尚未成功时和完成解锁后都只剩父层, 重抛必须继续向父层传播.
-            owner[enter] = owner[rethrow] = parent;
+            // 准备锁对象和加锁时都只持有父层锁, 解锁后的重抛也必须回到父层.
+            while (start <= entry) {
+                owner[nodes.get(start++).pc()] = parent;
+            }
+            owner[rethrow] = parent;
             owner[exit] = owner[target] = owner[unlock] = target;
             regions.add(new DexCleanupRegion(enter, exit, exit + 1, List.of(target, unlock, rethrow), lock));
             parent = target;
@@ -70,6 +75,29 @@ final class DexNestedMonitors {
         owner[ret] = -1;
         verifyEdges(code, nodes, words, owner);
         return List.copyOf(regions);
+    }
+
+    // 每层只允许紧邻的分配和构造, 以及已验证的引用复制. 新对象必须确实用于本层加锁.
+    private static List<Integer> lockEntries(List<Node> nodes, short[] words, DexProtectedValues values) {
+        var entries = new ArrayList<Integer>();
+        int init = -1;
+        for (int index = 0; index < nodes.size(); index++) {
+            int pc = nodes.get(index).pc();
+            int op = words[pc] & 255;
+            if (op == MONITOR_ENTER) {
+                require(init < 0 || values.reference(pc, register(words, pc)).equals("object" + init));
+                entries.add(index);
+                init = -1;
+            } else if (op == 0x22) {
+                require(init < 0 && index + 1 < nodes.size());
+                init = nodes.get(++index).pc();
+                var pair = values.pair(init);
+                require(pair != null && pair.allocation() == pc);
+            } else if (op < 7 || op > 9) {
+                break;
+            }
+        }
+        return entries;
     }
 
     // 调用结果必须直接留在返回槽中, 不接受改用其他整数输入的返回路径.

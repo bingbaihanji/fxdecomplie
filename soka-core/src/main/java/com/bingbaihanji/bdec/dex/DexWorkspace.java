@@ -442,6 +442,20 @@ final class DexWorkspace {
         require((method.accessFlags() & (AccessFlags.ACC_SYNTHETIC | AccessFlags.ACC_BRIDGE)) == 0);
     }
 
+    // 超类不是 Object 时必须有实际声明. 只接受公开无参构造, 不推断隐式外部对象或受检异常.
+    void verifySuperConstructor(DexCode.Method target, String caller) {
+        require(target != null && target.name().equals("<init>") && target.descriptor().equals("()V")
+                && target.accessFlags() == -1 && !target.owner().equals(caller));
+        if (target.owner().equals("java/lang/Object")) {
+            return;
+        }
+        require(libraries.contains(target.owner()) && definition(target.owner()).isEmpty());
+        var type = node(target.owner()).orElseThrow(IllegalArgumentException::new);
+        require(!Modifier.isInterface(type.flags()) && !Modifier.isFinal(type.flags()) && !Modifier.isAbstract(type.flags()));
+        var method = hierarchy.method(target.owner(), "<init>", "()V", caller, false).orElseThrow(IllegalArgumentException::new);
+        require(Modifier.isPublic(method.accessFlags()) && method.owner().equals(target.owner()));
+    }
+
     // 构造器不能继承. 调用方和声明类不同的情况下只接受可访问的直接构造器.
     void verifyConstructor(DexCode.Method target, String caller) {
         if (definition(target.owner()).isEmpty()) {

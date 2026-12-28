@@ -47,9 +47,16 @@ final class DexTypedSsa {
     // 泛型输入按定义编号绑定, 不能因两者擦除相同而把不同的类型变量视为相等.
     DexTypedSsa(DexCode code, String owner, MethodTypeDesc proto, DexWorkspace workspace,
                 DexGenericSignature signature, DexGenericBindings bindings) {
+        this(code, owner, proto, workspace, signature, bindings, new DexDiagnostic.Progress());
+    }
+
+    DexTypedSsa(DexCode code, String owner, MethodTypeDesc proto, DexWorkspace workspace,
+                DexGenericSignature signature, DexGenericBindings bindings, DexDiagnostic.Progress progress) {
         this.workspace = workspace;
         this.owner = owner;
+        progress.stage = DexDiagnostic.Reason.INSTRUCTION_GRAPH;
         graph = DexExceptionGraph.read(code);
+        progress.stage = DexDiagnostic.Reason.REGISTER_TYPES;
         var parameters = new HashMap<Integer, String>();
         var wideInputs = new HashSet<Integer>();
         int slot = code.registers() - code.inputs();
@@ -85,7 +92,14 @@ final class DexTypedSsa {
                         || op == 0x62 || op == 0x54 || op == 0x38 || op == 0x39 || op == 0x0a || op == 0x0c
                         || op == 0x1f || DexInvokeDecoder.width(op) != 0);
             }
+            int opcode = words[node.pc()] & 255;
+            if (DexInvokeDecoder.width(opcode) != 0) {
+                progress.stage = DexDiagnostic.Reason.INVOKE_REFERENCE;
+            } else if (opcode >= 0x52 && opcode <= 0x6d) {
+                progress.stage = DexDiagnostic.Reason.FIELD_REFERENCE;
+            }
             visit(code, owner, words, node, proto.returnType().descriptorString(), workspace);
+            progress.stage = DexDiagnostic.Reason.REGISTER_TYPES;
         }
         reaching = DexExceptionSsa.analyzeWide(graph, code.registers(), code.inputs(), writes, wideWrites, wideInputs);
         resolveArrays(words);
@@ -103,6 +117,7 @@ final class DexTypedSsa {
                 unused.set(pc);
             }
         }
+        progress.stage = DexDiagnostic.Reason.GENERIC_FLOW;
         sourceTypes = signature == null ? Map.of() : DexGenericFlow.resolve(signature, graph, reaching, words,
                 parameters, calls, moves, types, bindings, code.fields());
     }
@@ -139,6 +154,12 @@ final class DexTypedSsa {
     boolean writesStatic(DexCode.Field field) {
         return statics.values().stream().anyMatch(access -> access.store() && access.local()
                 && access.field().equals(field));
+    }
+
+    // 同步块中即使稍后恢复旧值, 中途覆盖锁槽也可能破坏异常释放路径.
+    boolean writesSlot(int pc, int slot) {
+        Integer dest = writes.get(pc);
+        return dest != null && (dest == slot || wideWrites.contains(pc) && dest + 1 == slot);
     }
 
     DexStaticAccess staticAccess(int pc) {

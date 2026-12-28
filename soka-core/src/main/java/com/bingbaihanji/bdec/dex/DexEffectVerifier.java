@@ -51,6 +51,12 @@ final class DexEffectVerifier {
 
     // 前缀只执行一次, 判别式和共享返回均不应产生额外事件.
     private static boolean matchesSwitch(DexSwitchIr selection, BlockStatement body) {
+        // 共享出口只在 switch 后发射一次, 不能误用布局中最后一臂的返回地址.
+        if (selection.join() >= 0 && (body.statements().isEmpty()
+                || !(body.statements().getLast() instanceof ReturnStatement tail)
+                || tail.sourceOffset() != selection.join())) {
+            return false;
+        }
         var actual = new ArrayList<Event>();
         boolean found = false;
         for (var statement : body.statements()) {
@@ -96,7 +102,7 @@ final class DexEffectVerifier {
                 continue;
             }
             var arm = remaining.remove(new Labels(keys, fallback));
-            if (arm == null || !matchesArm(arm, group.body(), group == branch.cases().getLast())) {
+            if (arm == null || !matchesArm(arm, group.body(), group == branch.cases().getLast(), selection.join())) {
                 return false;
             }
             keys.clear();
@@ -106,8 +112,13 @@ final class DexEffectVerifier {
     }
 
     // 独立臂不允许贯穿到其他正文, 也不能把事件移到 return 或 break 之后.
-    private static boolean matchesArm(DexSwitchIr.Arm arm, List<Statement> body, boolean last) {
+    private static boolean matchesArm(DexSwitchIr.Arm arm, List<Statement> body, boolean last, int join) {
         var actual = new ArrayList<Event>();
+        // 只有自然到达共享返回的臂可以没有显式出口, 且必须排在最后.
+        boolean fallsThrough = arm.exit() == join;
+        if (fallsThrough && !last) {
+            return false;
+        }
         boolean exited = false;
         for (var statement : body) {
             if (exited) {
@@ -115,9 +126,11 @@ final class DexEffectVerifier {
             }
             collect(statement, -1, actual);
             exited = statement instanceof ReturnStatement || statement instanceof BreakStatement;
+            if (exited && (statement.sourceOffset() != arm.exit() || arm.jump() != (statement instanceof BreakStatement))) {
+                return false;
+            }
         }
-        // 最后一臂可以直接落到 switch 外的共享返回.
-        return (exited || last) && expected(arm.steps().stream()).equals(actual);
+        return exited != fallsThrough && expected(arm.steps().stream()).equals(actual);
     }
 
     // 从已解码的指令和运算符提取事件, 不反推原始 DEX 操作码.

@@ -119,12 +119,17 @@ final class DexCodeReader {
     record Definition(DexCodeReader reader, int entry) {
         // 复用已验证的类位置, 只在此 DEX 中读取方法体.
         Optional<DexCode> read(String owner, String key) {
+            return read(owner, key, new DexDiagnostic.Progress());
+        }
+
+        Optional<DexCode> read(String owner, String key, DexDiagnostic.Progress progress) {
             int split = key.indexOf('(');
             if (split <= 0 || !ascii(owner) || !ascii(key) || !DexTypes.validName(key.substring(0, split))
                     && !key.startsWith("<init>(") && !key.equals("<clinit>()V")) {
+                progress.stage = DexDiagnostic.Reason.METHOD_NAME;
                 return Optional.empty();
             }
-            return reader.findMethod(entry, key.substring(0, split), MethodTypeDesc.ofDescriptor(key.substring(split)));
+            return reader.findMethod(entry, key.substring(0, split), MethodTypeDesc.ofDescriptor(key.substring(split)), progress);
         }
 
         // 只核验原始 class_def, 不把来源字符串或 synthetic 位单独当作 D8 空标记类的证明.
@@ -321,6 +326,10 @@ final class DexCodeReader {
 
     // 只从唯一匹配类的声明方法中选择实现, 不接受静态标记与方法分组冲突的定义.
     private Optional<DexCode> findMethod(int classEntry, String name, MethodTypeDesc proto) {
+        return findMethod(classEntry, name, proto, new DexDiagnostic.Progress());
+    }
+
+    private Optional<DexCode> findMethod(int classEntry, String name, MethodTypeDesc proto, DexDiagnostic.Progress progress) {
         int ownerId = dex.getInt(classEntry);
         int offset = dex.getInt(classEntry + 24);
         if (offset == 0) {
@@ -361,10 +370,14 @@ final class DexCodeReader {
                 require(code % 4 == 0);
             }
             if (stringMatches(dex.getInt(method + 4), name) && protoMatches(dex.getChar(method + 2), proto)) {
-                require(selectedCode == 0 && code != 0);
+                if (code == 0) {
+                    progress.stage = DexDiagnostic.Reason.NO_CODE;
+                    return Optional.empty();
+                }
+                require(selectedCode == 0);
                 if (name.equals("<init>")) {
                     require(DexConstructorPairs.validFlags(flags) && proto.returnType().descriptorString().equals("V"));
-                    require(!isInterface && typeMatches(dex.getInt(classEntry + 8), "Ljava/lang/Object;"));
+                    require(!isInterface);
                 } else if (name.equals("<clinit>")) {
                     require(flags == (ACC_CONSTRUCTOR | AccessFlags.ACC_STATIC));
                 } else {
@@ -379,8 +392,22 @@ final class DexCodeReader {
         if (selectedCode == 0) {
             return Optional.empty();
         }
-        return Optional.of(readCode(selectedCode, selectedFlags, proto, declared, classEntry, declarations,
-                annotations(dex.getInt(classEntry + 20), selectedId)));
+        var result = readCode(selectedCode, selectedFlags, proto, declared, classEntry, declarations,
+                annotations(dex.getInt(classEntry + 20), selectedId));
+        if (name.equals("<init>")) {
+            // 方法片段不携带父类声明. 读取时先核准第一条调用的符号所有者, 发射时再检查原型和可见性.
+            progress.stage = DexDiagnostic.Reason.SUPER_CONSTRUCTOR;
+            short[] words = result.units();
+            String parent = classOwner(dex.getInt(classEntry + 8));
+            if (words.length >= 3 && ((words[0] & 255) == 0x70 || (words[0] & 255) == 0x76)) {
+                var target = result.methods().get(Short.toUnsignedInt(words[1]));
+                require(target != null && target.owner().equals(parent));
+            } else {
+                // 匿名回调允许先保存捕获变量, 由 DexCapturedAction 另行核准完整构造序列.
+                require(parent.equals("java/lang/Object"));
+            }
+        }
+        return Optional.of(result);
     }
 
     // 编码初值只覆盖静态声明的有序前缀. 不按全局 field_id 或过滤后的列表编号取值.
@@ -493,7 +520,6 @@ final class DexCodeReader {
                 declared.put(index, new DexCode.Field(name, descriptor, isFinal, isStatic, initialized, source,
                         (flags & AccessFlags.ACC_VOLATILE) != 0));
                 if (members != null) {
-                    require(!isFinal || isStatic);
                     String literal = value == null ? "" : value.literal(descriptor);
                     if (initialized && !source.isEmpty()) {
                         // Class<T> 的擦除不能证明 T 与 type_idx 相同.
@@ -501,7 +527,7 @@ final class DexCodeReader {
                                 && source.equals("java.lang.Class<" + DexTypedMethod.type(value.text()) + ">"));
                     }
                     // DEX 省略尾部默认值. 先记下默认字面量, 若 <clinit> 有唯一赋值则改为空白声明.
-                    if (value == null && isFinal && descriptor.length() == 1) {
+                    if (value == null && isStatic && isFinal && descriptor.length() == 1) {
                         literal = DexTypedMethod.literal(descriptor, 0);
                     }
                     members.add(new DexClassLayout.Field(name, descriptor, flags, source, literal, initialized));

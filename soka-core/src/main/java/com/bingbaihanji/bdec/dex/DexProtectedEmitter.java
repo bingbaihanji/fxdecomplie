@@ -192,13 +192,17 @@ final class DexProtectedEmitter {
         path(0, EXIT, 0, false);
         for (var layer : plan.stack.layers()) {
             writer.dedent();
-            layer.exceptional().forEach(pc -> mark(pc, true));
+            layer.structural().forEach(pc -> mark(pc, true));
             writer.write("} finally {").newLine().indent();
-            layer.copies().stream().skip(1).forEach(pc -> mark(pc, true));
-            int action = layer.copies().getFirst();
-            statement(action);
-            if (layer.copies().size() > 1) {
-                structural.add(action);
+            for (var action : layer.actions()) {
+                // 异常副本与其他出口的同一动作指向本行, 不与相邻清理动作混用.
+                mark(action.exceptional(), true);
+                action.copies().stream().skip(1).forEach(pc -> mark(pc, true));
+                int first = action.copies().getFirst();
+                statement(first);
+                if (action.copies().size() > 1) {
+                    structural.add(first);
+                }
             }
             writer.dedent().write('}').newLine();
         }

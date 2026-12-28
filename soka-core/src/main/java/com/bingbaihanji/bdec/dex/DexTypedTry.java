@@ -33,12 +33,15 @@ final class DexTypedTry {
         handlers = code.handlers();
         source = new StringBuilder(header);
         var first = handlers.getFirst();
-        require(handlers.size() <= 16 && handlers.stream().allMatch(h -> h.type() != null && h.target() >= h.end()));
         for (var node : graph.nodes()) {
             indexes.put(node.pc(), indexes.size());
             nodes.put(node.pc(), node);
         }
         require(nodes.values().stream().anyMatch(node -> !node.handlers().isEmpty()));
+        if (handlers.size() == 1 && first.type() == null) {
+            return;
+        }
+        require(handlers.size() <= 16 && handlers.stream().allMatch(h -> h.type() != null && h.target() >= h.end()));
         if (multipleRanges()) {
             // 建图已核准区间顺序和边界. 这里排除同区间多臂及分派不一致的情况.
             require(handlers.stream().allMatch(h -> h.type().equals(first.type()) && h.target() == first.target()));
@@ -54,8 +57,11 @@ final class DexTypedTry {
     }
 
     // 所有分支必须终止或汇合, 并且每条原始指令恰有一个来源位置.
-    DexFrontend.Preview emit(DexTypedRegisters slots) {
+    DexFrontend.Preview emit(DexTypedRegisters slots, DexTypedSsa ssa) {
         var region = handlers.getFirst();
+        if (region.type() == null) {
+            return synchronizedReturn(slots, ssa, region);
+        }
         append(0, region.start(), slots, false, 0);
         if (multipleRanges()) {
             return emitShared(slots, region);
@@ -120,6 +126,68 @@ final class DexTypedTry {
             append(join, words.length, shared, true, 0);
         }
         return finish();
+    }
+
+    // 只消除完整的释放与重抛序列. 返回值已经在锁内求出, 返回指令本身只读一个稳定的槽.
+    private DexFrontend.Preview synchronizedReturn(DexTypedRegisters slots, DexTypedSsa ssa, DexCode.Handler h) {
+        int enter = h.start() - 1;
+        int handler = h.target();
+        int exit = handler - 2;
+        require(enter >= 0 && exit > h.start() && handler + 3 == words.length && h.end() == handler + 2);
+        require(op(enter) == 0x1d && op(exit) == 0x1e && op(handler) == 0x0d
+                && op(handler + 1) == 0x1e && op(handler + 2) == 0x27);
+        int lock = register(enter);
+        require(register(exit) == lock && register(handler + 1) == lock
+                && register(handler) != lock && register(handler + 2) == register(handler));
+        for (var node : nodes.values()) {
+            if (node.pc() >= h.start() && node.pc() < exit) {
+                require(!ssa.writesSlot(node.pc(), lock));
+            }
+        }
+        append(0, enter, slots, false, 0);
+        String type = slots.descriptor(lock);
+        require(type.startsWith("L") || type.startsWith("["));
+        mark(enter, false);
+        write("    synchronized (" + slots.read(lock, type) + ") {");
+        require(op(exit + 1) >= 0xe && op(exit + 1) <= 0x11);
+        int test = exit - 5;
+        if (result.equals("Z") && test >= h.start() && nodes.containsKey(test)
+                && (op(test) == 0x38 || op(test) == 0x39)) {
+            append(h.start(), test, slots, false, 1);
+            booleanReturn(slots, test, exit);
+        } else {
+            append(h.start(), exit, slots, false, 1);
+            append(exit + 1, handler, slots, true, 1);
+        }
+        mark(exit, true);
+        mark(handler, true);
+        mark(handler + 1, true);
+        mark(handler + 2, true);
+        write("    }");
+        return finish();
+    }
+
+    // 两个 const/4 恰好产生相反的布尔值, 且唯一出口只返回该槽.
+    private void booleanReturn(DexTypedRegisters slots, int test, int exit) {
+        require(nodes.get(test).next().getLast() == test + 4 && op(test + 3) == 0x28
+                && nodes.get(test + 3).next().getFirst() == exit && op(exit + 1) == 0xf);
+        int dest = register(exit + 1);
+        require(dest < 16 && op(test + 2) == 0x12 && op(test + 4) == 0x12);
+        boolean positive = register(test + 2) == (dest | 16);
+        require(register(test + 2) == (positive ? dest | 16 : dest)
+                && register(test + 4) == (positive ? dest : dest | 16));
+        String type = slots.descriptor(register(test));
+        require(type.startsWith("L") || type.startsWith("["));
+        mark(test, false);
+        for (int pc : List.of(test + 2, test + 3, test + 4, exit + 1)) {
+            mark(pc, true);
+        }
+        write("        return " + slots.read(register(test), type)
+                + (positive == (op(test) == 0x38) ? " != null;" : " == null;"));
+    }
+
+    private int register(int pc) {
+        return Short.toUnsignedInt(words[pc]) >>> 8;
     }
 
     // 每段 catch 只负责退出正常路径. 真正的处理器正文留在所有 try 外且只发射一次.

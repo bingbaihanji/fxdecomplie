@@ -82,7 +82,7 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
         text.append("class ").append(owner.substring(split + 1)).append(" {\n");
         var pendingFinals = new HashSet<String>();
         for (var field : fields) {
-            if (Modifier.isFinal(field.flags) && !field.initialized) {
+            if (Modifier.isStatic(field.flags) && Modifier.isFinal(field.flags) && !field.initialized) {
                 pendingFinals.add(field.name);
             }
         }
