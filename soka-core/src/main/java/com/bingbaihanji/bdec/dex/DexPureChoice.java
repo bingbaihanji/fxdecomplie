@@ -111,7 +111,23 @@ final class DexPureChoice {
         } else {
             require("IBSC".contains(type));
         }
-        String right = test.right() < 0 ? (reference ? "null" : "0") : slots.read(test.right(), type);
+        String right;
+        if (test.right() < 0) {
+            right = reference ? "null" : "0";
+        } else {
+            String rightType = slots.descriptor(test.right());
+            right = slots.read(test.right(), rightType);
+            if (!type.equals(rightType)) {
+                // 仅在整数与布尔值判等时还原 0 或 1, 不把任意非零整数视为 true.
+                require(op == BinaryOperator.EQ || op == BinaryOperator.NE);
+                if (type.equals("Z") && rightType.equals("I")) {
+                    left = "(" + left + " ? 1 : 0)";
+                } else {
+                    require(type.equals("I") && rightType.equals("Z"));
+                    right = "(" + right + " ? 1 : 0)";
+                }
+            }
+        }
         String symbol = switch (op) {
             case EQ -> inverse ? "!=" : "==";
             case NE -> inverse ? "==" : "!=";

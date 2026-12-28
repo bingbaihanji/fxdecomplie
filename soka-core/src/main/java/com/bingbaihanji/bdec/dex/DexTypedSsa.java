@@ -239,7 +239,7 @@ final class DexTypedSsa {
             calls.put(pc, call);
             // 未初始化接收者单独由 superCall/allocate 对照分配点核准.
             if (call.receiver() >= 0 && !call.method().name().equals("<init>")) {
-                uses.add(new Use(pc, call.receiver(), "L" + call.method().owner() + ";"));
+                uses.add(new Use(pc, call.receiver(), call.receiverType()));
             }
             for (var arg : call.arguments()) {
                 uses.add(new Use(pc, arg.slot(), arg.type()));
@@ -254,7 +254,7 @@ final class DexTypedSsa {
             define(pc, math.dest(), math.result());
             uses.add(new Use(pc, math.left(), math.input()));
             if (math.right() >= 0) {
-                uses.add(new Use(pc, math.right(), math.input()));
+                uses.add(new Use(pc, math.right(), math.rightInput()));
             }
         }
     }

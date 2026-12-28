@@ -4,6 +4,7 @@ import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_INTERFACE;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_PRIVATE;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_PROTECTED;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_PUBLIC;
+import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_STATIC;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_SYNTHETIC;
 
 import java.io.ByteArrayInputStream;
@@ -247,6 +248,8 @@ public final class DexClassPath {
             var fields = new ArrayList<DexHierarchy.Member>();
             var methods = new ArrayList<DexCode.Method>();
             var exceptions = new HashMap<String, List<String>>();
+            boolean initialized = model.methods().stream().anyMatch(method -> method.methodName().equalsString("<clinit>")
+                    && method.methodType().equalsString("()V") && (method.flags().flagsMask() & ACC_STATIC) != 0);
             for (var field : model.fields()) {
                 String name = field.fieldName().stringValue();
                 String descriptor = field.fieldType().stringValue();
@@ -257,7 +260,8 @@ public final class DexClassPath {
                 if (field.findAttribute(Attributes.synthetic()).isPresent()) {
                     flags |= ACC_SYNTHETIC;
                 }
-                fields.add(new DexHierarchy.Member(owner, name, descriptor, flags));
+                fields.add(new DexHierarchy.Member(owner, name, descriptor, flags,
+                        initialized && field.findAttribute(Attributes.constantValue()).isEmpty()));
             }
             for (var method : model.methods()) {
                 String name = method.methodName().stringValue();

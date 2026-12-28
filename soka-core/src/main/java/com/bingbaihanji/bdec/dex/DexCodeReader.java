@@ -864,6 +864,12 @@ final class DexCodeReader {
                 String type = typeText(ownerId);
                 String name = memberText(dex.getInt(entry + 4), MAX_MEMBER_NAME);
                 boolean constructor = name.equals("<init>") && kind == 0x70;
+                if (type.startsWith("[")) {
+                    var method = new DexCode.Method(type, name, referenceDescriptor(dex.getChar(entry + 2)), -1);
+                    require(DexTypedCall.arrayClone(method, kind));
+                    references.put(id, method);
+                    continue;
+                }
                 require(type.startsWith("L") && DexTypes.validType(type) && (constructor || DexTypes.validName(name)));
                 int flags = -1;
                 int current = dex.getInt(classEntry);

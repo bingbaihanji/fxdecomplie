@@ -165,6 +165,12 @@ final class DexTypedMethod {
             }
             return new DexTypedTry(code, result, this, text.toString(), ssa.graph()).emit(slots);
         }
+        if (!init && !clinit && (words[words.length - 1] & 255) == 0x27
+                && ssa.graph().nodes().getLast().pc() == words.length - 1) {
+            var loops = cyclic ? DexNaturalLoops.analyze(ssa.graph()) : java.util.List.<DexNaturalLoops.Loop>of();
+            return new DexLoopRegions(code, ssa, this, result, text.toString(), roots, ssa.loopInputs())
+                    .emit(slots, loops);
+        }
         if (!init && !clinit && cyclic) {
             return new DexCountedLoop(code, ssa, this, result, text.toString()).emit(slots, roots);
         }
@@ -172,7 +178,15 @@ final class DexTypedMethod {
             if (DexPureChoice.supports(words, ssa.graph())) {
                 return DexPureChoice.emit(code, slots, result, text.toString(), ssa, workspace);
             }
-            return new DexBranchTree(code, ssa.graph(), this, result, text.toString()).emit(slots);
+            try {
+                return new DexBranchTree(code, ssa.graph(), this, result, text.toString()).emit(slots.copy());
+            } catch (IllegalArgumentException unsupportedTree) {
+                // 共享尾部有可观察操作时不能复制路径. 从原始输入重新按合流区间验证.
+                require(signature == null && ssa.graph().nodes().stream().allMatch(node ->
+                        node.next().stream().allMatch(next -> next > node.pc())));
+                return new DexLoopRegions(code, ssa, this, result, text.toString(), roots, ssa.loopInputs())
+                        .emit(slots, java.util.List.of());
+            }
         }
         int pc = init ? superCall() : 0;
         int last = ssa.graph().nodes().getLast().pc();
@@ -184,6 +198,9 @@ final class DexTypedMethod {
 
     // 为单个直线区间产生相对行表. 不允许跨越 try 边界合并调用和结果.
     DexFrontend.Preview segment(int start, int end, String result, DexTypedRegisters registers, boolean returning) {
+        if (returning && (words[end - 1] & 255) == 0x27) {
+            return DexThrowTail.emit(code, ssa, workspace, owner, start, end, registers);
+        }
         var part = new DexTypedMethod(code, owner, workspace, registers);
         part.ssa = ssa;
         part.line = 1;
@@ -429,8 +446,10 @@ final class DexTypedMethod {
         var decoded = ssa.call(pc);
         var method = decoded.method();
         boolean stat = decoded.receiver() < 0;
-        require(DexInvokeDecoder.validTarget(method, owner, stat, op == 0x70 || op == 0x76));
-        workspace.verifyCall(method, owner, op);
+        if (!DexTypedCall.arrayClone(method, op)) {
+            require(DexInvokeDecoder.validTarget(method, owner, stat, op == 0x70 || op == 0x76));
+            workspace.verifyCall(method, owner, op);
+        }
         // 限定名首段被参数或局部变量遮蔽时, Java 会将静态访问绑定为表达式.
         require(!stat || !method.owner().matches("(?:p|value)[0-9]+(?:/.*)?"));
         String receiver;
@@ -440,7 +459,7 @@ final class DexTypedMethod {
             // 已对照实际接收者核准整个声明链, 转为原始父类型反而会丢失类型实参.
             receiver = slots.read(decoded.receiver(), slots.descriptor(decoded.receiver()));
         } else {
-            receiver = workspace.argument(slots, decoded.receiver(), "L" + method.owner() + ";");
+            receiver = workspace.argument(slots, decoded.receiver(), decoded.receiverType());
         }
         // 已知参数化字段不能继续把 put 的两个实参都强转为 Object.
         String generic = stat ? "" : slots.generic(decoded.receiver());
@@ -505,8 +524,31 @@ final class DexTypedMethod {
         return switch (descriptor) {
             case "Z" -> { require(bits == 0 || bits == 1); yield Boolean.toString(bits != 0); }
             case "J" -> bits + "L";
-            case "D" -> { double d = Double.longBitsToDouble(bits); require(Double.isFinite(d)); yield d + "D"; }
-            case "F" -> { float f = Float.intBitsToFloat((int) bits); require(Float.isFinite(f)); yield f + "F"; }
+            // 只接受规范 NaN. 用浮点常量表达式避免限定名被参数或字段遮蔽.
+            case "D" -> {
+                double d = Double.longBitsToDouble(bits);
+                if (Double.isNaN(d)) {
+                    require(bits == Double.doubleToLongBits(Double.NaN));
+                    yield "(0.0D / 0.0D)";
+                }
+                if (Double.isInfinite(d)) {
+                    yield d < 0 ? "(-1.0D / 0.0D)" : "(1.0D / 0.0D)";
+                }
+                yield d + "D";
+            }
+            case "F" -> {
+                // 指令和编码初值分别可能按有符号和无符号扩展, 只比较原始 32 位.
+                int raw = (int) bits;
+                float f = Float.intBitsToFloat(raw);
+                if (Float.isNaN(f)) {
+                    require(raw == Float.floatToIntBits(Float.NaN));
+                    yield "(0.0F / 0.0F)";
+                }
+                if (Float.isInfinite(f)) {
+                    yield f < 0 ? "(-1.0F / 0.0F)" : "(1.0F / 0.0F)";
+                }
+                yield f + "F";
+            }
             case "I", "B", "S", "C" -> {
                 require(descriptor.equals("I") || descriptor.equals("B") && bits == (byte) bits
                         || descriptor.equals("S") && bits == (short) bits || descriptor.equals("C") && bits == (char) bits);

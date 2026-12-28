@@ -64,6 +64,9 @@ record DexEncodedValue(String valueType, long bits, String text) {
     // 不做隐式拓宽或引用上转型, 仅输出已证明匹配的初值.
     String literal(String descriptor) {
         require(matches(descriptor));
+        // 字段声明仍只接受有限浮点值, 不把方法体中的特殊浮点表达式带入编码初值.
+        require(!descriptor.equals("F") || Float.isFinite(Float.intBitsToFloat((int) bits)));
+        require(!descriptor.equals("D") || Double.isFinite(Double.longBitsToDouble(bits)));
         return switch (valueType) {
             case STRING -> quote(text);
             case CLASS -> DexTypedMethod.type(text) + ".class";

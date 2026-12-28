@@ -424,7 +424,7 @@ final class DexWorkspace {
         }
         verifyStaticFieldType(descriptor, caller);
         boolean isFinal = Modifier.isFinal(flags);
-        require(!isFinal || member.owner().equals(caller)
+        require(!isFinal || member.owner().equals(caller) || member.runtimeValue()
                 || descriptor.length() > 1 && !descriptor.equals("Ljava/lang/String;"));
         return new DexCode.Field(member.name(), descriptor, isFinal, true, false, "", Modifier.isVolatile(flags));
     }

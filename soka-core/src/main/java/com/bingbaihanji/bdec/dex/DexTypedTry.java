@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -8,7 +9,7 @@ import java.util.Set;
 
 import static com.bingbaihanji.bdec.dex.DexProtectedPlan.require;
 
-/** 单一受保护区间的类型化调用. 每条异常边使用调用前的槽定义, 不传播未完成的 move-result. */
+/** 类型化调用的异常分派. 每条异常边使用调用前的槽定义, 不传播未完成的 move-result. */
 final class DexTypedTry {
     private final short[] words;
     private final DexTypedMethod method;
@@ -32,20 +33,33 @@ final class DexTypedTry {
         handlers = code.handlers();
         source = new StringBuilder(header);
         var first = handlers.getFirst();
-        require(handlers.size() <= 16 && handlers.stream().allMatch(h -> h.type() != null
-                && h.start() == first.start() && h.end() == first.end() && h.target() >= h.end()));
+        require(handlers.size() <= 16 && handlers.stream().allMatch(h -> h.type() != null && h.target() >= h.end()));
         for (var node : graph.nodes()) {
             indexes.put(node.pc(), indexes.size());
             nodes.put(node.pc(), node);
         }
         require(nodes.values().stream().anyMatch(node -> !node.handlers().isEmpty()));
-        DexCatchArms.checkTyped(handlers);
+        if (multipleRanges()) {
+            // 建图已核准区间顺序和边界. 这里排除同区间多臂及分派不一致的情况.
+            require(handlers.stream().allMatch(h -> h.type().equals(first.type()) && h.target() == first.target()));
+            DexCatchArms.checkTyped(List.of(first));
+        } else {
+            DexCatchArms.checkTyped(handlers);
+        }
+    }
+
+    // 同一范围的不同捕获类型仍由原有的有序分派处理.
+    private boolean multipleRanges() {
+        return handlers.getFirst().start() != handlers.getLast().start();
     }
 
     // 所有分支必须终止或汇合, 并且每条原始指令恰有一个来源位置.
     DexFrontend.Preview emit(DexTypedRegisters slots) {
         var region = handlers.getFirst();
         append(0, region.start(), slots, false, 0);
+        if (multipleRanges()) {
+            return emitShared(slots, region);
+        }
         shared = slots.copy();
         var exceptional = slots.copy();
         write("    try {");
@@ -105,6 +119,95 @@ final class DexTypedTry {
             }
             append(join, words.length, shared, true, 0);
         }
+        return finish();
+    }
+
+    // 每段 catch 只负责退出正常路径. 真正的处理器正文留在所有 try 外且只发射一次.
+    private DexFrontend.Preview emitShared(DexTypedRegisters slots, DexCode.Handler first) {
+        int target = first.target();
+        int pc = first.start();
+        var exceptional = slots.copy();
+        String type = DexTypes.sourceName(first.type());
+        boolean capture = op(target) == 0x0d;
+        if (capture) {
+            write("    " + type + " caught;");
+        }
+        write("    protectedCalls: {");
+        for (var region : handlers) {
+            // 间隔中的调用必须在 catch 的覆盖范围之外执行.
+            append(pc, region.start(), slots, false, 1);
+            protectedCalls(region, slots, exceptional);
+            String failure = "value" + words.length;
+            write("        } catch (" + type + " " + failure + ") {");
+            if (capture) {
+                write("            caught = " + failure + ";");
+            }
+            write("            break protectedCalls;");
+            write("        }");
+            pc = region.end();
+        }
+        // 正常路径只能独立返回, 或经一条跳板直达处理器末尾的共享空返回.
+        require(pc < target);
+        if (op(pc) >= 0x28 && op(pc) <= 0x2a) {
+            var jump = nodes.get(pc);
+            require(result.equals("V") && pc + jump.width() == target && target < words.length - 1
+                    && jump.next().equals(List.of(words.length - 1)) && words[words.length - 1] == 0x0e);
+            mark(pc, true);
+            write("        return;");
+        } else {
+            require(DexLoopCatch.isReturn(op(target - 1)));
+            append(pc, target, slots, true, 1);
+        }
+        write("    }");
+        if (capture) {
+            mark(target, true);
+            exceptional.put(Short.toUnsignedInt(words[target]) >>> 8, "L" + first.type() + ";", "caught");
+            target++;
+        }
+        require(DexLoopCatch.isReturn(op(words.length - 1)));
+        append(target, words.length, exceptional, true, 0);
+        return finish();
+    }
+
+    // 只接受完整的调用序列. 跨 try 的正常值通过显式赋值传递, 不把求值移出保护区.
+    private void protectedCalls(DexCode.Handler region, DexTypedRegisters slots, DexTypedRegisters exceptional) {
+        // 声明放在 try 外, 对应的复制必须紧跟在调用成功之后.
+        record Call(DexFrontend.Preview part, String copy) { }
+        var calls = new ArrayList<Call>();
+        for (int pc = region.start(); pc < region.end();) {
+            var node = nodes.get(pc);
+            require(DexEffects.of(op(pc)).invocation() && node.handlers().equals(List.of(region)));
+            exceptional.retain(slots);
+            int next = pc + node.width();
+            boolean hasResult = op(next) >= 0x0a && op(next) <= 0x0c;
+            int end = hasResult ? next + 1 : next;
+            require(end <= region.end());
+            var part = method.segment(pc, end, result, slots, false);
+            String copy = null;
+            if (hasResult) {
+                int slot = Short.toUnsignedInt(words[next]) >>> 8;
+                String descriptor = slots.descriptor(slot);
+                require(slots.generic(slot).isEmpty());
+                // 名称使用指令地址范围外的编号, 避免与直线发射器生成的局部变量冲突.
+                String name = "value" + (words.length + next + 1);
+                write("        " + DexTypedMethod.type(descriptor) + " " + name + ";");
+                copy = "            " + name + " = " + slots.read(slot, descriptor) + ";";
+                slots.put(slot, descriptor, name);
+            }
+            calls.add(new Call(part, copy));
+            pc = end;
+        }
+        write("        try {");
+        for (var call : calls) {
+            append(call.part(), 2);
+            if (call.copy() != null) {
+                write(call.copy());
+            }
+        }
+    }
+
+    // 原表逐项转换为指令序号, 即使区间相邻也不合并.
+    private DexFrontend.Preview finish() {
         require(nodes.keySet().equals(lines.keySet()));
         var protections = handlers.stream().map(h -> new DexFrontend.Protection(indexes.get(h.start()),
                 indexes.get(h.end()), indexes.get(h.target()), h.type())).toList();
@@ -162,7 +265,11 @@ final class DexTypedTry {
     // 复用直线寄存器解码器, 仅平移片段行号, 不重新猜测原型或定义.
     private void append(int start, int end, DexTypedRegisters slots, boolean returning, int depth) {
         require(start <= end && end <= words.length && (!returning || start < end));
-        var part = method.segment(start, end, result, slots, returning);
+        append(method.segment(start, end, result, slots, returning), depth);
+    }
+
+    // 平移已验证片段的行表, 调用和结果的精确来源保持在同一行.
+    private void append(DexFrontend.Preview part, int depth) {
         var body = part.source().lines().toList();
         part.lines().forEach((pc, row) -> {
             require((row <= body.size() || row == body.size() + 1 && part.structural().contains(pc))

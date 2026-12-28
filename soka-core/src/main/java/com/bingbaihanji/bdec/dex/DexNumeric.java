@@ -4,16 +4,14 @@ import java.lang.constant.ClassDesc;
 
 import javax.lang.model.SourceVersion;
 
-/** 数值指令的寄存器和类型约束. 一元转换的 right 为 -1, 二元运算的两侧共用 input. */
+/** 数值指令的寄存器和类型约束. 一元运算的 right 为 -1, 二元运算的右侧类型由 rightInput() 给出. */
 record DexNumeric(int dest, String result, int left, String input, int right, String operator, int width) {
-    // 只识别数值转换, int 和 long 四则运算和取余和浮点运算, 宽度以 16 位指令单元计.
+    // 一元和双地址运算使用 12x, 三寄存器运算使用 23x. 宽度以 16 位指令单元计.
     static int width(int op) {
-        if ((op >= 0x81 && op <= 0x8f) || (op >= 0xb0 && op <= 0xb4)
-                || (op >= 0xbb && op <= 0xbf) || (op >= 0xc6 && op <= 0xcf)) {
+        if ((op >= 0x7b && op <= 0x8f) || (op >= 0xb0 && op <= 0xcf)) {
             return 1;
         }
-        return (op >= 0x90 && op <= 0x94) || (op >= 0x9b && op <= 0x9f)
-                || (op >= 0xa6 && op <= 0xaf) ? 2 : 0;
+        return op >= 0x90 && op <= 0xaf ? 2 : 0;
     }
 
     // 解码前检查指令范围, 解码后按各自描述符检查完整的寄存器区间.
@@ -37,24 +35,29 @@ record DexNumeric(int dest, String result, int left, String input, int right, St
             // 12x 的 2addr 形式在写回前读取目标槽的旧值.
             int a = (word >>> 8) & 0xf;
             int b = word >>> 12;
-            value = op <= 0x8f ? conversion(op, a, b) : binary(op - 0x20, a, a, b, units);
+            value = op <= 0x8f ? unary(op, a, b) : binary(op - 0x20, a, a, b, units);
         }
         if (value.dest > registers - DexTypedRegisters.width(value.result)
-                || Math.max(value.left, value.right) > registers - DexTypedRegisters.width(value.input)) {
+                || value.left > registers - DexTypedRegisters.width(value.input)
+                || (value.right >= 0 && value.right > registers - DexTypedRegisters.width(value.rightInput()))) {
             throw new IllegalArgumentException("数值指令寄存器越界: " + pc);
         }
         return value;
     }
 
-    // 保留转换后的精确基本类型, 特别是 byte, char 和 short 的窄化语义.
-    private static DexNumeric conversion(int op, int dest, int source) {
+    // 取负和按位取反保持输入类型, 转换则保留 byte, char 和 short 等精确的窄化类型.
+    private static DexNumeric unary(int op, int dest, int source) {
         String input = switch (op) {
-            case 0x81, 0x82, 0x83, 0x8d, 0x8e, 0x8f -> "I";
-            case 0x84, 0x85, 0x86 -> "J";
-            case 0x87, 0x88, 0x89 -> "F";
-            case 0x8a, 0x8b, 0x8c -> "D";
-            default -> throw new IllegalArgumentException("非法转换操作码: " + op);
+            case 0x7b, 0x7c, 0x81, 0x82, 0x83, 0x8d, 0x8e, 0x8f -> "I";
+            case 0x7d, 0x7e, 0x84, 0x85, 0x86 -> "J";
+            case 0x7f, 0x87, 0x88, 0x89 -> "F";
+            case 0x80, 0x8a, 0x8b, 0x8c -> "D";
+            default -> throw new IllegalArgumentException("非法一元数值操作码: " + op);
         };
+        if (op <= 0x80) {
+            String operator = op == 0x7c || op == 0x7e ? "~" : "-";
+            return new DexNumeric(dest, input, source, input, -1, operator, 1);
+        }
         String result = switch (op) {
             case 0x84, 0x87, 0x8a -> "I";
             case 0x81, 0x88, 0x8b -> "J";
@@ -72,8 +75,8 @@ record DexNumeric(int dest, String result, int left, String input, int right, St
     // 两种编码归一到 23x 操作码, 整数除余的异常边由副作用模型保留.
     private static DexNumeric binary(int op, int dest, int left, int right, int units) {
         String type = switch (op) {
-            case 0x90, 0x91, 0x92, 0x93, 0x94 -> "I";
-            case 0x9b, 0x9c, 0x9d, 0x9e, 0x9f -> "J";
+            case 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a -> "I";
+            case 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5 -> "J";
             default -> op < 0xab ? "F" : "D";
         };
         String operator = switch (op) {
@@ -82,9 +85,23 @@ record DexNumeric(int dest, String result, int left, String input, int right, St
             case 0x92, 0x9d, 0xa8, 0xad -> "*";
             case 0x93, 0x9e, 0xa9, 0xae -> "/";
             case 0x94, 0x9f, 0xaa, 0xaf -> "%";
+            case 0x95, 0xa0 -> "&";
+            case 0x96, 0xa1 -> "|";
+            case 0x97, 0xa2 -> "^";
+            case 0x98, 0xa3 -> "<<";
+            case 0x99, 0xa4 -> ">>";
+            case 0x9a, 0xa5 -> ">>>";
             default -> throw new IllegalArgumentException("非法二元数值操作码: " + op);
         };
         return new DexNumeric(dest, type, left, type, right, operator, units);
+    }
+
+    // 移位距离始终为单槽 int, 即使左操作数和结果为双槽 long.
+    String rightInput() {
+        return switch (operator) {
+            case "<<", ">>", ">>>" -> "I";
+            default -> input;
+        };
     }
 
     // SSA 只在 int-to-float 的使用点允许有符号 short 提升, 不改变定义本身的类型.
@@ -98,9 +115,9 @@ record DexNumeric(int dest, String result, int left, String input, int right, St
         boolean promote = input.equals("I") && result.equals("F") && slots.descriptor(left).equals("S");
         String first = operand(slots.read(left, promote ? "S" : input));
         if (right == -1) {
-            return operator + " " + first;
+            return operator.startsWith("(") ? operator + " " + first : operator + first;
         }
-        return first + " " + operator + " " + operand(slots.read(right, input));
+        return first + " " + operator + " " + operand(slots.read(right, rightInput()));
     }
 
     // 简单变量直接使用, 复合表达式加括号以固定转换范围和运算优先级.

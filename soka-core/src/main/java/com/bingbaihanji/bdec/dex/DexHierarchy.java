@@ -49,7 +49,12 @@ final class DexHierarchy {
     }
 
     /** 字段声明, owner 为实际声明类型的内部名. */
-    record Member(String owner, String name, String descriptor, int flags) {}
+    record Member(String owner, String name, String descriptor, int flags, boolean runtimeValue) {
+        // DEX 元数据不等同于类文件的 ConstantValue 属性, 未知时不能排除编译期内联.
+        Member(String owner, String name, String descriptor, int flags) {
+            this(owner, name, descriptor, flags, false);
+        }
+    }
 
     /** 注入按内部名查找唯一声明的入口, 未知或重复类型应返回空. */
     DexHierarchy(Function<String, Optional<Node>> lookup) {
