@@ -59,8 +59,13 @@ record DexCode(int accessFlags, int registers, int inputs, short[] units, Map<In
         this(flags, registers, inputs, units, fields, methods, outputs, List.of());
     }
 
-    /** 本类实例字段或静态数组字段及其写入限制. */
-    record Field(String name, String descriptor, boolean isFinal, boolean isStatic) {
+    /** 本类字段及其写入限制. encoded 表示存在不能视为默认值的编码初值. */
+    record Field(String name, String descriptor, boolean isFinal, boolean isStatic, boolean encoded) {
+        // 没有编码初值的声明.
+        Field(String name, String descriptor, boolean isFinal, boolean isStatic) {
+            this(name, descriptor, isFinal, isStatic, false);
+        }
+
         // 旧调用方只提供实例字段.
         Field(String name, String descriptor, boolean isFinal) {
             this(name, descriptor, isFinal, false);

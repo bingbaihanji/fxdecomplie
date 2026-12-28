@@ -163,10 +163,10 @@ public final class BdecDecompiler implements Decompiler {
                         }
                         structural.add(index);
                     } else if (seen.get(row)) {
-                        // 精确位置仅允许同一基本块中相邻的 invoke / move-result 共享.
+                        // 仅允许同一基本块内相邻的生产者和对应结果共享精确行, 数组只能产生对象结果.
                         if (!result || rows.getLast() != row || structural.contains(index - 1)
                                 || offset - previous != 3 || flow.transfers().containsKey(index - 1)
-                                || !flow.instructions().get(index - 1).opcode().startsWith("invoke-")) {
+                                || !pairedResult(flow.instructions().get(index - 1).opcode(), instruction.opcode())) {
                             return Optional.empty();
                         }
                         paired.set(index);
@@ -193,6 +193,12 @@ public final class BdecDecompiler implements Decompiler {
             log.debug("忽略不可用的原生 DEX 方法预览: {}.{}", owner, name, ex);
             return Optional.empty();
         }
+    }
+
+    // filled-new-array 和 range 形式也使用隐式结果寄存器, 不能把 fill-array-data 当成结果生产者.
+    private static boolean pairedResult(String producer, String result) {
+        return producer.startsWith("invoke-") || result.equals("move-result-object")
+                && (producer.equals("filled-new-array") || producer.equals("filled-new-array/range"));
     }
 
     // 只有宿主创建的 Android 上下文有稳定的依赖身份. 外部插件和导出上下文不参与复用.

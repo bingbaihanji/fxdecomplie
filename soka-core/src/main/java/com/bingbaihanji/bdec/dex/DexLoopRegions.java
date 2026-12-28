@@ -57,7 +57,7 @@ final class DexLoopRegions {
         return emit(slots, List.of(plan.loop()));
     }
 
-    // 仅消费有完整退出路径的区域. 额外出口必须是由当前分支独占的内联返回.
+    // 额外出口只允许内联返回或跳到当前主出口的单条 goto, 实际消费时再核对条件边界.
     DexFrontend.Preview emit(DexTypedRegisters slots, List<DexNaturalLoops.Loop> loops) {
         for (var loop : loops) {
             int exit = normalExit(loop);
@@ -66,7 +66,8 @@ final class DexLoopRegions {
             for (int pc : nodes.keySet()) {
                 if (loop.body().contains(pc) != (pc >= loop.header() && pc < end)) {
                     require(loop.exits().contains(pc) && pc < end && pc > loop.header()
-                            && DexLoopCatch.isReturn(words[pc] & 255));
+                            && (DexLoopCatch.isReturn(words[pc] & 255)
+                            || isGoto(pc) && nodes.get(pc).next().getFirst() == exit));
                 }
             }
             headers.put(loop.header(), loop);
@@ -85,7 +86,12 @@ final class DexLoopRegions {
     }
 
     /** 内层分支只能跳向当前层的循环头或出口. */
-    private record Frame(Join entry, Join exit) {}
+    private record Frame(Join entry, Join exit, boolean consumesElement) {
+        // 每条实际回边独立核准, 不能用其他回边的 PHI 更新代替当前边的进展.
+        void repeat(DexTypedRegisters state) {
+            require(entry.transfer(state) || consumesElement);
+        }
+    }
 
     // 在同一词法作用域按原顺序输出直线片段, 条件和嵌套循环递归处理.
     private DexTypedRegisters sequence(int start, int end, DexTypedRegisters state, Frame frame) {
@@ -139,13 +145,24 @@ final class DexLoopRegions {
                 pc = target;
                 continue;
             }
-            if (frame != null && (target == frame.entry.pc || target == frame.exit.pc)) {
-                boolean again = target == frame.entry.pc;
-                open("if (" + DexPureChoice.predicate(state, test, false) + ") {");
-                (again ? frame.entry : frame.exit).transfer(state);
+            // if 跳过一条 goto 时, 落空边才执行转移. 条件和 goto 各自保留原始地址.
+            var fallthrough = nodes.get(pc + 2);
+            boolean skipped = target <= end && isGoto(pc + 2) && pc + 2 + fallthrough.width() == target;
+            int jump = skipped ? fallthrough.next().getFirst() : target;
+            if (frame != null && (jump == frame.entry.pc || jump == frame.exit.pc)) {
+                boolean again = jump == frame.entry.pc;
+                open("if (" + DexPureChoice.predicate(state, test, skipped) + ") {");
+                if (again) {
+                    frame.repeat(state);
+                } else {
+                    frame.exit.transfer(state);
+                }
+                if (skipped) {
+                    mark(pc + 2, true);
+                }
                 line(again ? "continue;" : "break;");
                 close();
-                pc += 2;
+                pc = skipped ? target : pc + 2;
                 continue;
             }
             require(target > pc && target <= end && !(target == end && isGoto(end)));
@@ -181,8 +198,7 @@ final class DexLoopRegions {
         require(loop.latches().contains(tail.pc()) && tail.next().getLast() == loop.header());
         var entry = new Join(loop.header(), bodyEnd, loop.header(), state);
         var out = new Join(loop.header(), bodyEnd, exit, state);
-        // 无跨轮活跃更新的自旋分支不属于此路径, 沿用原有拒绝策略.
-        require(!entry.changes.isEmpty());
+        var frame = new Frame(entry, out, consumesElement(loop, exit));
         entry.transfer(state);
         if (guard != null) {
             var handler = guard.handler();
@@ -192,9 +208,9 @@ final class DexLoopRegions {
             open("try {");
         }
         open("while (true) {");
-        var end = sequence(loop.header(), tail.pc(), entry.state.copy(), new Frame(entry, out));
+        var end = sequence(loop.header(), tail.pc(), entry.state.copy(), frame);
         if (isGoto(tail.pc())) {
-            entry.transfer(end);
+            frame.repeat(end);
             mark(tail.pc(), true);
         } else {
             mark(tail.pc(), false);
@@ -202,7 +218,7 @@ final class DexLoopRegions {
             out.transfer(end);
             line("break;");
             close();
-            entry.transfer(end);
+            frame.repeat(end);
         }
         close();
         if (guard != null) {
@@ -210,6 +226,32 @@ final class DexLoopRegions {
         }
         require(out.ready);
         return out.state;
+    }
+
+    // 只接受必经前缀: hasNext, move-result, if-eqz 出口, next. 成功路径在任何分叉前已取值.
+    private boolean consumesElement(DexNaturalLoops.Loop loop, int exit) {
+        int start = loop.header();
+        int next = start + 6;
+        if (guard != null || !loop.body().contains(next) || !iteratorCall(start, "hasNext", "()Z")
+                || (words[start + 3] & 255) != 0x0a || (words[start + 4] & 255) != 0x38
+                || words[start + 3] >> 8 != words[start + 4] >> 8 || condition(start + 4).target() != exit
+                || !iteratorCall(next, "next", "()Ljava/lang/Object;")) {
+            return false;
+        }
+        // 同槽但跨轮被重新赋值也不能证明是同一迭代器. SSA 的覆盖集包含宽写入的尾槽.
+        int receiver = ssa.call(start).receiver();
+        return receiver == ssa.call(next).receiver() && !ssa.overwritten(start, exit).get(receiver);
+    }
+
+    // 只信任已解码的 Iterator 接口调用, 不以同名方法或相似的返回类型替代协议.
+    private boolean iteratorCall(int pc, String name, String descriptor) {
+        int op = words[pc] & 255;
+        if (op != 0x72 && op != 0x78) {
+            return false;
+        }
+        var target = ssa.call(pc).method();
+        return target.owner().equals("java/util/Iterator") && target.name().equals(name)
+                && target.descriptor().equals(descriptor);
     }
 
     // 独立处理器必须直线返回. 共用返回时只交付异常路径的值, 不复制返回指令.
@@ -235,7 +277,6 @@ final class DexLoopRegions {
     /** 仅为本区间内重定义且在目标处活跃的槽分配 PHI, 每个前驱均须提供可赋值的值. */
     private final class Join {
         private final int pc;
-        private final int startPc;
         private final DexTypedRegisters state;
         private final BitSet changes;
         private boolean ready;
@@ -243,7 +284,6 @@ final class DexLoopRegions {
         // 清除作用域内临时定义, 防止错误沿用执行前的寄存器或残缺宽值.
         Join(int start, int end, int pc, DexTypedRegisters before) {
             this.pc = pc;
-            startPc = start;
             state = before.copy();
             changes = ssa.overwritten(start, end);
             changes.stream().forEach(state::invalidate);
@@ -252,7 +292,7 @@ final class DexLoopRegions {
         }
 
         // 先保存所有 RHS 再提交, 避免交叉 move 或共享旧定义被顺序赋值破坏.
-        void transfer(DexTypedRegisters incoming) {
+        boolean transfer(DexTypedRegisters incoming) {
             var copies = new ArrayList<String>();
             var pendingWrites = new HashSet<String>();
             for (int slot = changes.nextSetBit(0); slot >= 0; slot = changes.nextSetBit(slot + 1)) {
@@ -282,10 +322,9 @@ final class DexLoopRegions {
                     copies.add(dest + " = " + value + ";");
                 }
             }
-            // 每条回边都必须实际传递更新, 不能由另一条回边的更新替它证明进展.
-            require(!ready || pc != startPc || !copies.isEmpty());
             copies.forEach(DexLoopRegions.this::line);
             ready = true;
+            return !copies.isEmpty();
         }
     }
 

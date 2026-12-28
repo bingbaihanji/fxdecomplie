@@ -34,14 +34,14 @@ final class DexGenericCalls {
                 && receiver.endsWith(">"));
         List<String> types = parameters(receiver, 0);
         return switch (target.owner()) {
-            case "java/util/List" -> {
+            case "java/lang/Iterable", "java/util/List" -> {
                 if (matches(target, "iterator", "()Ljava/util/Iterator;")) {
                     require(args.isEmpty());
                     // 创建迭代器不读取元素, 此时不能把通配符替换成上界.
                     yield "java.util.Iterator<" + types.getFirst() + ">";
                 }
-                require(matches(target, "get", "(I)Ljava/lang/Object;") && args.size() == 1
-                        && "int".equals(args.getFirst()));
+                require(target.owner().equals("java/util/List") && matches(target, "get", "(I)Ljava/lang/Object;")
+                        && args.size() == 1 && "int".equals(args.getFirst()));
                 yield readable(types.getFirst());
             }
             case "java/util/Map" -> {
@@ -51,12 +51,21 @@ final class DexGenericCalls {
                 yield readable(types.get(1));
             }
             case "java/util/Iterator", "java/util/Optional" -> {
+                if (isIteratorHasNext(target)) {
+                    require(args.isEmpty());
+                    yield "boolean";
+                }
                 String name = target.owner().equals("java/util/Iterator") ? "next" : "get";
                 require(matches(target, name, "()Ljava/lang/Object;") && args.isEmpty());
                 yield readable(types.getFirst());
             }
             default -> throw new IllegalArgumentException();
         };
+    }
+
+    // 泛型调用链仅为这个精确的接口方法接受普通 move-result.
+    static boolean isIteratorHasNext(DexCode.Method target) {
+        return "java/util/Iterator".equals(target.owner()) && matches(target, "hasNext", "()Z");
     }
 
     // 在声明类分支内同时核对名称和完整的擦除描述符.
@@ -124,7 +133,8 @@ final class DexGenericCalls {
         }
         switch (name) {
             case "java.util.Map" -> require(result.size() == 2);
-            case "java.util.List", "java.util.Iterator", "java.util.Optional" -> require(result.size() == 1);
+            case "java.lang.Iterable", "java.util.List", "java.util.Iterator", "java.util.Optional" ->
+                    require(result.size() == 1);
             default -> require(!result.isEmpty());
         }
         return result;

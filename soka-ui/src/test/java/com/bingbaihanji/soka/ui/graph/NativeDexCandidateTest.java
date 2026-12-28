@@ -40,6 +40,56 @@ class NativeDexCandidateTest {
         }
     }
 
+    /** 静态读写逐条保留位置, 数组载荷和不可达的对齐字不进入 CFG. */
+    @Test
+    void crossCheckStaticInitializationAndPayloads() throws Exception {
+        for (String mode : List.of("debug", "release")) {
+            var flow = verifyCandidate("StaticFlow", mode, Set.of("<init>()V", "<clinit>()V", "size()I",
+                    "putInt(I)I", "putLong(J)J", "putDouble(D)D", "putFloat(F)F", "putBoolean(Z)Z", "putByte(B)B",
+                    "putChar(C)C", "putShort(S)S", "putArray([I)[I", "putObject(Ljava/lang/Object;)Ljava/lang/Object;",
+                    "readTwice()I", "readAcrossCall(I)I"));
+            var reads = flow.lines().get("readTwice()I");
+            assertTrue(reads.get(0) < reads.get(2));
+            var arrays = verifyCandidate("StaticArrays", mode, Set.of("<init>()V", "<clinit>()V"));
+            var inferred = arrays.structural().get("<clinit>()V");
+            assertEquals(9, inferred.size(), mode);
+            assertEquals(27, arrays.lines().get("<clinit>()V").size(), mode);
+        }
+    }
+
+    /** 普通强转与类型判断必须保留独立的精确位置, 不能提前合入读取或上一次调用. */
+    @Test
+    void crossCheckReferenceChecksAndIteratorConsumption() throws Exception {
+        for (String mode : List.of("debug", "release")) {
+            var whole = verifyCandidate("ReferenceFlow", mode, Set.of("<init>()V", "castString(Ljava/lang/Object;)Ljava/lang/String;",
+                    "castArray(Ljava/lang/Object;)[I", "isString(Ljava/lang/Object;)Z", "isArray(Ljava/lang/Object;)Z",
+                    "sameSlot(Ljava/util/Iterator;)Z", "ordered(Ljava/lang/Object;)Ljava/lang/String;",
+                    "pick(Ljava/lang/Object;)I", "pick(Ljava/lang/String;)I", "choose(Ljava/lang/Object;)I",
+                    "totalLength(Ljava/util/Iterator;)I"));
+            var rows = whole.lines().get("sameSlot(Ljava/util/Iterator;)Z");
+            assertEquals(rows.get(0), rows.get(3));
+            assertTrue(rows.get(3) < rows.get(4));
+        }
+    }
+
+    /** 数组构造与结果指令可以成对, 但错误结果类型或可独立跳入的 move-result 必须拒绝. */
+    @Test
+    void crossCheckFilledArrayResults() throws Exception {
+        for (String mode : List.of("debug", "release")) {
+            verifyCandidate("FilledArrays", mode, Set.of("<init>()V", "pair(II)[I", "range(IIIIII)[I",
+                    "refs(Ljava/lang/Object;Ljava/lang/Object;)[Ljava/lang/Object;"));
+            var bytes = read("FilledArrays", mode);
+            var flow = CfgAnalyzer.dexMethod(bytes, "FilledArrays", "pair", "(II)[I");
+            var instructions = new java.util.ArrayList<>(flow.instructions());
+            var result = instructions.get(1);
+            instructions.set(1, new MethodFlow.Instruction("move-result", result.text(), result.dexOffset(), result.debugLine()));
+            var invalid = new MethodFlow(flow.descriptor(), instructions, flow.transfers(), flow.handlers());
+            assertTrue(BdecDecompiler.preview(bytes, "FilledArrays", "pair", invalid).isEmpty());
+            var jump = new MethodFlow(flow.descriptor(), flow.instructions(), Map.of(2, MethodFlow.jump(2, 1, false)), List.of());
+            assertTrue(BdecDecompiler.preview(bytes, "FilledArrays", "pair", jump).isEmpty());
+        }
+    }
+
     /** 对照两版 Scalar 的整类候选, 逐条校验 10 个静态方法的源码和 CFG 映射. */
     @Test
     void crossCheckScalarMappings() throws Exception {

@@ -182,9 +182,14 @@ class CfgSourceMapTest {
                 assertTrue(source.lines().get(source.rows().getFirst()).contains(
                         name.equals("write") ? "this.count = p0" : "this.samples"));
             }
-            var unsupported = CfgAnalyzer.dexMethod(bytes, "Members", "readStatic", "()I");
-            assertTrue(BdecDecompiler.preview(bytes, "Members", "readStatic", unsupported).isEmpty());
-            assertFalse(CfgAnalyzer.analyzeDex("Members", "readStatic", unsupported).blocks().isEmpty());
+            var staticRead = CfgAnalyzer.dexMethod(bytes, "Members", "readStatic", "()I");
+            var source = BdecDecompiler.preview(bytes, "Members", "readStatic", staticRead).orElseThrow();
+            assertEquals("sget", staticRead.instructions().getFirst().opcode());
+            assertTrue(source.lines().get(source.rows().getFirst()).contains(" = Members.shared;"));
+            assertTrue(source.rows().getFirst() < source.rows().getLast());
+            var unsupported = CfgAnalyzer.dexMethod(bytes, "Members", "floatAt", "(I)I");
+            assertTrue(BdecDecompiler.preview(bytes, "Members", "floatAt", unsupported).isEmpty());
+            assertFalse(CfgAnalyzer.analyzeDex("Members", "floatAt", unsupported).blocks().isEmpty());
         }
     }
 

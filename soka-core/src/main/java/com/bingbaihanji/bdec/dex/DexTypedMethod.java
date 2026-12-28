@@ -24,6 +24,8 @@ final class DexTypedMethod {
     private final Set<Integer> structural = new HashSet<>();
     private final StringBuilder text = new StringBuilder();
     private int line = 2;
+    private final Set<String> initialized = new HashSet<>();
+    private boolean classInitializer;
 
     private final DexWorkspace workspace;
     private DexTypedSsa ssa;
@@ -73,6 +75,9 @@ final class DexTypedMethod {
     private DexFrontend.Preview method(String name, MethodTypeDesc proto) {
         boolean init = name.equals("<init>");
         boolean clinit = name.equals("<clinit>");
+        classInitializer = clinit;
+        require(!clinit || proto.descriptorString().equals("()V") && Modifier.isStatic(code.accessFlags())
+                && code.exceptions().isEmpty());
         int slot = code.registers() - code.inputs();
         int flags = code.accessFlags();
         if (!Modifier.isStatic(flags)) {
@@ -91,6 +96,7 @@ final class DexTypedMethod {
         var debug = code.parameterNames();
         var roots = new HashSet<String>();
         code.methods().values().forEach(m -> roots.add(m.owner().split("/", 2)[0]));
+        code.fieldRefs().values().forEach(field -> roots.add(field.owner().split("/", 2)[0]));
         // 泛型形参也可能遮蔽静态调用的首段, 此时换用调试参数名无法消除歧义.
         require(signature == null || java.util.Collections.disjoint(roots, signature.bounds().keySet()));
         var loop = init || clinit || !code.handlers().isEmpty() ? DexLoopShape.NONE
@@ -136,7 +142,7 @@ final class DexTypedMethod {
         if (loop != DexLoopShape.NONE) {
             return loop.emit(code, slots, owner, text.toString());
         }
-        if (!init && !clinit && code.handlers().isEmpty() && (words[0] & 255) == 0xdf) {
+        if (!init && !clinit && code.handlers().isEmpty() && result.equals("Z") && (words[0] & 255) == 0xdf) {
             return DexPureChoice.negate(code, slots, result, text.toString());
         }
         ssa = new DexTypedSsa(code, owner, proto, workspace, signature, bindings);
@@ -161,8 +167,10 @@ final class DexTypedMethod {
             return new DexBranchTree(code, ssa.graph(), this, result, text.toString()).emit(slots);
         }
         int pc = init ? superCall() : 0;
-        straight(pc, words.length - 1);
-        finish(words.length - 1, result, clinit || init);
+        int last = ssa.graph().nodes().getLast().pc();
+        straight(pc, last);
+        finish(last, result, clinit || init);
+        // 返回后的对齐填充和数组载荷不是可执行指令, 不生成 PC 映射.
         return new DexFrontend.Preview(text.append("}\n").toString(), lines, structural, java.util.List.of());
     }
 
@@ -189,18 +197,27 @@ final class DexTypedMethod {
             } else if (ssa.array(pc) != null) {
                 array(pc, ssa.array(pc));
                 pc += DexArrayOp.width(op);
-            } else if (op == 0xd8) {
-                String input = slots.read(words[pc + 1] & 255, "I");
-                bind(pc, Short.toUnsignedInt(words[pc]) >>> 8, "I", input + " + " + (words[pc + 1] >> 8));
+            } else if (ssa.filledArray(pc) != null) {
+                var init = ssa.filledArray(pc);
+                require(pc + 3 < end);
+                lines.put(pc + 3, line);
+                bind(pc, Short.toUnsignedInt(words[pc + 3]) >>> 8, init.descriptor(), init.expression(slots, workspace));
+                pc += 4;
+            } else if (op == 0x26) {
+                // 紧邻的数组分配已经合并了全部元素, 不把填充动作移过其他求值.
+                lines.put(pc, lines.get(pc - 2));
+                structural.add(pc);
+                pc += 3;
+            } else if (ssa.staticAccess(pc) != null) {
+                staticField(pc, ssa.staticAccess(pc));
                 pc += 2;
-            } else if (op == 0x1f) {
-                int slot = Short.toUnsignedInt(words[pc]) >>> 8;
-                String name = code.types().get(Short.toUnsignedInt(words[pc + 1]));
-                String type = name.startsWith("[") ? name : "L" + name + ";";
-                String erased = slots.descriptor(slot);
-                require(erased.equals("Ljava/lang/Object;") || erased.equals("Ljava/lang/Number;"));
-                String input = slots.read(slot, erased);
-                bind(pc, slot, type, "(" + ssa.sourceType(pc) + ") " + input);
+            } else if (DexIntDecoder.literalOp(op)) {
+                var literal = DexIntDecoder.literal(words, pc);
+                bind(pc, literal.dest(), "I", literal.expression(slots));
+                pc += 2;
+            } else if (ssa.reference(pc) != null) {
+                var reference = ssa.reference(pc);
+                bind(pc, reference.output(), reference.result(), reference.expression(slots, workspace, ssa.sourceType(pc)));
                 pc += 2;
             } else if (op == 0x22) {
                 pc += allocate(pc);
@@ -236,6 +253,10 @@ final class DexTypedMethod {
             int dimensions = type.lastIndexOf('[') + 1;
             String base = workspace.type(type.substring(dimensions));
             String size = slots.read(op.index(), "I");
+            if (pc + 2 < words.length && (words[pc + 2] & 255) == 0x26) {
+                bind(pc, op.value(), type, "new " + base + "[]" + DexArrayPayload.elements(words, pc + 2, type));
+                return;
+            }
             bind(pc, op.value(), type, "new " + base + "[" + size + "]" + "[]".repeat(dimensions - 1));
             return;
         }
@@ -280,6 +301,23 @@ final class DexTypedMethod {
         lines.put(0, line);
         statement("super()");
         return 3;
+    }
+
+    // 静态访问可能触发类初始化或 volatile 同步, 每次读取均在原地址求值.
+    private void staticField(int pc, DexStaticAccess access) {
+        var field = access.field();
+        String target = access.qualifier() + "." + field.name();
+        if (access.store()) {
+            if (field.isFinal()) {
+                require(classInitializer && access.local() && !field.encoded()
+                        && !field.name().matches("value[0-9]+") && initialized.add(field.name()));
+                target = field.name();
+            }
+            statement(target + " = " + workspace.argument(slots, access.slot(), field.descriptor()));
+        } else {
+            require(!classInitializer || !access.local() || !field.isFinal() || initialized.contains(field.name()));
+            bind(pc, access.slot(), field.descriptor(), target);
+        }
     }
 
     // 先解析字段的声明和接收者, 再对照读写宽度.
@@ -399,7 +437,21 @@ final class DexTypedMethod {
 
         var value = (ConstantValue) step.instruction().operands().getFirst();
         long bits = ((Number) value.value()).longValue();
-        String literal = switch (descriptor) {
+        String literal = literal(descriptor, bits);
+        int next = pc + size;
+        if (!code.signature().isEmpty() && literal.equals("null") || next == words.length - 1
+                && (words[next] & 255) == 0xf + kind(descriptor) && Short.toUnsignedInt(words[next]) >>> 8 == slot) {
+            structural.add(pc);
+            slots.put(slot, descriptor, literal);
+        } else {
+            bind(pc, slot, descriptor, literal);
+        }
+        return size;
+    }
+
+    // 常量和数组数据使用同一套位模式转换, 不把非有限浮点数改写成普通数值.
+    static String literal(String descriptor, long bits) {
+        return switch (descriptor) {
             case "Z" -> { require(bits == 0 || bits == 1); yield Boolean.toString(bits != 0); }
             case "J" -> bits + "L";
             case "D" -> { double d = Double.longBitsToDouble(bits); require(Double.isFinite(d)); yield d + "D"; }
@@ -411,15 +463,6 @@ final class DexTypedMethod {
             }
             default -> { require(kind(descriptor) == 2 && bits == 0); yield "null"; }
         };
-        int next = pc + size;
-        if (!code.signature().isEmpty() && literal.equals("null") || next == words.length - 1
-                && (words[next] & 255) == 0xf + kind(descriptor) && Short.toUnsignedInt(words[next]) >>> 8 == slot) {
-            structural.add(pc);
-            slots.put(slot, descriptor, literal);
-        } else {
-            bind(pc, slot, descriptor, literal);
-        }
-        return size;
     }
 
     // 返回值与字段读写共用 DEX 宽度分类.

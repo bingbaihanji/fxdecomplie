@@ -76,17 +76,13 @@ final class DexIntDecoder {
                 operator = INT_OPS.get(op - 0xb0);
                 left = dest = a & 15;
                 right = read(values, b);
-            } else if (op <= 0xd7) {
-                operator = INT_OPS.get(op - 0xd0);
-                dest = a & 15;
-                left = b;
-                right = constant((short) extra);
-                reverse = op == 0xd1;
             } else {
-                operator = INT_OPS.get(op - 0xd8);
-                left = extra & 255;
-                right = constant((byte) (extra >>> 8));
-                reverse = op == 0xd9;
+                var value = literal(words, pc);
+                operator = value.operator();
+                dest = value.dest();
+                left = value.source();
+                right = constant(value.number());
+                reverse = operator == BinaryOperator.SUB;
             }
             if (!defined(values, left) || right == null) {
                 return null;
@@ -111,6 +107,42 @@ final class DexIntDecoder {
         if (instruction.resultType().slotCount() == 2) {
             values[dest + 1] = result;
         }
+    }
+
+    // 22s 和 22b 共用运算符表. rsub 的字面量位于左侧, 移位量也要按有符号字节读取.
+    record Literal(int dest, int source, int number, BinaryOperator operator) {
+        String expression(DexTypedRegisters slots) {
+            String value = slots.read(source, "I");
+            if (operator == BinaryOperator.SUB) {
+                return number + " - " + value;
+            }
+            String symbol = switch (operator) {
+                case ADD -> "+";
+                case MUL -> "*";
+                case DIV -> "/";
+                case REM -> "%";
+                case BIT_AND -> "&";
+                case BIT_OR -> "|";
+                case BIT_XOR -> "^";
+                case SHL -> "<<";
+                case SHR -> ">>";
+                case USHR -> ">>>";
+                default -> throw new IllegalArgumentException();
+            };
+            return value + " " + symbol + " " + number;
+        }
+    }
+
+    static boolean literalOp(int op) {
+        return op >= 0xd0 && op <= 0xe2;
+    }
+
+    static Literal literal(short[] words, int pc) {
+        int op = words[pc] & 255;
+        int a = Short.toUnsignedInt(words[pc]) >>> 8;
+        short extra = words[pc + 1];
+        return op < 0xd8 ? new Literal(a & 15, a >>> 4, extra, INT_OPS.get(op - 0xd0))
+                : new Literal(a, extra & 255, extra >> 8, INT_OPS.get(op - 0xd8));
     }
 
     // 各格式宽度以 16 位代码单元计. 未支持的指令直接拒绝, 不猜测下一条地址.

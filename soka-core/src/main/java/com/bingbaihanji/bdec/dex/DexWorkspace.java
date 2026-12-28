@@ -216,15 +216,21 @@ final class DexWorkspace {
         return DexTypedMethod.type(descriptor);
     }
 
-    // 发布前只复核已解码的调用地址, 也覆盖整数和异常结构化路径.
+    // 发布前只检查已解码的指令地址. 整数和类型化路径都要核准本类的静态限定名.
     void verifyExternal(DexCode code, String caller, Set<Integer> addresses) {
-        if (libraries == DexClassPath.empty() || code.methods().isEmpty()) {
+        boolean calls = libraries != DexClassPath.empty() && !code.methods().isEmpty();
+        boolean qualifier = linked && !code.fields().isEmpty();
+        if (!calls && !qualifier) {
             return;
         }
         short[] words = code.units();
         for (int pc : addresses) {
             int op = words[pc] & 255;
-            if (DexInvokeDecoder.width(op) == 3) {
+            if (qualifier && op >= 0x60 && op <= 0x6d && code.fields().containsKey(Short.toUnsignedInt(words[pc + 1]))) {
+                verifyStaticQualifier(new DexHierarchy(this::staticNode), caller, caller);
+                qualifier = false;
+            }
+            if (calls && DexInvokeDecoder.width(op) == 3) {
                 var target = code.methods().get(Short.toUnsignedInt(words[pc + 1]));
                 require(target != null);
                 verifyExternalCall(code, caller, target, op, pc);
@@ -310,6 +316,76 @@ final class DexWorkspace {
                 .orElseThrow(IllegalArgumentException::new);
         require((member.flags() & AccessFlags.ACC_SYNTHETIC) == 0);
         return new DexCode.Field(member.name(), member.descriptor(), Modifier.isFinal(member.flags()));
+    }
+
+    // 静态访问需要完整的声明表, 不能把平台父边占位当作没有同名字段的证明.
+    private Optional<DexHierarchy.Node> staticNode(String owner) {
+        boolean local = definition(owner).isPresent();
+        require(!local || !libraries.contains(owner));
+        var declaration = local ? node(owner) : libraries.node(owner);
+        declaration.ifPresent(type -> {
+            int flags = type.flags();
+            require((flags & ~(Modifier.PUBLIC | Modifier.FINAL | Modifier.ABSTRACT | Modifier.INTERFACE
+                    | AccessFlags.ACC_SUPER | AccessFlags.ACC_ENUM | AccessFlags.ACC_ANNOTATION)) == 0);
+            require(!Modifier.isInterface(flags) || Modifier.isAbstract(flags));
+            require(!Modifier.isFinal(flags) || !Modifier.isAbstract(flags));
+            require("java/lang/Object".equals(owner) == (type.parent() == null));
+        });
+        return declaration;
+    }
+
+    // 核准符号所有者本身, 不能改用实际声明类绕过隐藏或把二进制名猜成成员限定名.
+    private void verifyStaticQualifier(DexHierarchy declarations, String owner, String caller) {
+        require(owner.contains("/") || !caller.contains("/"));
+        String source = owner.contains("$")
+                ? libraries.sourceName(owner, declarations::unshadowed).orElseThrow(IllegalArgumentException::new)
+                : DexTypes.sourceName(owner);
+        String root = source.split("\\.", 2)[0];
+        require(!root.matches("(?:p|value)[0-9]+") && declarations.unshadowed(caller, root));
+        if (owner.contains("/")) {
+            // 同包类型优先于包名, 即使完整限定也不能消除首段歧义.
+            String peer = caller.substring(0, caller.lastIndexOf('/') + 1) + root;
+            require(!DexTypes.validOwner(peer) || definition(peer).isEmpty() && !libraries.contains(peer));
+        }
+    }
+
+    // 发射时可能为读取结果声明局部变量, 数组也必须核准引用元素类型.
+    private void verifyStaticFieldType(String descriptor, String caller) {
+        int start = descriptor.lastIndexOf('[') + 1;
+        if (descriptor.charAt(start) != 'L') {
+            return;
+        }
+        String owner = descriptor.substring(start + 1, descriptor.length() - 1);
+        require(owner.contains("/") || !caller.contains("/"));
+        var type = staticNode(owner);
+        require(type.isPresent() ? DexHierarchy.visibleType(owner, caller, type.get().flags())
+                : DexGenericSignature.publicPlatformType(owner));
+        require(!owner.contains("$") || libraries.sourceName(owner).isPresent());
+    }
+
+    // 静态读写共用声明核准. 保留 final 供写入检查, 不能让 javac 把外部读取改成常量加载.
+    DexCode.Field staticField(DexCode.FieldRef ref, String caller) {
+        require(ref != null && DexTypes.validOwner(ref.owner()) && DexTypes.validOwner(caller));
+        var declarations = new DexHierarchy(this::staticNode);
+        var member = declarations.field(ref.owner(), ref.name(), ref.descriptor(), caller, true)
+                .orElseThrow(IllegalArgumentException::new);
+        verifyStaticQualifier(declarations, ref.owner(), caller);
+        String descriptor = member.descriptor();
+        int flags = member.flags();
+        int declaring = staticNode(member.owner()).orElseThrow(IllegalArgumentException::new).flags();
+        // SDK 不经过 DEX 的字段分组校验, 必须排除方法标记和非法的接口字段.
+        if ((flags & AccessFlags.ACC_ENUM) != 0) {
+            require((declaring & AccessFlags.ACC_ENUM) != 0 && descriptor.equals("L" + member.owner() + ";")
+                    && flags == (Modifier.PUBLIC | Modifier.STATIC | Modifier.FINAL | AccessFlags.ACC_ENUM));
+        } else {
+            require((flags & ~Modifier.fieldModifiers()) == 0);
+            require(!Modifier.isInterface(declaring) || flags == (Modifier.PUBLIC | Modifier.STATIC | Modifier.FINAL));
+        }
+        verifyStaticFieldType(descriptor, caller);
+        boolean isFinal = Modifier.isFinal(flags);
+        require(!isFinal || member.owner().equals(caller)
+                || descriptor.length() > 1 && !descriptor.equals("Ljava/lang/String;"));
+        return new DexCode.Field(member.name(), descriptor, isFinal, true);
     }
 
     // 已有声明时必须核对分派, 不允许把缺失或私有方法当成外部 API.

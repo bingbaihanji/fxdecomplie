@@ -41,19 +41,29 @@ record DexExceptionGraph(List<Node> nodes) {
         int[] widths = new int[words.length];
         int count = 0;
         int previous = -1;
+        var fills = new ArrayList<Integer>();
         for (int pc = 0; pc < words.length; pc += widths[pc]) {
+            if (!fills.isEmpty() && previous >= 0x0e && previous <= 0x11) {
+                DexArrayPayload.verifyTail(words, pc, fills, widths, code);
+                words = java.util.Arrays.copyOf(words, pc);
+                break;
+            }
             require(count < DexIntGraph.MAX_INSTRUCTIONS);
             count++;
             int op = words[pc] & 0xff;
             int width = width(op);
             require(width <= words.length - pc);
             // 不从 pc - 3 猜测调用, 该地址也可能只是另一条指令的操作数.
-            require(!isResult(op) || isInvoke(previous));
+            require(!isResult(op) || isInvoke(previous) || op == 0x0c && DexFilledArray.supports(previous));
             checkOperands(code, words, pc, op);
+            if (op == 0x26) {
+                fills.add(pc);
+            }
             widths[pc] = width;
             previous = op;
         }
 
+        require(fills.isEmpty() || words.length < widths.length);
         var entries = new BitSet(words.length);
         var coverage = indexHandlers(code.handlers(), words, widths, entries);
         var nodes = new ArrayList<Node>(count);
@@ -144,18 +154,17 @@ record DexExceptionGraph(List<Node> nodes) {
         if (DexArrayOp.width(op) != 0) {
             return DexArrayOp.width(op);
         }
-        if (op == 0xd8 || DexCondition.supports(op) || DexFloatCompare.supports(op) || op >= 0x52 && op <= 0x5f) {
+        if (DexIntDecoder.literalOp(op) || DexCondition.supports(op) || DexFloatCompare.supports(op) || op >= 0x52 && op <= 0x6d) {
             return 2;
         }
-        if (isInvoke(op)) {
+        if (isInvoke(op) || DexFilledArray.supports(op)) {
             return 3;
         }
         return switch (op) {
             case 0, 1, 4, 7, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12,
                     0x1d, 0x1e, 0x27, 0x28, 0xb3, 0xb4 -> 1;
-            case 2, 5, 8, 0x13, 0x15, 0x16, 0x19, 0x1a, 0x1c, 0x1f, 0x22, 0x29, 0x93, 0x94,
-                    0xd3, 0xd4, 0xdb, 0xdc -> 2;
-            case 3, 6, 9, 0x14, 0x17, 0x1b, 0x2a -> 3;
+            case 2, 5, 8, 0x13, 0x15, 0x16, 0x19, 0x1a, 0x1c, 0x1f, 0x20, 0x22, 0x29, 0x93, 0x94 -> 2;
+            case 3, 6, 9, 0x14, 0x17, 0x1b, 0x26, 0x2a -> 3;
             case 0x18 -> 5;
             default -> throw new IllegalArgumentException();
         };
@@ -175,6 +184,19 @@ record DexExceptionGraph(List<Node> nodes) {
         }
         if (DexFloatCompare.supports(op)) {
             DexFloatCompare.read(words, pc, registers);
+            return;
+        }
+        if (DexFilledArray.supports(op)) {
+            DexFilledArray.read(code, words, pc);
+            return;
+        }
+        if (DexIntDecoder.literalOp(op)) {
+            var literal = DexIntDecoder.literal(words, pc);
+            require(literal.source() < registers && literal.dest() < registers);
+            return;
+        }
+        if (op >= 0x60 && op <= 0x6d) {
+            require(a + (op == 0x61 || op == 0x68 ? 2 : 1) <= registers);
             return;
         }
         if (op >= 0x52 && op <= 0x5f) {
@@ -208,14 +230,13 @@ record DexExceptionGraph(List<Node> nodes) {
         };
         switch (op) {
             case 0, 0x0e, 0x29, 0x2a -> require(a == 0);
-            case 1, 4, 7, 0xb3, 0xb4, 0xd3, 0xd4 -> require((a & 15) < limit && a >>> 4 < limit);
+            case 1, 4, 7, 0x20, 0xb3, 0xb4 -> require((a & 15) < limit && a >>> 4 < limit);
             case 2, 5, 8 -> require(a < limit && Short.toUnsignedInt(words[pc + 1]) < limit);
             case 3, 6, 9 -> require(a == 0 && Short.toUnsignedInt(words[pc + 1]) < limit
                     && Short.toUnsignedInt(words[pc + 2]) < limit);
             case 0x12 -> require((a & 15) < limit);
             case 0x93, 0x94 -> require(a < limit && (words[pc + 1] & 255) < limit
                     && Short.toUnsignedInt(words[pc + 1]) >>> 8 < limit);
-            case 0xd8, 0xdb, 0xdc -> require(a < limit && (words[pc + 1] & 255) < limit);
             default -> require(a < limit);
         }
     }
@@ -233,9 +254,10 @@ record DexExceptionGraph(List<Node> nodes) {
     // 只为当前白名单中可能抛错的操作码查询异常表.
     static boolean canThrow(int op) {
         return switch (op) {
-            case 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x22, 0x27, 0x93, 0x94, 0xb3, 0xb4,
+            case 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x22, 0x26, 0x27, 0x93, 0x94, 0xb3, 0xb4,
                     0xd3, 0xd4, 0xdb, 0xdc -> true;
-            default -> DexArrayOp.width(op) != 0 || isInvoke(op) || op >= 0x52 && op <= 0x5f;
+            default -> DexArrayOp.width(op) != 0 || DexFilledArray.supports(op) || isInvoke(op)
+                    || op >= 0x52 && op <= 0x6d;
         };
     }
 

@@ -64,11 +64,14 @@ final class DexTypedTry {
                 write("        if (" + slots.read(reg, type) + (type.equals("Z") ? "" : " != null") + ") {");
                 pc += node.width();
             } else {
-                // 保护区内只允许已核准的调用, 可抛出点前的所有版本都必须相同才可在 catch 中读取.
-                require(DexInvokeDecoder.width(op(pc)) == 3 && node.handlers().equals(handlers));
+                // catch 只可读取每个可抛出点之前都有效的版本. check-cast 失败时原槽仍是旧引用.
+                int opcode = op(pc);
+                boolean produces = DexInvokeDecoder.width(opcode) == 3 || DexFilledArray.supports(opcode);
+                require((produces || opcode == 0x1f || opcode == 0x20 || opcode >= 0x60 && opcode <= 0x6d
+                        || DexIntDecoder.literalOp(opcode)) && node.handlers().equals(handlers));
                 exceptional.retain(slots);
-                int next = pc + 3;
-                if (next < words.length && op(next) >= 10 && op(next) <= 12) {
+                int next = pc + node.width();
+                if (produces && next < words.length && op(next) >= 10 && op(next) <= 12) {
                     next++;
                 }
                 require(next <= region.end());

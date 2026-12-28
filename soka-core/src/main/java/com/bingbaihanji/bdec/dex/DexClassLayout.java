@@ -9,6 +9,7 @@ import java.lang.reflect.Modifier;
 import java.nio.BufferUnderflowException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -78,10 +79,15 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
         }
         modifiers(text, flags);
         text.append("class ").append(owner.substring(split + 1)).append(" {\n");
+        var pendingFinals = new HashSet<String>();
         for (var field : fields) {
+            if (Modifier.isFinal(field.flags)) {
+                pendingFinals.add(field.name);
+            }
             modifiers(text.append("    "), field.flags);
             text.append(workspace.type(field.descriptor)).append(' ').append(field.name).append(";\n");
         }
+        boolean hasFinals = !pendingFinals.isEmpty();
         int count = (int) text.toString().lines().count();
         var rows = new HashMap<String, Map<Integer, Integer>>();
         var structural = new HashMap<String, Set<Integer>>();
@@ -90,12 +96,16 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
             if (Thread.currentThread().isInterrupted()) {
                 return reject(Status.CANCELLED);
             }
-            var result = DexFrontend.decodeMethod(reader.apply(method), owner, method.key, workspace);
+            var code = reader.apply(method);
+            var result = DexFrontend.decodeMethod(code, owner, method.key, workspace);
             if (result.isEmpty()) {
                 rejected.add(method.key);
                 continue;
             }
             var fragment = result.get();
+            if (hasFinals && !verifyFinalWrites(method, code, fragment, pendingFinals)) {
+                return reject(Status.UNSUPPORTED_CLASS);
+            }
             int base = ++count;
             var body = fragment.source().lines().toList();
             if (text.length() + fragment.source().length() + 4L * body.size() > 1_048_576
@@ -113,8 +123,32 @@ record DexClassLayout(int flags, List<Field> fields, List<Method> methods, Funct
         if (!rejected.isEmpty()) {
             return new Assessment(Status.UNSUPPORTED_METHOD, Optional.empty(), rejected);
         }
+        if (!pendingFinals.isEmpty()) {
+            return reject(Status.UNSUPPORTED_CLASS);
+        }
         var candidate = new ClassPreview(text.append("}\n").toString(), rows, structural);
         return new Assessment(Status.CANDIDATE, Optional.of(candidate), List.of());
+    }
+
+    // 方法层已核准直线初始化器. 只在已解码的指令起点核销本类声明, 不把操作数或载荷当成写入.
+    private static boolean verifyFinalWrites(Method method, DexCode code, DexFrontend.Preview fragment,
+                                             Set<String> pending) {
+        short[] words = code.units();
+        for (int pc : fragment.lines().keySet()) {
+            int op = words[pc] & 0xff;
+            if (op < 0x67 || op > 0x6d) {
+                continue;
+            }
+            var field = code.fields().get(Short.toUnsignedInt(words[pc + 1]));
+            if (field == null || !field.isFinal()) {
+                continue;
+            }
+            if (!method.key.equals("<clinit>()V") || op != 0x69 || fragment.structural().contains(pc)
+                    || !field.isStatic() || field.encoded() || !pending.remove(field.name())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void modifiers(StringBuilder text, int flags) {

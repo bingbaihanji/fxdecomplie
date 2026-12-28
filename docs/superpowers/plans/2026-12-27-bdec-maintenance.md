@@ -342,6 +342,33 @@ M6.4b 验收 (2026-12-28): 仅统计 diting 的 bingbaihanji/spectrum/ 下 `(I*)
 
 ### 后续优先级
 
-- [ ] M6.19 静态字段解析及类初始化顺序. debug / release 未预览方法中分别有 66 / 67 个含 sget 或 sput, 不是承诺可新增的方法数. 先验证 `AxisScale.clearAxisTicks`、`AxisScale.format` 和 `WaterfallModel.paletteScale`, 覆盖字段隐藏、可见性、volatile 和读写副作用.
-- [ ] M6.20 补非泛型 check-cast、迭代器及引用循环的源码类型传播, 以 `AxisScale.collect` 为对照. 同元数重载、接口与多重上界、嵌套捕获不能只按擦除推断.
+- [x] M6.19 静态字段解析及类初始化顺序. debug / release 未预览方法中分别有 66 / 67 个含 sget 或 sput, 不是承诺可新增的方法数. 先验证 `AxisScale.clearAxisTicks`、`AxisScale.format` 和 `WaterfallModel.paletteScale`, 覆盖字段隐藏、可见性、volatile 和读写副作用.
+- [x] M6.20 补非泛型 check-cast、迭代器及引用循环的源码类型传播, 以 `AxisScale.collect` 为对照. 同元数重载、接口与多重上界、嵌套捕获不能只按擦除推断.
 - [ ] 异常处理仍限可证明的保护布局. 处理器读取每轮首次抛出之前才定义、但入口没有定义的槽时仍拒绝, 不填默认值. 任意层数或非连续复杂清理另行扩展. 低内存导出与低并行度启动问题仍独立跟进, 本轮 JavaFX 验收使用并行度 8.
+
+## 2026-12-28 M6.19 / M6.20 静态访问、数组构造、引用检查与迭代器
+
+### 独立引擎与宿主校验
+
+- [x] M6.19 `101e599`: 14 条 `sget*` / `sput*` 按 21c 解码, 对照声明类型、槽宽、可见性、继承隐藏和符号所有者. 保留每次静态读取和调用顺序, 不跨越 volatile、可能的类初始化或异常边合并. 外部可能被 javac 内联的 final 基本类型与 String 不作为普通读取发布. 本类空白 final 仅在直线 `<clinit>` 唯一写入, 非默认编码初值阻止重写. 整类仍拒绝含 `static_values` 的类, 只为能证明唯一赋值的静态 final 引用或数组生成空白声明.
+- [x] `fill-array-data` 仅合并直线代码里紧邻的新数组. 使用分配点的 SSA 唯一到达定义核对长度, 允许多个数组复用一个常量. 校验数据块引用、对齐、元素宽度、长度、边界和尾部覆盖. `StaticArrays` 双版逐项对照八种基本类型数组, `StaticFlow` 双版覆盖宽槽、读写、调用顺序及引用身份. 第一阶段隔离快照 796 项通过, 两版方法预览 261 / 262, 原有候选无丢失.
+- [x] M6.20 `639a36d`: `check-cast`、`instance-of` 先读取旧版本, 异常边不提交强转结果. 区分普通引用转换与泛型来源证据, 按擦除原型固定普通重载的参数类型. 仅已核实的 `Iterable.iterator`、`Iterator.hasNext`、`Iterator.next` 链传播元素类型, 保留原始检查点. 显式循环允许跳过单个 goto 的 continue / break, 没有 PHI 更新的回边须证明同一迭代器在分叉前已经取值. `AxisScale.collect` 不依赖业务名称或固定 PC.
+- [x] 两条整数路径共享 22s / 22b 的立即数解码, 包括反向减法、符号扩展、移位、除余异常. `filled-new-array` / range 核对输出空间、寄存器和相邻对象结果. 整数返回签名也能走数组构造路径. 发布前本类静态访问与外部访问都校验限定名遮蔽. 独立仓隔离快照 819 项通过.
+- [x] Soka 仅同步 19 份引擎生产源码及 12 份 D8 样本资源. 缓存标识更新为 `1.0.0+639a36d`, 插件 SPI、唯一内置引擎与默认整类转换策略不变. 宿主独立解码确认尾部对齐字不是可执行 nop, 不生成虚假位置. 仅允许同一块内相邻的数组构造和 `move-result-object` 共用精确行, 禁止转移或保护边界单独进入结果. 四组双版样本每版 32 个方法, 逐一核对 Smali、CFG 和行表 (debug 145 / release 140 条指令). 12 模块 clean package 通过 514 项 Java 和 3 项 Python 测试.
+
+### diting 业务包
+
+| APK | M6.18 方法预览 | M6.20 方法预览 | 增量 | 基本块 | 精确位置 | 结构位置 | 整类候选 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| debug, 8 DEX | 250 | 272 / 693 | +22 | 543 | 1948 | 268 | 4 / 134 |
+| release, 1 DEX | 248 | 273 / 700 | +25 | 523 | 1936 | 226 | 4 / 135 |
+
+- 范围仍为 `bingbaihanji/spectrum/` 原生预览, 不代表 APK 整体或整类复编率. 两版均新增 `AxisScale.clearAxisTicks`、`format`、`collect`、`WaterfallModel.paletteScale`、`AudioUtility.<clinit>`、`AudioFft.getWaveGeneratorByName` 和 `getWindowByName`. 原始 `HashMap` 读取先保留 Object 再于原位置转换, 不虚构字段的泛型签名.
+- 最终 JAR 有无清单插件扫描一致, 与独立引擎的 API 35 扫描源码一致. 旧候选无丢失, 逐项比较源码和行表均无变化. 两版各 42 份 diting 源码副本, 除 `R.<init>()V` 无对应源码外, 替换 271 / 272 个候选后复编通过. `<clinit>` 在副本中先移除被赋值字段的声明初值, 再插入未改写的静态块, 避免双重初始化. debug 仍沿用上一阶段的 `SettingsFragments.java` 版本校准. 未写入 diting 仓库或 APK.
+- 两版各 5503 个新增 JVM 观察点与原始编译产物一致, 其中 `AxisScale.collect` 各 5120 组, 覆盖线性、分数和对数间距、空区间、扩容和 NaN. 其余对照 FFT 频率与带宽、音源与窗口查找的引用身份、静态数组和调色板缩放. 已有 `buildLabels` 各 1008 组、隔离 JVM 各 2240 项、两组 65510 / 40856 项对照通过. Android 简化替身各版 11264 + 72 项通过, 不替代设备测试.
+- JavaFX 验收 40 项及异常路径 5 项通过. `collect` 两版的 `hasNext`、`next`、强转、拆箱、扩容乘法和 `Arrays.copyOf` 均能精确反查, `continue` 仅标为结构推断, 点击循环头回到 Smali 第 5 至 7 号指令. 既有两组 300 / 38 个块无遗漏, 674 对反查通过. JVM 四组 224 个纳入样本与 M6.18 输出逐字节一致, 无新增 P0. JavaFX 验收沿用虚拟线程并行度 8.
+
+### 后续边界
+
+- [ ] M6.21 优先处理提前返回、双异常处理器及其与后续自然循环的汇合. `AudioUtility.getPreferredSampleRate` 两版均仍回退: debug 的 NumberFormatException 和 NullPointerException 有不同入口, release 共用入口. 缓存命中、权限标志、探测成功提前退出及最终缓存写入都要按真实路径核准, 不能把整个循环置于 try 内.
+- [ ] M6.22 继续处理静态编码初值的整类交付、泛型字段签名和复杂调用约束, 保持类初始化与异常副作用顺序. 本轮未预览方法中含静态访问的有 53 / 51 个, 含 `check-cast` 的有 26 / 27 个, 两组可重叠, 不能据此判断拒绝原因或承诺覆盖率.

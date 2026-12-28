@@ -25,6 +25,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiPredicate;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -96,6 +97,11 @@ public final class DexClassPath {
 
     // 沿公开成员链逐级核对 InnerClasses, 不对二进制名做全局替换.
     Optional<String> sourceName(String owner) {
+        return sourceName(owner, (outer, name) -> true);
+    }
+
+    // 用作静态访问的表达式时, 每级成员名还必须排除外类同名字段的遮蔽.
+    Optional<String> sourceName(String owner, BiPredicate<String, String> unshadowed) {
         var names = new ArrayDeque<String>();
         var current = lookup(owner);
         while (current != null && (current.node.flags() & ACCESS) == ACC_PUBLIC) {
@@ -107,7 +113,8 @@ public final class DexClassPath {
                 return Optional.of(owner.replace('/', '.') + "." + String.join(".", names));
             }
             current = lookup(inner.outer);
-            if (current == null || !inner.equals(current.members.get(owner))) {
+            if (current == null || !inner.equals(current.members.get(owner))
+                    || !unshadowed.test(inner.outer, inner.name)) {
                 return Optional.empty();
             }
             names.addFirst(inner.name);
@@ -245,7 +252,12 @@ public final class DexClassPath {
                 String descriptor = field.fieldType().stringValue();
                 charge(name.length() + descriptor.length());
                 field.fieldTypeSymbol();
-                fields.add(new DexHierarchy.Member(owner, name, descriptor, field.flags().flagsMask()));
+                // 旧版 class 可用独立属性标记合成字段. 保留声明参与隐藏检查, 但不允许源码引用.
+                int flags = field.flags().flagsMask();
+                if (field.findAttribute(Attributes.synthetic()).isPresent()) {
+                    flags |= ACC_SYNTHETIC;
+                }
+                fields.add(new DexHierarchy.Member(owner, name, descriptor, flags));
             }
             for (var method : model.methods()) {
                 String name = method.methodName().stringValue();
@@ -273,6 +285,9 @@ public final class DexClassPath {
                 }
             }
             int flags = model.flags().flagsMask();
+            if (model.findAttribute(Attributes.synthetic()).isPresent()) {
+                flags |= ACC_SYNTHETIC;
+            }
             String parent = model.superclass().map(ClassEntry::asInternalName).orElse(null);
             if (owner.equals("java/lang/Object") != (parent == null) || owner.equals(parent)
                     || (flags & ACC_INTERFACE) != 0 && !"java/lang/Object".equals(parent)) {

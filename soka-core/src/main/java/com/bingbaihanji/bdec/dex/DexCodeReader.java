@@ -257,6 +257,7 @@ final class DexCodeReader {
         int flags = dex.getInt(entry + 4);
         require((flags & ~(AccessFlags.ACC_PUBLIC | AccessFlags.ACC_FINAL)) == 0);
         require(typeMatches(dex.getInt(entry + 8), "Ljava/lang/Object;"));
+        // static_values 先于 <clinit> 生效. 未完整还原 encoded_array 时不能输出默认值.
         require(dex.getInt(entry + 12) == 0 && dex.getInt(entry + 28) == 0);
         int owner = dex.getInt(entry);
         int offset = dex.getInt(entry + 24);
@@ -266,11 +267,11 @@ final class DexCodeReader {
         int instances = uleb(cursor);
         int direct = uleb(cursor);
         int virtual = uleb(cursor);
-        require(statics == 0 && instances <= 128 && direct > 0 && direct <= 128 - virtual);
+        require(statics <= 128 - instances && direct > 0 && direct <= 128 - virtual);
         var annotations = declaredAnnotations(dex.getInt(entry + 20), direct + virtual);
         var members = new ArrayList<DexClassLayout.Field>();
-        var declared = readFields(cursor, 0, instances, owner, false, members);
-        require(declared.size() == instances);
+        var declared = readFields(cursor, statics, instances, new int[0], owner, false, members);
+        require(declared.size() == statics + instances);
         var declarations = new HashMap<Integer, Integer>();
         var pending = new ArrayList<DexClassLayout.Method>();
         var signatures = new LinkedHashSet<String>();
@@ -327,7 +328,8 @@ final class DexCodeReader {
         require(statics <= fields.size - instances && direct <= methods.size - virtual);
         require(2L * (statics + instances) + 3L * (direct + virtual) <= cursor.remaining());
         boolean isInterface = (dex.getInt(classEntry + 4) & AccessFlags.ACC_INTERFACE) != 0;
-        var declared = readFields(cursor, statics, instances, ownerId, isInterface, null);
+        int[] encoded = staticInitializers(dex.getInt(classEntry + 28), statics);
+        var declared = readFields(cursor, statics, instances, encoded, ownerId, isInterface, null);
 
         // 两组方法各自从索引 0 开始累加差值, 不能沿用上一组的末尾索引.
         int index = 0;
@@ -373,8 +375,54 @@ final class DexCodeReader {
                 annotations(dex.getInt(classEntry + 20), selectedId)));
     }
 
+    // 只证明 static_values 前缀中的默认值占位. 非默认值或类型不符时不视作空白 final.
+    private int[] staticInitializers(int offset, int statics) {
+        if (offset == 0) {
+            return new int[0];
+        }
+        checkData(offset, 1);
+        var cursor = dex.duplicate().position(offset);
+        int count = uleb(cursor);
+        require(count <= statics && count <= cursor.remaining() && count <= MAX_FIELD_DECLARATIONS);
+        var defaults = new int[count];
+        for (int i = 0; i < count; i++) {
+            int tag = Byte.toUnsignedInt(cursor.get());
+            int kind = tag & 31;
+            int arg = tag >>> 5;
+            int max = switch (kind) {
+                case 0 -> 0;
+                case 2, 3 -> 1;
+                case 4, 16, 23, 24 -> 3;
+                case 6, 17 -> 7;
+                case 30 -> 0;
+                case 31 -> 1;
+                default -> throw new IllegalArgumentException();
+            };
+            require(arg <= max);
+            boolean zero = kind != 31 || arg == 0;
+            if (kind < 30) {
+                for (int j = 0; j <= arg; j++) {
+                    zero &= cursor.get() == 0;
+                }
+            }
+            defaults[i] = !zero ? -1 : switch (kind) {
+                case 31 -> 'Z';
+                case 0 -> 'B';
+                case 2 -> 'S';
+                case 3 -> 'C';
+                case 4 -> 'I';
+                case 6 -> 'J';
+                case 16 -> 'F';
+                case 17 -> 'D';
+                case 30 -> 'L';
+                default -> -1;
+            };
+        }
+        return defaults;
+    }
+
     // 两组字段分别累加编号. 无法完整检查同名冲突时只校验结构, 不返回部分字段表.
-    private Map<Integer, DexCode.Field> readFields(ByteBuffer cursor, int statics, int instances,
+    private Map<Integer, DexCode.Field> readFields(ByteBuffer cursor, int statics, int instances, int[] encoded,
                                                   int ownerId, boolean isInterface, List<DexClassLayout.Field> members) {
         int count = statics + instances;
         boolean collect = !isInterface && count <= MAX_FIELD_DECLARATIONS;
@@ -406,13 +454,13 @@ final class DexCodeReader {
                 continue;
             }
             String descriptor = typeText(type);
-            boolean array = descriptor.startsWith("[") && !descriptor.startsWith("[[");
-            boolean scalar = !isStatic && !descriptor.startsWith("[");
-            if ((array || scalar) && DexTypes.validType(descriptor)) {
+            if (!descriptor.startsWith("[[") && DexTypes.validType(descriptor)) {
                 boolean isFinal = (flags & AccessFlags.ACC_FINAL) != 0;
-                declared.put(index, new DexCode.Field(name, descriptor, isFinal, isStatic));
+                declared.put(index, new DexCode.Field(name, descriptor, isFinal, isStatic, i < encoded.length
+                        && encoded[i] != (descriptor.startsWith("[") ? 'L' : descriptor.charAt(0))));
                 if (members != null) {
-                    require(!isFinal);
+                    // 整类只接纳能由类初始化器赋值的空白 final 引用, 写入证据在组装时核对.
+                    require(!isFinal || isStatic && (descriptor.startsWith("L") || descriptor.startsWith("[")));
                     members.add(new DexClassLayout.Field(name, descriptor, flags));
                 }
             }
@@ -687,14 +735,14 @@ final class DexCodeReader {
             if (width == 0 || width > units.length - pc) {
                 break;
             }
-            if (op == 0x1f && units.length <= 512) {
+            if ((op == 0x1f || op == 0x20) && units.length <= 512) {
                 int id = Short.toUnsignedInt(units[pc + 1]);
                 String descriptor = typeText(id);
                 require(DexTypes.validType(descriptor));
                 allocations.put(id, descriptor.startsWith("[") ? descriptor : classOwner(id));
             } else if (op == 0x22) {
                 allocations.computeIfAbsent(Short.toUnsignedInt(units[pc + 1]), this::classOwner);
-            } else if (op == 0x23 && units.length <= 512) {
+            } else if ((op == 0x23 || DexFilledArray.supports(op)) && units.length <= 512) {
                 int id = Short.toUnsignedInt(units[pc + 1]);
                 String descriptor = typeText(id);
                 require(descriptor.startsWith("[") && DexTypes.validType(descriptor));
@@ -705,7 +753,7 @@ final class DexCodeReader {
                 if (!value.isEmpty() || stringMatches(index, "")) {
                     literals.put(index, value);
                 }
-            } else if (op >= 0x52 && op <= 0x5f && units.length <= 512) {
+            } else if (op >= 0x52 && op <= 0x6d && units.length <= 512) {
                 int index = Short.toUnsignedInt(units[pc + 1]);
                 int field = fields.at(index);
                 String name = memberText(dex.getInt(field + 4), MAX_MEMBER_NAME);
@@ -768,18 +816,18 @@ final class DexCodeReader {
         if (DexArrayOp.width(op) != 0) {
             return DexArrayOp.width(op);
         }
-        if (DexCondition.supports(op) || DexFloatCompare.supports(op)) {
+        // 实例字段为 22c, 静态字段为 21c, 宽值也只占两个代码单元.
+        if (op >= 0x52 && op <= 0x6d || DexCondition.supports(op) || DexFloatCompare.supports(op)) {
             return 2;
         }
         return switch (op) {
             case 0 -> word == 0 ? 1 : 0;
             case 7, 8, 9 -> op - 6; // move-object*
             case 0x0d, 0x1d, 0x1e, 0x27 -> 1; // move-exception, monitor-*, throw
-            case 0x53, 0x55, 0x56, 0x57, 0x58, 0x5a, 0x5c, 0x5d, 0x5e, 0x5f -> 2;
-            case 0x1a, 0x1f, 0x22 -> 2; // const-string, check-cast, new-instance
+            case 0x1a, 0x1f, 0x20, 0x22 -> 2; // const-string, check-cast, instance-of, new-instance
             case 0x0a, 0x0b, 0x0c, 0x0e, 0x0f, 0x10, 0x11 -> 1; // move-result*, return*
             case 0x28, 0x29, 0x2a -> op - 0x28 + 1; // goto*
-            case 0x2b, 0x2c -> 3; // switch
+            case 0x24, 0x25, 0x26, 0x2b, 0x2c -> 3; // filled-new-array*, fill-array-data, switch
             default -> Math.max(DexMemberDecoder.width(op),
                     Math.max(DexIntDecoder.width(op), DexWideDecoder.width(op)));
         };

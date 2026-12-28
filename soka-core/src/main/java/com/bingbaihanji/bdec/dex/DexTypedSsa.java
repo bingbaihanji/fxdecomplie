@@ -29,6 +29,9 @@ final class DexTypedSsa {
     private final Set<Integer> constants = new HashSet<>();
     private final Map<Integer, String> joinedReturns = new HashMap<>();
     private final Map<Integer, DexArrayOp> arrays = new java.util.LinkedHashMap<>();
+    private final Map<Integer, DexFilledArray> filled = new HashMap<>();
+    private final Map<Integer, DexReferenceOp> references = new HashMap<>();
+    private final Map<Integer, DexStaticAccess> statics = new HashMap<>();
     private final DexExceptionSsa reaching;
     private final Map<Integer, String> sourceTypes;
     private final List<Use> uses = new ArrayList<>();
@@ -76,13 +79,12 @@ final class DexTypedSsa {
                 // 对象调用和转换在到达定义构造后另行核对源码类型.
                 int op = words[node.pc()] & 255;
                 require(op >= 7 && op <= 9 || op == 0x11 || op == 0x12 || op >= 0x28 && op <= 0x2a
-                        || op == 0x38 || op == 0x39 || op == 0x0c || op == 0x1f || DexInvokeDecoder.width(op) != 0);
+                        || op == 0x38 || op == 0x39 || op == 0x0a || op == 0x0c || op == 0x1f || DexInvokeDecoder.width(op) != 0);
             }
-            require(signature != null || (words[node.pc()] & 255) != 0x1f);
             visit(code, owner, words, node, proto.returnType().descriptorString(), workspace);
         }
         reaching = DexExceptionSsa.analyzeWide(graph, code.registers(), code.inputs(), writes, wideWrites, wideInputs);
-        resolveArrays();
+        resolveArrays(words);
         solve(reaching, workspace, owner, words);
         sourceTypes = signature == null ? Map.of() : DexGenericFlow.resolve(signature, graph, reaching, words,
                 parameters, calls, moves, types, bindings);
@@ -108,6 +110,18 @@ final class DexTypedSsa {
         return call;
     }
 
+    DexFilledArray filledArray(int pc) {
+        return filled.get(pc);
+    }
+
+    DexReferenceOp reference(int pc) {
+        return references.get(pc);
+    }
+
+    DexStaticAccess staticAccess(int pc) {
+        return statics.get(pc);
+    }
+
     String constantType(int pc) {
         require(constants.contains(pc));
         return types.getOrDefault(pc, wideWrites.contains(pc) ? "J" : "I");
@@ -125,7 +139,8 @@ final class DexTypedSsa {
             moves.put(pc, size == 1 ? a >>> 4 : Short.toUnsignedInt(words[pc + size - 1]));
             write(pc, dest, op >= 4 && op <= 6);
         } else if (op >= 10 && op <= 12) {
-            define(pc, a, call(pc - 3).result());
+            var array = filled.get(pc - 3);
+            define(pc, a, array == null ? call(pc - 3).result() : array.descriptor());
         } else if (op == 13) {
             // catch-all 或不同类型共享入口时, 不能把首个处理器的窄类型当成唯一来源.
             String caught = code.handlers().stream().filter(h -> h.target() == pc)
@@ -140,16 +155,15 @@ final class DexTypedSsa {
             write(pc, op == 0x12 ? a & 15 : a, op >= 0x16);
         } else if (op == 0x1a) {
             define(pc, a, "Ljava/lang/String;");
-        } else if (op == 0x1f) {
-            String name = code.types().get(Short.toUnsignedInt(words[pc + 1]));
-            require(name != null);
-            String type = name.startsWith("[") ? name : "L" + name + ";";
-            require(DexTypes.validType(type));
-            uses.add(new Use(pc, a, "Ljava/lang/Object;"));
-            define(pc, a, type);
-        } else if (op == 0xd8) {
-            define(pc, a, "I");
-            uses.add(new Use(pc, words[pc + 1] & 255, "I"));
+        } else if (op == 0x1f || op == 0x20) {
+            var reference = DexReferenceOp.read(code, words, pc, workspace, owner);
+            references.put(pc, reference);
+            uses.add(new Use(pc, reference.input(), "Ljava/lang/Object;"));
+            define(pc, reference.output(), reference.result());
+        } else if (DexIntDecoder.literalOp(op)) {
+            var literal = DexIntDecoder.literal(words, pc);
+            define(pc, literal.dest(), "I");
+            uses.add(new Use(pc, literal.source(), "I"));
         } else if (DexArrayOp.width(op) != 0) {
             var array = DexArrayOp.read(words, pc, code.registers());
             arrays.put(pc, array);
@@ -164,6 +178,22 @@ final class DexTypedSsa {
                 define(pc, array.value(), "I");
             } else if (!array.store()) {
                 write(pc, array.value(), op == 0x45);
+            }
+        } else if (DexFilledArray.supports(op)) {
+            var init = DexFilledArray.read(code, words, pc);
+            filled.put(pc, init);
+            for (int source : init.sources()) {
+                uses.add(new Use(pc, source, init.descriptor().substring(1)));
+            }
+        } else if (op == 0x26) {
+            uses.add(new Use(pc, a, types.get(pc - 2)));
+        } else if (op >= 0x60 && op <= 0x6d) {
+            var access = DexStaticAccess.read(code, words, pc, owner, workspace);
+            statics.put(pc, access);
+            if (access.store()) {
+                uses.add(new Use(pc, a, access.field().descriptor()));
+            } else {
+                define(pc, a, access.field().descriptor());
             }
         } else if (op == 0x22) {
             String name = code.types().get(Short.toUnsignedInt(words[pc + 1]));
@@ -207,12 +237,15 @@ final class DexTypedSsa {
     }
 
     // 读取和写入都使用执行前的数组定义. 没有唯一分量类型时不猜测 aget 是 int 还是 float.
-    private void resolveArrays() {
+    private void resolveArrays(short[] words) {
         int budget = 65536;
         for (var entry : arrays.entrySet()) {
             int pc = entry.getKey();
             var op = entry.getValue();
             if (op.op() == 0x23) {
+                if (pc + 2 < words.length && (words[pc + 2] & 255) == 0x26) {
+                    DexArrayPayload.verifyLength(words, pc, op.index(), reaching);
+                }
                 continue;
             }
             var pending = new ArrayDeque<>(reaching.sources(pc, op.array()));

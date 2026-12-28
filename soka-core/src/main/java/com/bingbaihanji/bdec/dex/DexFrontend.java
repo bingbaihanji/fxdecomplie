@@ -128,6 +128,24 @@ public final class DexFrontend {
         if (!descriptor.matches("\\(I*\\)I")) {
             return DexTypedMethod.emit(code, owner, name, descriptor, workspace);
         }
+        var original = renderInteger(code, owner, key, name, flags, split);
+        if (original.isPresent() || code.types().isEmpty() && code.fieldRefs().isEmpty() && code.fields().isEmpty()) {
+            return original;
+        }
+        // 保留既有整数路径. 只按指令边界识别需要类型化求值的静态访问, 类型检查或数组构造.
+        short[] words = code.units();
+        for (var node : DexExceptionGraph.read(code).nodes()) {
+            int op = words[node.pc()] & 255;
+            if (op == 0x1f || op == 0x20 || DexFilledArray.supports(op) || op >= 0x60 && op <= 0x6d) {
+                return DexTypedMethod.emit(code, owner, name, descriptor, workspace);
+            }
+        }
+        return Optional.empty();
+    }
+
+    // 整数专用 AST 和异常结构化.
+    private static Optional<Preview> renderInteger(DexCode code, String owner, String key, String name,
+                                                   int flags, int split) {
         // 整数 AST 尚不能表达 throws 声明, 不能悄悄丢弃.
         if (!code.exceptions().isEmpty() || !code.signature().isEmpty()) {
             return Optional.empty();

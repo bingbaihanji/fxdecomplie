@@ -166,6 +166,23 @@ final class DexHierarchy {
                 : Optional.empty();
     }
 
+    // 限定名出现在表达式中时, 同名字段会使 Java 把类型或包名解析为值. 缺少父边也不能证明安全.
+    boolean unshadowed(String owner, String name) {
+        var graph = new Graph();
+        if (!graph.load(owner, null)) {
+            return false;
+        }
+        int remaining = MAX_MEMBERS;
+        for (Node node : graph.nodes.values()) {
+            for (Member field : node.fields()) {
+                if (--remaining < 0 || name.equals(field.name())) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     // 校验整个原型, 不接受残缺参数和无法作为 Java 类型的名称.
     private static boolean validPrototype(String descriptor) {
         try {
