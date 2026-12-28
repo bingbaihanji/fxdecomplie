@@ -135,12 +135,10 @@ final class DexTypedMethod {
         }
         if (!clinit) {
             if (init) {
-                if (owner.contains("$")) {
-                    progress.stage = Reason.NESTED_CONSTRUCTOR;
-                    throw new IllegalArgumentException();
-                }
                 require((flags & ~0x10007) == 0);
-                text.append(owner.substring(owner.lastIndexOf('/') + 1));
+                progress.stage = Reason.NESTED_CONSTRUCTOR;
+                text.append(workspace.constructorName(owner));
+                progress.stage = Reason.SIGNATURE;
             } else {
                 if (signature != null && !signature.prefix().isEmpty()) {
                     text.append(signature.prefix()).append(' ');
@@ -293,7 +291,7 @@ final class DexTypedMethod {
                 bind(pc, math.dest(), math.result(), math.expression(slots));
                 pc += math.width();
             } else {
-                require(DexInvokeDecoder.width(op) != 0);
+                require(DexInvokeDecoder.typedWidth(op) != 0);
                 pc += invoke(pc, op);
             }
         }
@@ -479,14 +477,26 @@ final class DexTypedMethod {
         var decoded = ssa.call(pc);
         var method = decoded.method();
         boolean stat = decoded.receiver() < 0;
-        if (!DexTypedCall.arrayClone(method, op)) {
+        boolean parent = DexInvokeDecoder.isSuper(op);
+        if (parent) {
+            // 不能把同类型参数或被覆盖的 this 槽改写成对当前实例的父类调用.
+            require(!stat && slots.read(decoded.receiver(), "L" + owner + ";").equals("this")
+                    && ssa.sourceType(pc) == null);
+            workspace.verifySuperCall(method, owner);
+        } else if ((op == 0x6e || op == 0x74) && method.accessFlags() == -1 && method.owner().equals(owner)) {
+            // 符号引用指向本类, 实际声明可以来自其父类. 无工作区时不能确认继承关系.
+            require(workspace.definition(owner).isPresent());
+            workspace.verifyCall(method, owner, op);
+        } else if (!DexTypedCall.arrayClone(method, op)) {
             require(DexInvokeDecoder.validTarget(method, owner, stat, op == 0x70 || op == 0x76));
             workspace.verifyCall(method, owner, op);
         }
         // 限定名首段被参数或局部变量遮蔽时, Java 会将静态访问绑定为表达式.
         require(!stat || !method.owner().matches("(?:p|value)[0-9]+(?:/.*)?"));
         String receiver;
-        if (stat) {
+        if (parent) {
+            receiver = "super";
+        } else if (stat) {
             receiver = workspace.type("L" + method.owner() + ";");
         } else if (ssa.sourceType(pc) != null && !method.owner().startsWith("java/")) {
             // 已对照实际接收者核准整个声明链, 转为原始父类型反而会丢失类型实参.

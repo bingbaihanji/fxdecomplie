@@ -38,22 +38,26 @@ final class DexCapturedAction {
             require(Short.toUnsignedInt(words[pc + 1]) == fieldIndex);
             pc += 2;
 
-            // 可选的 const-string 必须定义独立的局部槽, 且能编码到 35c 的 D 位.
+            // 可选的 const-string 必须定义独立的局部槽, 不得覆盖接收者或 this.
             boolean hasString = (words[pc] & 255) == 0x1a;
-            int registers = receiver;
+            int stringSlot = 0;
             String argument = "";
             if (hasString) {
                 require(end - pc >= 5);
-                int slot = Short.toUnsignedInt(words[pc]) >>> 8;
-                require(slot < self && slot != receiver);
-                registers |= slot << 4;
+                stringSlot = Short.toUnsignedInt(words[pc]) >>> 8;
+                require(stringSlot < self && stringSlot != receiver);
                 argument = DexTypes.quote(run.strings().get(Short.toUnsignedInt(words[pc + 1])));
                 pc += 2;
             }
 
-            // 精确匹配 invoke-virtual 的字数, 槽顺序和原型, 不允许额外参数或丢弃结果.
+            // 3rc 只编码起点, 字符串必须紧跟接收者. 35c 则逐位核对显式槽和未用位.
             require(run.outputs() >= (hasString ? 2 : 1));
-            require(words[pc] == (hasString ? 0x206e : 0x106e) && words[pc + 2] == registers);
+            if (words[pc] == (hasString ? 0x0274 : 0x0174)) {
+                require(words[pc + 2] == receiver && (!hasString || stringSlot == receiver + 1));
+            } else {
+                require(words[pc] == (hasString ? 0x206e : 0x106e));
+                require(words[pc + 2] == (receiver | (stringSlot << 4)));
+            }
             var method = run.methods().get(Short.toUnsignedInt(words[pc + 1]));
             require(DexInvokeDecoder.validTarget(method, owner, false, false) && target.equals(method.owner()));
             require(method.descriptor().equals(hasString ? "(Ljava/lang/String;)V" : "()V"));
@@ -74,7 +78,7 @@ final class DexCapturedAction {
         int store = Short.toUnsignedInt(words[0]);
         require((store & 255) == 0x5b && ((store >>> 8) & 15) == self + 1 && store >>> 12 == self);
         require(Short.toUnsignedInt(words[1]) == fieldIndex);
-        require(words[2] == 0x1070 && words[4] == self);
+        require((words[2] == 0x1070 || words[2] == 0x0176) && words[4] == self);
         require(OBJECT_INIT.equals(init.methods().get(Short.toUnsignedInt(words[3]))));
     }
 }

@@ -45,10 +45,10 @@ final class DexGenericCalls {
                 yield readable(types.getFirst());
             }
             case "java/util/Map" -> {
-                if (isMapValues(target)) {
-                    require(args.isEmpty());
-                    // 值视图尚未读取元素, 保留 V 的通配符和嵌套实参.
-                    yield "java.util.Collection<" + types.get(1) + ">";
+                if (args.isEmpty()) {
+                    String view = mapView(target, types);
+                    require(view != null);
+                    yield view;
                 }
                 require(matches(target, "get", "(Ljava/lang/Object;)Ljava/lang/Object;"));
                 // get 的形参是 Object 而非 K, 键的具体类型不参与 V 的推断.
@@ -82,8 +82,9 @@ final class DexGenericCalls {
             require(opcode == 0x6e || opcode == 0x74);
         }
         var arguments = parameters(receiver, 0);
-        if (isMapValues(method)) {
-            return "java.util.Collection<" + arguments.get(1) + ">";
+        if (owner.equals("java/util/Map") && call.arguments().isEmpty()) {
+            require(receiver.endsWith(">") && method.descriptor().equals("()" + call.result()));
+            return mapView(method, arguments);
         }
         if (owner.equals("java/util/Map") || owner.equals("java/util/HashMap")) {
             if (matches(method, "get", "(Ljava/lang/Object;)Ljava/lang/Object;")) {
@@ -112,9 +113,16 @@ final class DexGenericCalls {
         return null;
     }
 
-    // 仅核准 Map 接口声明的无参值视图, 不从同名实现类猜测类型映射.
-    private static boolean isMapValues(DexCode.Method target) {
-        return "java/util/Map".equals(target.owner()) && matches(target, "values", "()Ljava/util/Collection;");
+    // Map 的键和值视图尚未读取元素, 保留对应实参的通配符和嵌套类型.
+    private static String mapView(DexCode.Method target, List<String> types) {
+        require(target.accessFlags() == -1 || !Modifier.isStatic(target.accessFlags()));
+        if (matches(target, "keySet", "()Ljava/util/Set;")) {
+            return "java.util.Set<" + types.getFirst() + ">";
+        }
+        if (matches(target, "values", "()Ljava/util/Collection;")) {
+            return "java.util.Collection<" + types.get(1) + ">";
+        }
+        return null;
     }
 
     // 泛型调用链仅为这个精确的接口方法接受普通 move-result.
@@ -187,7 +195,7 @@ final class DexGenericCalls {
         }
         switch (name) {
             case "java.util.Map" -> require(result.size() == 2);
-            case "java.lang.Iterable", "java.util.List", "java.util.Iterator", "java.util.Optional" ->
+            case "java.lang.Iterable", "java.util.List", "java.util.Set", "java.util.Iterator", "java.util.Optional" ->
                     require(result.size() == 1);
             default -> require(!result.isEmpty());
         }

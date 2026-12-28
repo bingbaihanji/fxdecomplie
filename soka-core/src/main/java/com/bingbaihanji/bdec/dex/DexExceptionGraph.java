@@ -208,19 +208,7 @@ record DexExceptionGraph(List<Node> nodes) {
             return;
         }
         if (isInvoke(op)) {
-            int args = Short.toUnsignedInt(words[pc + 2]);
-            int count = op >= 0x74 ? a : a >>> 4;
-            require(count <= code.outputs() && (count > 0 || op == 0x71 || op == 0x77));
-            if (op >= 0x74) {
-                require(args + count <= registers);
-            } else {
-                // 35c 的第五个参数位于首字的 G 字段.
-                require(count <= 5);
-                int packed = args | (a & 15) << 16;
-                for (int i = 0; i < count; i++) {
-                    require(((packed >>> (i * 4)) & 15) < registers);
-                }
-            }
+            DexTypedCall.checkRegisters(code, words, pc);
             return;
         }
         // 宽值起始寄存器之后必须还剩一槽.
@@ -239,9 +227,9 @@ record DexExceptionGraph(List<Node> nodes) {
         }
     }
 
-    // 普通调用和对应的 range 格式采用相同的结果规则.
+    // 父类调用和普通调用采用相同的结果邻接规则.
     private static boolean isInvoke(int op) {
-        return op >= 0x6e && op <= 0x72 || op >= 0x74 && op <= 0x78;
+        return DexInvokeDecoder.typedWidth(op) != 0;
     }
 
     // 单槽, 双槽和对象结果均需紧邻调用.

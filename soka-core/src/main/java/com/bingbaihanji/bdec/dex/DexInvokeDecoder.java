@@ -26,12 +26,22 @@ final class DexInvokeDecoder {
     /** 静态调用没有接收者. void 和丢弃结果的调用仍需执行, 此时 dest 为 -1. */
     record Call(DexCode.Method method, Variable receiver, List<Variable> arguments, JavaType resultType, int dest) {}
 
-    // 只计 invoke 本身, 相邻的 move-result 由调用方根据 dest 单独推进.
+    // 旧整数路径和专用发射器不能表达 super, 不向它们开放这两种分派.
     static int width(int op) {
         return switch (op) {
             case 0x6e, 0x70, 0x71, 0x72, 0x74, 0x76, 0x77, 0x78 -> 3;
             default -> 0;
         };
+    }
+
+    // 仅类型化路径能区分父类分派和普通虚调用. 宽度不包含 move-result.
+    static int typedWidth(int op) {
+        return isSuper(op) ? 3 : width(op);
+    }
+
+    // 同时识别 35c 和 3rc 的父类分派.
+    static boolean isSuper(int op) {
+        return op == 0x6f || op == 0x75;
     }
 
     // 无法证明分派, 参数或结果合法时返回 null, 不提前绑定结果寄存器.
@@ -55,6 +65,10 @@ final class DexInvokeDecoder {
         }
         var method = code.methods().get(Short.toUnsignedInt(words[pc + 1]));
         if (!validTarget(method, owner, isStatic, direct)) {
+            return null;
+        }
+        // 未知调用者时无法排除本类继承引用, 整数路径不能代替工作区核准该声明.
+        if ((op == 0x6e || op == 0x74) && method.accessFlags() == -1 && !DexTypes.validOwner(owner)) {
             return null;
         }
         MethodTypeDesc proto;

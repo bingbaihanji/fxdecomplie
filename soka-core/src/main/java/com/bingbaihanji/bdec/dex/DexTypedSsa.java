@@ -93,7 +93,7 @@ final class DexTypedSsa {
                         || op == 0x1f || DexInvokeDecoder.width(op) != 0);
             }
             int opcode = words[node.pc()] & 255;
-            if (DexInvokeDecoder.width(opcode) != 0) {
+            if (DexInvokeDecoder.typedWidth(opcode) != 0) {
                 progress.stage = DexDiagnostic.Reason.INVOKE_REFERENCE;
             } else if (opcode >= 0x52 && opcode <= 0x6d) {
                 progress.stage = DexDiagnostic.Reason.FIELD_REFERENCE;
@@ -255,12 +255,12 @@ final class DexTypedSsa {
             } else {
                 uses.add(new Use(pc, a & 15, type));
             }
-        } else if (DexInvokeDecoder.width(op) != 0) {
+        } else if (DexInvokeDecoder.typedWidth(op) != 0) {
             var call = DexTypedCall.read(code, words, pc);
             calls.put(pc, call);
             // 未初始化接收者单独由 superCall/allocate 对照分配点核准.
             if (call.receiver() >= 0 && !call.method().name().equals("<init>")) {
-                uses.add(new Use(pc, call.receiver(), call.receiverType()));
+                uses.add(new Use(pc, call.receiver(), DexInvokeDecoder.isSuper(op) ? "L" + owner + ";" : call.receiverType()));
             }
             for (var arg : call.arguments()) {
                 uses.add(new Use(pc, arg.slot(), arg.type()));
@@ -294,7 +294,7 @@ final class DexTypedSsa {
             }
             var pending = new ArrayDeque<>(reaching.sources(pc, op.array()));
             var seen = new HashSet<Integer>();
-            String descriptor = null;
+            var descriptors = new HashSet<String>();
             while (!pending.isEmpty()) {
                 require(--budget >= 0);
                 int definition = pending.removeFirst();
@@ -305,11 +305,20 @@ final class DexTypedSsa {
                     pending.addAll(reaching.sources(definition, moves.get(definition)));
                 } else {
                     String actual = types.get(definition);
-                    require(actual != null && actual.startsWith("[") && (descriptor == null || descriptor.equals(actual)));
-                    descriptor = actual;
+                    require(actual != null && actual.startsWith("["));
+                    descriptors.add(actual);
                 }
             }
-            require(descriptor != null);
+            require(!descriptors.isEmpty());
+            String descriptor;
+            if (descriptors.size() == 1) {
+                descriptor = descriptors.iterator().next();
+            } else {
+                // 只有读长度和读引用可使用公共数组类型. 写入和基本类型读取仍要求所有来源完全一致.
+                require(op.op() == 0x21 || op.op() == 0x46);
+                descriptor = workspace.joinReferences(descriptors, "Ljava/lang/Object;", owner);
+                require(descriptor.startsWith("["));
+            }
             uses.add(new Use(pc, op.array(), descriptor));
             if (op.store()) {
                 uses.add(new Use(pc, op.value(), op.component(descriptor)));

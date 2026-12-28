@@ -19,7 +19,7 @@ public record DecompilerTypeEnum(String name, String version) {
 
     /** 内置 bdec 反编译引擎. 构建标识随同步的引擎提交更新, 隔离旧版本的源码缓存. */
     public static final DecompilerTypeEnum BDEC =
-            new DecompilerTypeEnum("bdec", "1.0.0+1dc59e0");
+            new DecompilerTypeEnum("bdec", "1.0.0+0ed3292");
 
     public DecompilerTypeEnum {
         String normalizedName = Objects.requireNonNull(name, "name").trim();

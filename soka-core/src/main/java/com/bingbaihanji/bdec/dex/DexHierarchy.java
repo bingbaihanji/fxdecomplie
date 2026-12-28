@@ -9,6 +9,7 @@ import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_PROTECTED;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_PUBLIC;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_STATIC;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_SYNTHETIC;
+import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_VARARGS;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_VOLATILE;
 
 import java.lang.constant.MethodTypeDesc;
@@ -126,6 +127,10 @@ final class DexHierarchy {
         if (boundDepth == dimensions && !common.contains(bound) || !graph.visibleComponent(bound, caller)) {
             return Optional.empty();
         }
+        // 叶分量不相容时, 往外一层仍全是数组引用. 只在比期望上界更深时保留这些公共维度.
+        if (common.isEmpty() && dimensions - 1 > boundDepth && graph.visibleComponent("Ljava/lang/Object;", caller)) {
+            return Optional.of("[".repeat(dimensions - 1) + "Ljava/lang/Object;");
+        }
 
         // 先限制上界和可见性, 再剔除仍有更具体候选的父类型, 避免依赖输入或遍历顺序.
         Set<String> minimal = new HashSet<>();
@@ -157,17 +162,30 @@ final class DexHierarchy {
 
     /** 返回实际声明的方法, 不把仅返回类型不同的声明当作可区分的 Java 重载. */
     Optional<DexCode.Method> method(String owner, String name, String descriptor, String caller, boolean isStatic) {
+        return method(owner, name, descriptor, caller, isStatic, false);
+    }
+
+    // super 的符号所有者必须是直接父类, 查找不从调用类自身的覆盖方法开始.
+    Optional<DexCode.Method> superMethod(DexCode.Method target, String caller) {
+        if (target == null || target.accessFlags() != -1 || !DexTypes.validName(target.name())) {
+            return Optional.empty();
+        }
+        return method(target.owner(), target.name(), target.descriptor(), caller, false, true);
+    }
+
+    private Optional<DexCode.Method> method(String owner, String name, String descriptor, String caller,
+                                             boolean isStatic, boolean viaSuper) {
         if (descriptor == null || descriptor.length() > 4096 || !validPrototype(descriptor)) {
             return Optional.empty();
         }
         String parameters = descriptor.substring(0, descriptor.indexOf(')') + 1);
-        return resolve(owner, name, descriptor, caller, isStatic, parameters)
+        return resolve(owner, name, descriptor, caller, isStatic, parameters, viaSuper)
                 .map(m -> new DexCode.Method(m.owner(), m.name(), m.descriptor(), m.flags()));
     }
 
     /** 先按字段名确定隐藏关系, 再校验描述符和静态性. */
     Optional<Member> field(String owner, String name, String descriptor, String caller, boolean isStatic) {
-        return DexTypes.validType(descriptor) ? resolve(owner, name, descriptor, caller, isStatic, null)
+        return DexTypes.validType(descriptor) ? resolve(owner, name, descriptor, caller, isStatic, null, false)
                 : Optional.empty();
     }
 
@@ -206,13 +224,14 @@ final class DexHierarchy {
 
     // 任何同名冲突都先于可见性过滤, 不能因为近处声明不可用而回退到远处声明.
     private Optional<Member> resolve(String owner, String name, String descriptor, String caller, boolean isStatic,
-                                     String parameters) {
+                                     String parameters, boolean viaSuper) {
         boolean constructor = parameters != null && "<init>".equals(name);
         if (!DexTypes.validOwner(caller) || !(constructor || DexTypes.validName(name))) {
             return Optional.empty();
         }
         var graph = new Graph();
-        if (!graph.load(owner, null) || !graph.visible(owner, caller)) {
+        if (!graph.load(owner, null) || !graph.visible(owner, caller)
+                || viaSuper && !graph.validSuperPath(owner, caller, name, descriptor)) {
             return Optional.empty();
         }
         var search = new Search(graph, name, parameters);
@@ -223,7 +242,10 @@ final class DexHierarchy {
         int flags = match.flags();
         if (!descriptor.equals(match.descriptor()) || isStatic != ((flags & ACC_STATIC) != 0)
                 || flags < 0 || Integer.bitCount(flags & VISIBILITY) > 1 || (flags & ACC_SYNTHETIC) != 0
-                || !graph.visible(match.owner(), caller) || !graph.accessible(owner, caller, match)) {
+                || !graph.visible(match.owner(), caller) || !graph.accessible(viaSuper ? caller : owner, caller, match)) {
+            return Optional.empty();
+        }
+        if (viaSuper && ((flags & ACC_ABSTRACT) != 0 || (graph.nodes.get(match.owner()).flags() & ACC_INTERFACE) != 0)) {
             return Optional.empty();
         }
         if (constructor) {
@@ -340,6 +362,40 @@ final class DexHierarchy {
         // 没有内部类访问上下文时, 不推断私有或受保护类型的外部可见性.
         private boolean visible(String owner, String caller) {
             return visibleType(owner, caller, nodes.get(owner).flags());
+        }
+
+        // 先只遍历父类一侧的声明. 没有实参的源码类型时, 不猜测同元数重载或可变参数的选择.
+        private boolean validSuperPath(String owner, String caller, String name, String descriptor) {
+            if (nodes.containsKey(caller) || (nodes.get(owner).flags() & ACC_INTERFACE) != 0) {
+                return false;
+            }
+            int arity = MethodTypeDesc.ofDescriptor(descriptor).parameterCount();
+            int remaining = MAX_MEMBERS;
+            for (var entry : nodes.entrySet()) {
+                Node type = entry.getValue();
+                if ((type.flags() & ACC_INTERFACE) == 0 && ((type.flags() & ACC_FINAL) != 0
+                        || OBJECT.equals(entry.getKey()) != (type.parent() == null)
+                        || type.parent() != null && !visible(type.parent(), entry.getKey()))) {
+                    return false;
+                }
+                for (var method : type.methods()) {
+                    if (--remaining < 0) {
+                        return false;
+                    }
+                    if (!name.equals(method.name())) {
+                        continue;
+                    }
+                    String other = method.descriptor();
+                    if (!entry.getKey().equals(method.owner()) || other == null || other.length() > 4096
+                            || !validPrototype(other) || (method.accessFlags() & ACC_VARARGS) != 0
+                            || MethodTypeDesc.ofDescriptor(other).parameterCount() == arity
+                            && (!descriptor.equals(other) || (method.accessFlags() & (ACC_BRIDGE | ACC_SYNTHETIC)) != 0)) {
+                        return false;
+                    }
+                }
+            }
+            // 只有实际的直接父边才能把 super 的接收者视作 caller, 普通父类变量仍走原有访问规则.
+            return load(caller, false) && owner.equals(nodes.get(caller).parent());
         }
 
         // 跨包 protected 实例要求 owner 是 caller 或其子类, 包级成员不能跨包继承后再恢复.

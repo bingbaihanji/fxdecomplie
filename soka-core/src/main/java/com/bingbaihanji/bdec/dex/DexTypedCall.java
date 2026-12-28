@@ -1,6 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
 import java.lang.constant.MethodTypeDesc;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -22,16 +23,45 @@ record DexTypedCall(DexCode.Method method, int receiver, List<Argument> argument
         return method.owner().startsWith("[") ? method.owner() : "L" + method.owner() + ";";
     }
 
-    // 已通过图的边界检查, count 计寄存器字而非参数个数.
+    // 建图和直接解码共用寄存器字检查, 不依赖方法引用或父类解析.
+    static void checkRegisters(DexCode code, short[] words, int pc) {
+        require(code != null && words != null && pc >= 0 && pc <= words.length - 3);
+        int word = Short.toUnsignedInt(words[pc]);
+        int op = word & 255;
+        require(DexInvokeDecoder.typedWidth(op) == 3);
+        boolean range = op >= 0x74;
+        int count = range ? word >>> 8 : word >>> 12;
+        require(count <= code.outputs() && (count > 0 || op == 0x71 || op == 0x77));
+        int args = Short.toUnsignedInt(words[pc + 2]);
+        if (range) {
+            require(args + count <= code.registers());
+        } else {
+            require(count <= 5);
+            // 35c 的第五个寄存器位于首字的 G 字段.
+            int packed = args | (word & 0xf00) << 8;
+            for (int i = 0; i < count; i++) {
+                require(DexInvokeDecoder.registerAt(false, packed, i) < code.registers());
+            }
+        }
+    }
+
+    // count 计寄存器字而非参数个数, 宽参数必须占用连续两字.
     static DexTypedCall read(DexCode code, short[] words, int pc) {
+        checkRegisters(code, words, pc);
         int word = Short.toUnsignedInt(words[pc]);
         int op = word & 255;
         boolean range = op >= 0x74;
         int count = range ? word >>> 8 : word >>> 12;
         int encoded = Short.toUnsignedInt(words[pc + 2]) | (range ? 0 : (word & 0xf00) << 8);
         var method = code.methods().get(Short.toUnsignedInt(words[pc + 1]));
-        require(method != null);
+        require(method != null && method.owner() != null && method.descriptor() != null);
         require(!method.owner().startsWith("[") || arrayClone(method, op));
+        if (DexInvokeDecoder.isSuper(op)) {
+            require(!Modifier.isStatic(code.accessFlags()) && code.inputs() > 0 && code.inputs() <= code.registers());
+            // 仅检查符号和已知声明标志, 父类关系和访问权限仍需工作区证明.
+            require(DexInvokeDecoder.validTarget(method, null, false, false));
+            require(method.accessFlags() == -1 || !Modifier.isAbstract(method.accessFlags()));
+        }
         var proto = MethodTypeDesc.ofDescriptor(method.descriptor());
         int index = 0;
         int receiver = op == 0x71 || op == 0x77 ? -1 : DexInvokeDecoder.registerAt(range, encoded, index++);

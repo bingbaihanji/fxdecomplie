@@ -72,12 +72,23 @@ final class DexThrowTail {
         int exception = register(allocation);
         String type = code.types().get(Short.toUnsignedInt(words[allocation + 1]));
         require(type != null && UNCHECKED.contains(type));
+        var source = new StringBuilder("    throw new ").append(workspace.type("L" + type + ";")).append('(');
+        if (op() != 0x22) {
+            // 只有紧邻分配的字面量能直接折入构造器, 不能移动其他调用或复用被覆盖的异常槽.
+            int message = -1;
+            if (op() == 0x1a) {
+                int constant = take(0x1a, 2);
+                message = register(constant);
+                require(message != exception);
+                source.append(DexTypes.quote(code.strings().get(Short.toUnsignedInt(words[constant + 1]))));
+            }
+            return finish(source, type, exception, message);
+        }
         int nested = take(0x22, 2);
         int builder = register(nested);
         require(builder != exception && BUILDER.equals(code.types().get(Short.toUnsignedInt(words[nested + 1]))));
 
-        var source = new StringBuilder("    throw new ").append(workspace.type("L" + type + ";"))
-                .append("(new java.lang.StringBuilder(");
+        source.append("new java.lang.StringBuilder(");
         boolean initial = op() == 0x1a;
         if (!initial) {
             constructor(BUILDER, builder, -1);
@@ -106,11 +117,15 @@ final class DexThrowTail {
         invoke(BUILDER, builder, "toString", "()Ljava/lang/String;", -1);
         int message = result(source, invoke);
         require(message != exception);
+        return finish(source.append(".toString()"), type, exception, message);
+    }
+
+    private DexFrontend.Preview finish(StringBuilder source, String type, int exception, int message) {
         constructor(type, exception, message);
         int terminal = take(0x27, 1);
         require(register(terminal) == exception && pc == end);
         structural.remove(terminal);
-        return new DexFrontend.Preview(source.append(".toString());\n").toString(), lines, structural, List.of());
+        return new DexFrontend.Preview(source.append(");\n").toString(), lines, structural, List.of());
     }
 
     // 空构造和字符串构造只允许直接调用对应分配类型的实例构造器.
@@ -133,7 +148,9 @@ final class DexThrowTail {
     // 同时核对分派方式, 完整原型, 接收者和实参来源.
     private DexCode.Method invoke(String type, int receiver, String name, String descriptor, int argument) {
         boolean init = name.equals("<init>");
-        int address = take(init ? 0x70 : 0x6e, 3);
+        int opcode = op();
+        require(init ? opcode == 0x70 || opcode == 0x76 : opcode == 0x6e || opcode == 0x74);
+        int address = take(opcode, 3);
         var call = ssa.call(address);
         var method = call.method();
         require(type.equals(method.owner()) && name.equals(method.name()) && descriptor.equals(method.descriptor()));

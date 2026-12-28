@@ -84,6 +84,11 @@ final class DexWorkspace {
 
     // 外部库可能不在 APK 中, 不能因缺失而捏造声明或未知的继承边.
     private Optional<DexHierarchy.Node> node(String owner) {
+        return declaredNode(owner).or(() -> platformType(owner));
+    }
+
+    // 平台父边没有成员表, 不足以证明 super 不存在其他候选.
+    private Optional<DexHierarchy.Node> declaredNode(String owner) {
         var def = definition(owner);
         if (def.isPresent()) {
             return Optional.of(metadata.computeIfAbsent(owner, key -> {
@@ -91,7 +96,25 @@ final class DexWorkspace {
                 return def.get().reader().metadata(def.get().entry());
             }).node());
         }
-        return libraries.node(owner).or(() -> platformType(owner));
+        return libraries.node(owner);
+    }
+
+    String accessorName(String owner, String name, String descriptor, int flags) {
+        require(definition(owner).isPresent());
+        var declarations = node(owner).orElseThrow(IllegalArgumentException::new);
+        return DexNestAccessor.alias(owner, name, descriptor, flags, declarations.methods());
+    }
+
+    // 只接受有外围声明和成员注解的静态嵌套类, 不从二进制名称猜测局部类名称.
+    String constructorName(String owner) {
+        if (!owner.contains("$")) {
+            return owner.substring(owner.lastIndexOf('/') + 1);
+        }
+        var name = definition(owner).flatMap(def -> def.memberClassName(owner))
+                .orElseThrow(IllegalArgumentException::new);
+        require(!Modifier.isInterface(node(owner).orElseThrow(IllegalArgumentException::new).flags()));
+        require(definition(owner.substring(0, owner.lastIndexOf('$'))).isPresent());
+        return name.substring(name.lastIndexOf('.') + 1);
     }
 
     // 泛型实参可能仅存在于注解中, 不能用方法本身的可见性代替它的可见性.
@@ -249,7 +272,15 @@ final class DexWorkspace {
             require(DexTypes.validType(descriptor));
             int dims = descriptor.lastIndexOf('[') + 1;
             String name = descriptor.substring(dims + 1, descriptor.length() - 1);
-            if (libraries.contains(name) && definition(name).isEmpty()) {
+            var local = definition(name);
+            if (local.isPresent()) {
+                String member = local.get().memberClassName(name).orElseThrow(IllegalArgumentException::new);
+                String outer = name.substring(0, name.lastIndexOf('$'));
+                require(!libraries.contains(name) && !libraries.contains(outer) && definition(outer).isPresent());
+                require(Modifier.isPublic(node(outer).orElseThrow(IllegalArgumentException::new).flags()));
+                return member + "[]".repeat(dims);
+            }
+            if (libraries.contains(name)) {
                 return libraries.sourceName(name).orElseThrow(IllegalArgumentException::new) + "[]".repeat(dims);
             }
         }
@@ -260,7 +291,7 @@ final class DexWorkspace {
     void verifyExternal(DexCode code, String caller, Set<Integer> addresses) {
         boolean calls = libraries != DexClassPath.empty() && !code.methods().isEmpty();
         boolean qualifier = linked && !code.fields().isEmpty();
-        if (!calls && !qualifier) {
+        if (code.methods().isEmpty() && !qualifier) {
             return;
         }
         short[] words = code.units();
@@ -270,7 +301,7 @@ final class DexWorkspace {
                 verifyStaticQualifier(new DexHierarchy(this::staticNode), caller, caller);
                 qualifier = false;
             }
-            if (calls && DexInvokeDecoder.width(op) == 3) {
+            if (DexInvokeDecoder.isSuper(op) || calls && DexInvokeDecoder.width(op) == 3) {
                 var target = code.methods().get(Short.toUnsignedInt(words[pc + 1]));
                 require(target != null);
                 verifyExternalCall(code, caller, target, op, pc);
@@ -280,6 +311,13 @@ final class DexWorkspace {
 
     // 外部方法的实际声明可能在父类中. 检查分派种类和可见性后再使用声明的异常表.
     private void verifyExternalCall(DexCode code, String caller, DexCode.Method target, int op, int pc) {
+        if (DexInvokeDecoder.isSuper(op)) {
+            require(!Modifier.isStatic(code.accessFlags()));
+            for (String thrown : superExceptions(target, caller)) {
+                require(handled(code, pc, thrown));
+            }
+            return;
+        }
         String owner = target.owner();
         if (target.accessFlags() != -1 || !libraries.contains(owner) || definition(owner).isPresent()) {
             return;
@@ -440,6 +478,28 @@ final class DexWorkspace {
         var method = hierarchy.method(target.owner(), target.name(), target.descriptor(), caller, stat)
                 .orElseThrow(IllegalArgumentException::new);
         require((method.accessFlags() & (AccessFlags.ACC_SYNTHETIC | AccessFlags.ACC_BRIDGE)) == 0);
+    }
+
+    // 接收者的 this 身份由解码器证明. 此处仅验证 super 的直接父边和实际实现.
+    void verifySuperCall(DexCode.Method target, String caller) {
+        superExceptions(target, caller);
+    }
+
+    // 发布阶段必须沿用同一分派结果, 不能读取符号所有者上不存在的异常表.
+    private List<String> superExceptions(DexCode.Method target, String caller) {
+        require(definition(caller).isPresent());
+        var method = new DexHierarchy(this::declaredNode).superMethod(target, caller)
+                .orElseThrow(IllegalArgumentException::new);
+        String owner = method.owner();
+        String key = method.name() + method.descriptor();
+        var def = definition(owner);
+        if (def.isPresent()) {
+            var body = def.get().read(owner, key).orElseThrow(IllegalArgumentException::new);
+            require(body.accessFlags() == method.accessFlags() && body.signature().isEmpty());
+            return body.exceptions();
+        }
+        require(libraries.contains(owner));
+        return libraries.exceptions(owner, key);
     }
 
     // 超类不是 Object 时必须有实际声明. 只接受公开无参构造, 不推断隐式外部对象或受检异常.

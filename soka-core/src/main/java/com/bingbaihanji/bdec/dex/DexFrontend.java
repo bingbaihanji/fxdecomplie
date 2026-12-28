@@ -143,10 +143,18 @@ public final class DexFrontend {
         int split = key.indexOf('(');
         String name = key.substring(0, split);
         int flags = code.accessFlags();
+        if (code.inputs() > 255) {
+            return Optional.empty();
+        }
+        if (DexNestAccessor.matches(name)) {
+            String descriptor = key.substring(split);
+            String alias = workspace.accessorName(owner, name, descriptor, flags);
+            return DexTypedMethod.emit(code, owner, alias, descriptor, workspace, progress);
+        }
         int supported = AccessFlags.ACC_PUBLIC | AccessFlags.ACC_PROTECTED | AccessFlags.ACC_PRIVATE
                 | AccessFlags.ACC_STATIC | AccessFlags.ACC_FINAL;
         boolean initializer = name.equals("<init>") || name.equals("<clinit>");
-        if ((!initializer && (flags & ~supported) != 0) || Integer.bitCount(flags & 7) > 1 || code.inputs() > 255) {
+        if ((!initializer && (flags & ~supported) != 0) || Integer.bitCount(flags & 7) > 1) {
             return Optional.empty();
         }
         String descriptor = key.substring(split);
@@ -155,14 +163,16 @@ public final class DexFrontend {
         }
         progress.stage = Reason.INTEGER_FLOW;
         var original = renderInteger(code, owner, key, name, flags, split);
-        if (original.isPresent() || code.types().isEmpty() && code.fieldRefs().isEmpty() && code.fields().isEmpty()) {
+        if (original.isPresent() || code.types().isEmpty() && code.fieldRefs().isEmpty() && code.fields().isEmpty()
+                && code.methods().isEmpty()) {
             return original;
         }
         // 保留既有整数路径. 只按指令边界识别需要类型化求值的静态访问, 类型检查或数组构造.
         short[] words = code.units();
         for (var node : DexExceptionGraph.read(code).nodes()) {
             int op = words[node.pc()] & 255;
-            if (op == 0x1f || op == 0x20 || DexFilledArray.supports(op) || op >= 0x60 && op <= 0x6d) {
+            if (op == 0x1f || op == 0x20 || DexFilledArray.supports(op) || op >= 0x60 && op <= 0x6d
+                    || DexInvokeDecoder.isSuper(op) || op == 0x6e || op == 0x74) {
                 return DexTypedMethod.emit(code, owner, name, descriptor, workspace, progress);
             }
         }

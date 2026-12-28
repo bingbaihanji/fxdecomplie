@@ -10,6 +10,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -58,7 +59,7 @@ final class DexCodeReader {
         }
         int split = key.indexOf('(');
         if (split <= 0 || !DexTypes.validOwner(owner) || !DexTypes.validName(key.substring(0, split))
-                && !key.startsWith("<init>(") && !key.equals("<clinit>()V")) {
+                && !DexNestAccessor.matches(key.substring(0, split)) && !key.startsWith("<init>(") && !key.equals("<clinit>()V")) {
             return Optional.empty();
         }
         try {
@@ -125,11 +126,20 @@ final class DexCodeReader {
         Optional<DexCode> read(String owner, String key, DexDiagnostic.Progress progress) {
             int split = key.indexOf('(');
             if (split <= 0 || !ascii(owner) || !ascii(key) || !DexTypes.validName(key.substring(0, split))
-                    && !key.startsWith("<init>(") && !key.equals("<clinit>()V")) {
+                    && !DexNestAccessor.matches(key.substring(0, split)) && !key.startsWith("<init>(") && !key.equals("<clinit>()V")) {
                 progress.stage = DexDiagnostic.Reason.METHOD_NAME;
                 return Optional.empty();
             }
             return reader.findMethod(entry, key.substring(0, split), MethodTypeDesc.ofDescriptor(key.substring(split)), progress);
+        }
+
+        // 只证明当前成员类的名称. 外围类的唯一定义和可见性由工作区核对.
+        Optional<String> memberClassName(String owner) {
+            try {
+                return reader.memberClassName(entry, owner);
+            } catch (IllegalArgumentException | IndexOutOfBoundsException | BufferUnderflowException invalid) {
+                return Optional.empty();
+            }
         }
 
         // 只核验原始 class_def, 不把来源字符串或 synthetic 位单独当作 D8 空标记类的证明.
@@ -219,6 +229,64 @@ final class DexCodeReader {
         }
         var node = new DexHierarchy.Node(flags, parent, List.copyOf(interfaces), calls, members);
         return new Metadata(node, single, List.copyOf(methodIds));
+    }
+
+    // 只在当前 class_def 的类注解集合中取证, 不从字段或方法注解补全缺失项.
+    private Optional<String> memberClassName(int entry, String owner) {
+        if (!classOwner(dex.getInt(entry)).equals(owner)) {
+            return Optional.empty();
+        }
+        int directory = dex.getInt(entry + 20);
+        if (directory == 0) {
+            return Optional.empty();
+        }
+        checkData(directory, 16);
+        require(directory % 4 == 0);
+        int set = dex.getInt(directory);
+        if (set == 0) {
+            return Optional.empty();
+        }
+        checkData(set, 4);
+        int size = dex.getInt(set);
+        require(set % 4 == 0 && size >= 2 && size <= 256);
+        checkData(set + 4, size * 4);
+        int previous = -1;
+        String enclosing = null;
+        DexMemberClass inner = null;
+        for (int i = 0; i < size; i++) {
+            int offset = dex.getInt(set + 4 + i * 4);
+            checkData(offset, 3);
+            var cursor = dex.duplicate().position(offset);
+            int visibility = Byte.toUnsignedInt(cursor.get());
+            int type = uleb(cursor);
+            require(visibility <= 2 && type > previous);
+            previous = type;
+            switch (classOwner(type)) {
+                case "dalvik/annotation/EnclosingMethod" -> { return Optional.empty(); }
+                case "dalvik/annotation/EnclosingClass" -> {
+                    require(enclosing == null && visibility == 2 && uleb(cursor) == 1);
+                    var value = memberElement(cursor, "value", "Ljava/lang/Class;");
+                    require(value.text().startsWith("L"));
+                    enclosing = value.text().substring(1, value.text().length() - 1);
+                }
+                case "dalvik/annotation/InnerClass" -> {
+                    require(inner == null && visibility == 2 && uleb(cursor) == 2);
+                    var flags = memberElement(cursor, "accessFlags", "I");
+                    var name = memberElement(cursor, "name", "Ljava/lang/String;");
+                    inner = new DexMemberClass((int) flags.bits(), name.text());
+                }
+            }
+        }
+        return inner == null || enclosing == null ? Optional.empty()
+                : inner.sourceName(owner, dex.getInt(entry + 4), enclosing);
+    }
+
+    // encoded_annotation 的元素按名称索引排序, 不接受匿名类的 VALUE_NULL 或同宽异型值.
+    private DexEncodedValue memberElement(ByteBuffer cursor, String key, String descriptor) {
+        require(stringMatches(uleb(cursor), key));
+        var value = DexEncodedValue.read(cursor, this::stringLiteral, this::typeText);
+        require(descriptor.equals(value.valueType()));
+        return value;
     }
 
     // 只读取类注解集合. D8 可省略目录或写入空集合, 两者都不代表声明了类型变量.
@@ -839,7 +907,7 @@ final class DexCodeReader {
         var calls = new HashMap<Integer, Integer>();
         for (int pc = 0; pc < units.length;) {
             int op = units[pc] & 0xff;
-            int invokeWidth = DexInvokeDecoder.width(op);
+            int invokeWidth = DexInvokeDecoder.typedWidth(op);
             int width = invokeWidth != 0 ? invokeWidth : nonInvokeWidth(units[pc]);
             if (width == 0 || width > units.length - pc) {
                 break;
@@ -878,6 +946,7 @@ final class DexCodeReader {
             pc += width;
         }
         var references = new HashMap<Integer, DexCode.Method>();
+        HashSet<Long> declaredSignatures = null;
         for (var call : calls.entrySet()) {
             int id = call.getKey();
             int kind = call.getValue();
@@ -904,6 +973,15 @@ final class DexCodeReader {
                     boolean isInterface = (dex.getInt(classEntry + 4) & AccessFlags.ACC_INTERFACE) != 0;
                     if (constructor) {
                         require(!isInterface && DexConstructorPairs.validFlags(flags));
+                    } else if (flags == -1 && kind == 0x6e && !isInterface) {
+                        // 仅本类 virtual 允许延后解析继承声明. 重复 method_id 不能绕过已有声明的分派检查.
+                        if (declaredSignatures == null) {
+                            declaredSignatures = new HashSet<>(declarations.size());
+                            for (int declared : declarations.keySet()) {
+                                declaredSignatures.add(methodSignatureId(methods.at(declared)));
+                            }
+                        }
+                        require(!declaredSignatures.contains(methodSignatureId(entry)));
                     } else {
                         require(validMethodFlags(flags) && kind == dispatch(flags, isInterface));
                     }
@@ -920,6 +998,11 @@ final class DexCodeReader {
             }
         }
         return references;
+    }
+
+    // 同一声明类中用 name_idx 和 proto_idx 区分重载, 不重复解析字符串和参数表.
+    private long methodSignatureId(int entry) {
+        return (long) dex.getInt(entry + 4) << 16 | dex.getChar(entry + 2);
     }
 
     // 仅跨过已知宽度的非调用指令. 只有全零才是 nop, 遇到载荷或未知指令停止扫描.
