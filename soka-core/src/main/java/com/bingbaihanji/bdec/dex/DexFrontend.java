@@ -110,6 +110,10 @@ public final class DexFrontend {
             if (code.isEmpty()) {
                 return progress.finish(Optional.empty());
             }
+            if (DexCallbackReplay.needsBindings(owner, code.get())) {
+                progress.stage = Reason.CAPTURE_SCOPE;
+                return progress.finish(DexCallbackReplay.preview(workspace, owner, key));
+            }
             var result = decodeMethod(code.get(), owner, key, workspace, progress);
             if (result.isEmpty()) {
                 // 只在真实入口已读取且未发布时分类. 命中访问器别名的成功预览保持不变.

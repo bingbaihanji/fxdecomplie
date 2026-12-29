@@ -25,7 +25,7 @@ final class DexConstructorPairs {
     /** 分配和初始化均使用代码单元地址, owner 为分配类型的内部名. */
     record Pair(int allocation, int init, int register, String owner) {}
 
-    // 仅定位可能的父构造调用. 首条外围对象保存的字段和槽身份须由发射层另行证明.
+    // 仅定位 this 或 super. 静态调用必须紧跟结果, 完整原型和求值顺序由发射层证明.
     static int firstCall(short[] words) {
         int pc = words.length > 0 && (words[0] & 255) == 0x5b ? 2 : 0;
         while (pc < words.length) {
@@ -34,11 +34,27 @@ final class DexConstructorPairs {
                 pc += (op - 1) % 3 + 1;
             } else if (op >= 0x12 && op <= 0x19) {
                 pc += op >= 0x16 ? DexWideDecoder.width(op) : DexIntDecoder.width(op);
+            } else if (op >= 0x60 && op <= 0x66) {
+                pc += 2;
+            } else if ((op == 0x71 || op == 0x77) && pc <= words.length - 4) {
+                int result = words[pc + 3] & 255;
+                if (result < 0x0a || result > 0x0c) {
+                    return -1;
+                }
+                pc += 4;
             } else {
                 return (op == 0x70 || op == 0x76) && pc <= words.length - 3 ? pc : -1;
             }
         }
         return -1;
+    }
+
+    // 35c 未使用的寄存器位必须清零, 不能在原型之外隐藏额外输入.
+    static void checkPadding(short[] words, int pc) {
+        if ((words[pc] & 255) < 0x74) {
+            int packed = Short.toUnsignedInt(words[pc + 2]) | (words[pc] & 0xf00) << 8;
+            require((packed >>> ((Short.toUnsignedInt(words[pc]) >>> 12) * 4)) == 0);
+        }
     }
 
     /** 顺序检查所有指令, 包括不可达的分配和孤立的构造调用. */

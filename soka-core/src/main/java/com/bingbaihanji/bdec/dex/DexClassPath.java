@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
+import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_ABSTRACT;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_INTERFACE;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_PRIVATE;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_PROTECTED;
@@ -117,6 +118,13 @@ public final class DexClassPath {
     List<String> exceptions(String owner, String key) {
         var declaration = lookup(owner);
         return declaration == null ? List.of() : declaration.exceptions.getOrDefault(key, List.of());
+    }
+
+    // 用于直接实现平台成员接口. 还需通过 sourceName 核对外围表中同一条声明.
+    boolean publicMemberInterface(String owner) {
+        var declaration = lookup(owner);
+        var inner = declaration == null ? null : declaration.members.get(owner);
+        return inner != null && inner.flags == (ACC_PUBLIC | ACC_STATIC | ACC_INTERFACE | ACC_ABSTRACT);
     }
 
     // 沿公开成员链逐级核对 InnerClasses, 不对二进制名做全局替换.

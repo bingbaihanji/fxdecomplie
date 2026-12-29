@@ -14,7 +14,9 @@ public record DexDiagnostic(Optional<DexFrontend.Preview> preview, Reason reason
         // 无独立源码声明的入口单独计数, 不将它们计入已发布的普通方法.
         ANONYMOUS_CONSTRUCTOR, SYNTHETIC,
         // 区分确定赋值未通过和普通指令发射失败, 单列前向合流的最后一次结构化尝试.
-        FINAL_ASSIGNMENT, FORWARD_REGION
+        FINAL_ASSIGNMENT, FORWARD_REGION,
+        // 单独请求匿名回调时, 无法证明创建点或完整外围绑定.
+        CAPTURE_SCOPE
     }
 
     public DexDiagnostic {

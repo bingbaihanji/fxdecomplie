@@ -137,6 +137,18 @@ final class DexNestAccessor {
         }
     }
 
+    // 带访问器的派生类只接受能由平台成员声明完整核验的直接契约. 别名冲突由接口合并阶段核对.
+    static boolean validHost(String parent, DexClassHeader header, List<String> contracts) {
+        if (!header.signature().isEmpty()) {
+            return false;
+        }
+        if (DexAndroidParent.supports(parent)) {
+            return contracts.stream().allMatch(c -> c.startsWith("android/") && c.contains("$"));
+        }
+        return contracts.isEmpty() && (parent.equals("java/lang/Object")
+                || header.member() != null && parent.equals(header.member().enclosing()));
+    }
+
     // 部分 D8 版本额外标记桥接位. 不能借此接纳普通静态方法或其他合成声明.
     static boolean validFlags(int flags) {
         return (flags & ~AccessFlags.ACC_BRIDGE) == (AccessFlags.ACC_STATIC | AccessFlags.ACC_SYNTHETIC);

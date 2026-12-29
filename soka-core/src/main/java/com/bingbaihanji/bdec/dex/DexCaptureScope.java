@@ -10,6 +10,7 @@ import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 每个匿名方法独享捕获作用域. 绑定不可变, 外围实例的验证结果只在当前方法内复用. */
 final class DexCaptureScope {
+    static final int MAX_DEPTH = 8;
     private final DexWorkspace workspace;
     private final Map<DexCode.FieldRef, String> captures = new HashMap<>();
     // 每个匿名方法独立持有其创建点的只读绑定, 不污染其他方法的解析缓存.
@@ -35,7 +36,7 @@ final class DexCaptureScope {
     // 嵌套回调可以沿用已核准的上层绑定, 但不能重绑已有字段.
     DexCaptureScope(DexWorkspace workspace, DexCaptureScope parent, Map<DexCode.FieldRef, Binding> bindings) {
         this.workspace = workspace;
-        require(parent.callbackDepth < 8 && parent.bound.size() + bindings.size() <= 64);
+        require(parent.callbackDepth < MAX_DEPTH && parent.bound.size() + bindings.size() <= 64);
         callbackDepth = parent.callbackDepth + 1;
         var scope = new HashMap<>(parent.bound);
         bindings.forEach((field, value) -> require(scope.putIfAbsent(field, value) == null));

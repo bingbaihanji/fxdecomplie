@@ -282,8 +282,9 @@ final class DexTypedMethod {
         }
     }
 
-    // 构造调用前只传播无副作用的常量和复制. this 可以复制到连续参数区, 但不能作为实参逸出.
+    // 构造前只传播常量和复制, 可观察的静态操作必须完整嵌入实参.
     private int constructorCall(boolean capturesOuter) {
+        var arguments = new DexConstructorArguments(code, owner, workspace, ssa, slots);
         int pc = 0;
         if (capturesOuter) {
             // 隐式外围赋值归属构造器声明. 被隐藏的形参不进入槽表, 后续不能误用.
@@ -295,6 +296,10 @@ final class DexTypedMethod {
             int op = words[pc] & 255;
             if (op == 0x70 || op == 0x76) {
                 break;
+            }
+            if (op >= 0x60 && op <= 0x66 || op == 0x71 || op == 0x77) {
+                pc += arguments.read(words, pc);
+                continue;
             }
             lines.put(pc, line);
             structural.add(pc);
@@ -308,10 +313,7 @@ final class DexTypedMethod {
         require(pc <= words.length - 4);
         var call = ssa.call(pc);
         require(slots.read(call.receiver(), "L" + owner + ";").equals("this"));
-        if ((words[pc] & 255) == 0x70) {
-            int packed = Short.toUnsignedInt(words[pc + 2]) | (words[pc] & 0xf00) << 8;
-            require((packed >>> ((Short.toUnsignedInt(words[pc]) >>> 12) * 4)) == 0);
-        }
+        DexConstructorPairs.checkPadding(words, pc);
         boolean delegates = call.method().owner().equals(owner);
         if (delegates) {
             require(!capturesOuter);
@@ -319,13 +321,9 @@ final class DexTypedMethod {
         } else {
             workspace.verifySuperConstructor(call.method(), owner, code, pc);
         }
-        var args = new ArrayList<String>();
-        for (var arg : call.arguments()) {
-            require(!slots.read(arg.slot(), slots.descriptor(arg.slot())).equals("this"));
-            args.add(workspace.argument(slots, arg.slot(), arg.type()));
-        }
+        String args = arguments.finish(pc, call, lines, line);
         lines.put(pc, line);
-        statement((delegates ? "this(" : "super(") + String.join(", ", args) + ")");
+        statement((delegates ? "this(" : "super(") + args + ")");
         if (delegates) {
             // 只在委托正常返回后传播初始化事实. 不复制目标写入, 后续重复写仍由 field 拒绝.
             for (var field : code.fields().values()) {
@@ -471,11 +469,22 @@ final class DexTypedMethod {
                 bind(pc, slot, contract, action.expression());
             }
         } else {
-            if (!plan.bridge()) {
-                workspace.verifyConstructor(method, owner);
-            }
             String descriptor = "L" + target + ";";
-            bind(pc, slot, descriptor, "new " + workspace.type(descriptor, owner) + "(" + plan.joined() + ")");
+            var inner = workspace.innerMember(target);
+            if (inner.isPresent()) {
+                // 不能将同型参数或已覆盖的输入槽误写成隐式外围 this.
+                require(plan.bridge() && args.size() == 1 && args.getFirst().equals("this"));
+                var outer = call.arguments().getFirst();
+                int self = code.registers() - code.inputs();
+                require(outer.type().equals("L" + owner + ";")
+                        && ssa.joins().origins(invoke, outer.slot()).equals(Set.of(-1 - self)));
+                bind(pc, slot, descriptor, "new " + inner.get().simpleName() + "()");
+            } else {
+                if (!plan.bridge()) {
+                    workspace.verifyConstructor(method, owner);
+                }
+                bind(pc, slot, descriptor, "new " + workspace.type(descriptor, owner) + "(" + plan.joined() + ")");
+            }
         }
         return invoke + 3 - pc;
     }

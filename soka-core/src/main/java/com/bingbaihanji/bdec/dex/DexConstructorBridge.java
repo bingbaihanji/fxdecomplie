@@ -32,6 +32,32 @@ final class DexConstructorBridge {
         return descriptor.substring(1, descriptor.length() - 1);
     }
 
+    // 实际桥必须只转发外围实例. 私有构造器可以有自己的初始化动作, 必须整体通过构造发射校验.
+    static void verifyThread(DexWorkspace workspace, DexCode.Method target, String caller) {
+        String owner = target.owner();
+        var def = workspace.definition(owner).orElseThrow(IllegalArgumentException::new);
+        var delegate = workspace.bridgeDelegate(def, target);
+        String outer = "L" + caller + ";";
+        require(delegate.descriptor().equals("(" + outer + ")V"));
+        var constructors = workspace.node(owner).orElseThrow(IllegalArgumentException::new).methods().stream()
+                .filter(method -> method.name().equals("<init>")).toList();
+        int synthetic = DexMemberFlags.ACC_CONSTRUCTOR | AccessFlags.ACC_SYNTHETIC;
+        require(constructors.size() == 2 && constructors.contains(delegate)
+                && constructors.contains(new DexCode.Method(owner, "<init>", target.descriptor(), synthetic)));
+        String key = "<init>" + delegate.descriptor();
+        var init = def.read(owner, key).orElseThrow(IllegalArgumentException::new);
+        require(init.accessFlags() == delegate.accessFlags() && init.inputs() == 2 && init.signature().isEmpty()
+                && init.handlers().isEmpty() && init.exceptions().isEmpty());
+        workspace.verifyOuterCapture(owner, init, outer);
+        // 必须调用 Thread 的无参构造器, 后续字段初始化仍保留在私有构造器内.
+        var words = init.units();
+        require((words[2] & 255) == 0x70 || (words[2] & 255) == 0x76);
+        var parent = DexTypedCall.read(init, words, 2);
+        require(parent.method().equals(new DexCode.Method("java/lang/Thread", "<init>", "()V", -1))
+                && parent.receiver() == init.registers() - init.inputs());
+        require(DexFrontend.decodeMethod(init, owner, key, workspace).isPresent());
+    }
+
     // 直接调用与区间调用都要逐字校验, 不能只按参数个数推测委托.
     static DexCode.Method delegate(DexCode bridge, DexCode.Method target) {
         require(target.name().equals("<init>") && hasMarker(target.descriptor()) && target.accessFlags() == -1);
@@ -44,6 +70,7 @@ final class DexConstructorBridge {
         require(last >= 0 && proto.parameterType(last).descriptorString().startsWith("L"));
         String descriptor = proto.dropParameterTypes(last, last + 1).descriptorString();
         var call = DexTypedCall.read(bridge, words, 0);
+        DexConstructorPairs.checkPadding(words, 0);
         var method = call.method();
         require(method.owner().equals(target.owner()) && method.name().equals("<init>")
                 && method.descriptor().equals(descriptor)

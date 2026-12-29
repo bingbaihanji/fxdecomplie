@@ -1,5 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
+import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
+
 import java.lang.reflect.Modifier;
 import java.util.HashMap;
 import java.util.List;
@@ -16,7 +18,7 @@ final class DexDefinitionIndex {
     private final boolean indexed;
     private final Map<String, Optional<DexCodeReader.Definition>> definitions = new HashMap<>();
     private final Map<String, DexCodeReader.Metadata> metadata = new HashMap<>();
-    // 普通声明按两份额度计费, 仍然至多保留 32 份完整成员表. 小接口不与大型类等价计费.
+    // 普通声明按两份额度计费, 仍然至多保留 32 份完整成员表. 紧凑接口和小型回调各占一份.
     private int metadataBudget = 64;
 
     // 匿名方法只继承输入源, 不共享父方法的解析状态和额度.
@@ -74,7 +76,7 @@ final class DexDefinitionIndex {
             require(metadataBudget > 0);
             var def = definition(name).orElseThrow(IllegalArgumentException::new);
             var result = def.reader().metadata(def.entry());
-            int cost = compactInterface(result.node()) ? 1 : 2;
+            int cost = compactInterface(result.node()) || compactCallback(result.node()) ? 1 : 2;
             require(metadataBudget >= cost);
             metadataBudget -= cost;
             return result;
@@ -92,6 +94,31 @@ final class DexDefinitionIndex {
             length += method.name().length() + method.descriptor().length();
         }
         return length <= 4096;
+    }
+
+    // 无状态或少量捕获的单方法回调按实际成员表大小计费. 此处不代替创建点和捕获语义校验.
+    static boolean compactCallback(DexHierarchy.Node node) {
+        if ((node.flags() & ~Modifier.FINAL) != 0 || !"java/lang/Object".equals(node.parent())
+                || node.interfaces().size() != 1 || node.fields().size() > 4 || node.methods().size() != 2) {
+            return false;
+        }
+        int size = node.interfaces().getFirst().length();
+        for (var field : node.fields()) {
+            if (field.flags() != (Modifier.FINAL | AccessFlags.ACC_SYNTHETIC)) {
+                return false;
+            }
+            size += field.name().length() + field.descriptor().length();
+        }
+        int constructors = 0;
+        for (var method : node.methods()) {
+            if (method.name().equals("<init>")) {
+                constructors++;
+            } else if (method.accessFlags() != Modifier.PUBLIC) {
+                return false;
+            }
+            size += method.name().length() + method.descriptor().length();
+        }
+        return constructors == 1 && size <= 4096;
     }
 
     // 标记名不是合法的 Java 类型名, 必须独立核验空类结构, 不加入普通定义表.

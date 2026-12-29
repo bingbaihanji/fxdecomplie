@@ -99,7 +99,11 @@ final class DexExternalCalls {
         var method = resolved.get();
         var def = visibility.definition(method.owner()).orElseThrow(IllegalArgumentException::new);
         var metadata = visibility.localTypes.metadata(method.owner());
-        return def.reader().methodAnnotations(def.entry(), metadata, method).exceptions().equals(List.of(exception));
+        var declared = def.reader().methodAnnotations(def.entry(), metadata, method).exceptions();
+        // 同时声明的非受检异常可直接传播, 不能因此漏掉另一个需要处理的受检异常.
+        return declared.contains(exception) && declared.stream().allMatch(t -> t.equals(exception)
+                || visibility.hierarchy.assignable("L" + t + ";", "Ljava/lang/RuntimeException;")
+                || visibility.hierarchy.assignable("L" + t + ";", "Ljava/lang/Error;"));
     }
 
     // 使用解析后的声明而非符号引用的类名. 同一方法在不同地址的受保护范围可能不同.
@@ -193,6 +197,7 @@ final class DexExternalCalls {
             require(body.accessFlags() == flags && body.signature().isEmpty());
             exceptions = body.exceptions();
         } else {
+            require(!visibility.libraries.genericMethod(parent, key));
             exceptions = visibility.libraries.exceptions(parent, key);
         }
         for (String thrown : exceptions) {

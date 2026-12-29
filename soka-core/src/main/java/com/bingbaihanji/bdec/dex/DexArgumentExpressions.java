@@ -9,7 +9,7 @@ import java.util.function.IntUnaryOperator;
 
 import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
-/** 分配后求值的单槽数值实参. 按原型消费临时值, 逐项证明 Java 求值次序与指令次序相同. */
+/** 分配后求值的单槽实参. 按原型消费临时值, 逐项证明 Java 求值次序与指令次序相同. */
 final class DexArgumentExpressions {
     private final DexCode code;
     private final short[] words;
@@ -49,6 +49,9 @@ final class DexArgumentExpressions {
 
     // 不跨越保护区边界, 不接受异常出口可见的中间值. 限制单次折叠规模以约束嵌套字符串的开销.
     int read(int start, int pc, int end, IntUnaryOperator constant) {
+        if (pc < end && (words[pc] & 255) == 0x62) {
+            pc = references(pc, end);
+        }
         while (pc < end) {
             require(pc - start <= 128);
             int word = Short.toUnsignedInt(words[pc]);
@@ -143,8 +146,34 @@ final class DexArgumentExpressions {
         bind(pc, word >>> 8 & 15, field.descriptor(), target + "." + field.name(), new Trace());
     }
 
+    // 只允许一条静态引用和可选的消息字面量, 不与数值链或工厂调用混合.
+    private int references(int pc, int end) {
+        var access = ssa.staticAccess(pc);
+        require(access != null && !access.store() && !access.local() && access.field().isFinal()
+                && !access.field().isVolatile() && access.field().sourceType().isEmpty());
+        reference(pc, access.slot(), access.field().descriptor(), access.qualifier() + "." + access.field().name());
+        pc += 2;
+        if (pc + 2 <= end && (words[pc] & 255) == 0x1a) {
+            String literal = DexTypes.quote(code.strings().get(Short.toUnsignedInt(words[pc + 1])));
+            reference(pc, Short.toUnsignedInt(words[pc]) >>> 8, "Ljava/lang/String;", literal);
+            pc += 2;
+        }
+        require(pc + 3 <= end && ((words[pc] & 255) == 0x70 || (words[pc] & 255) == 0x76));
+        return pc;
+    }
+
+    // 静态引用读取可能触发类初始化. 与字符串一起按真实先后顺序各消费一次.
+    private void reference(int pc, int dest, String type, String expression) {
+        require(type.startsWith("L"));
+        record(pc, dest, type, expression, new Trace());
+    }
+
     private void bind(int pc, int dest, String type, String expression, Trace trace) {
         require(type.equals("I") || type.equals("F"));
+        record(pc, dest, type, expression, trace);
+    }
+
+    private void record(int pc, int dest, String type, String expression, Trace trace) {
         writable(dest);
         trace.order.add(pc);
         trace.rows.addFirst(pc);
@@ -170,7 +199,7 @@ final class DexArgumentExpressions {
         }
         for (int pc : result.rows) {
             lines.put(pc, ++line);
-            if ((words[pc] & 255) != 0x52) {
+            if ((words[pc] & 255) == 0x6e || (words[pc] & 255) == 0x74) {
                 lines.put(pc + 3, line);
             }
         }

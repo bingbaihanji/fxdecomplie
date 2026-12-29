@@ -76,6 +76,22 @@ final class DexTypeVisibility {
         return localMemberName(owner, owner, true, capturesOuter);
     }
 
+    // 只有直接外围类能隐式提供 this. 双向核对成员目录和外围注解, Thread 必须来自实际类路径.
+    void verifyMemberThread(String owner, String caller, DexMemberClass member) {
+        require(!caller.contains("$") && caller.equals(member.enclosing()) && Modifier.isPrivate(member.accessFlags())
+                && !Modifier.isStatic(member.accessFlags())
+                && !libraries.contains(owner) && !libraries.contains(caller));
+        var outer = definition(caller).orElseThrow(IllegalArgumentException::new);
+        var inner = definition(owner).orElseThrow(IllegalArgumentException::new);
+        var type = declaredNode(owner).orElseThrow(IllegalArgumentException::new);
+        require(member.matches(owner, type.flags()) && outer.declaresMember(owner)
+                && outer.reader().classSignature(outer.entry()).isEmpty()
+                && inner.reader().classSignature(inner.entry()).isEmpty());
+        require("java/lang/Thread".equals(type.parent()) && type.interfaces().isEmpty()
+                && definition(type.parent()).isEmpty() && libraries.node(type.parent()).isPresent()
+                && !libraries.genericMethod(type.parent(), "<init>()V"));
+    }
+
     // 构造器只声明自身简单名. 私有成员只能在已核准的同一外围声明内引用.
     private String localMemberName(String owner, String caller, boolean constructor, boolean capturesOuter) {
         var names = new java.util.ArrayDeque<String>();

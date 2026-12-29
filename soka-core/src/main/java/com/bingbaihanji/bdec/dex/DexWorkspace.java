@@ -29,18 +29,32 @@ final class DexWorkspace {
     // 委托链证明和捕获作用域都限定在单次工作区请求内.
     private final Map<String, DexClassAnalysis> analyses = new HashMap<>();
     private final DexCaptureScope captures;
+    // 仅直接请求匿名方法时携带目标, 子方法不向上层泄漏其他预览或寄存器状态.
+    private final DexCallbackReplay replay;
 
     // SSA 和发射会多次查询同一分配. 仅记住当前工作区核准的唯一匿名声明, 不复用创建点或捕获绑定.
     private final Set<String> verifiedCallbacks = new HashSet<>();
 
     // 嵌套回调共享只读输入, 不共享方法级解析状态.
     DexWorkspace(DexWorkspace parent, Map<DexCode.FieldRef, DexCaptureScope.Binding> bindings) {
-        this(new DexDefinitionIndex(parent.localTypes), parent.libraries, parent.captures, bindings);
+        this(new DexDefinitionIndex(parent.localTypes), parent.libraries, parent.captures, bindings, parent.replay);
+    }
+
+    // 回放复用已经查重的根定义, 不在输入索引中重新选择外围类.
+    DexWorkspace(DexWorkspace root, DexCallbackReplay replay) {
+        this(root.localTypes, root.libraries, null, Map.of(), replay);
+    }
+
+    void recordCallback(String owner, String key, DexCode code, DexFrontend.Preview preview) {
+        if (replay != null) {
+            replay.record(owner, key, code, preview);
+        }
     }
 
     // 不论输入来自文件列表还是宿主索引, 所有核验均使用当前请求的声明来源.
     private DexWorkspace(DexDefinitionIndex localTypes, DexClassPath libraries, DexCaptureScope parent,
-                         Map<DexCode.FieldRef, DexCaptureScope.Binding> bindings) {
+                         Map<DexCode.FieldRef, DexCaptureScope.Binding> bindings, DexCallbackReplay replay) {
+        this.replay = replay;
         this.localTypes = localTypes;
         this.libraries = libraries;
         visibility = new DexTypeVisibility(localTypes, libraries);
@@ -76,7 +90,7 @@ final class DexWorkspace {
 
     // 文件列表只在本次解码期间持有.
     DexWorkspace(List<byte[]> files, DexClassPath libraries) {
-        this(new DexDefinitionIndex(files), libraries, null, Map.of());
+        this(new DexDefinitionIndex(files), libraries, null, Map.of(), null);
     }
 
     // 整类发布复用入口的唯一定义, 其余跨类依赖继续按需查重.
@@ -87,7 +101,7 @@ final class DexWorkspace {
 
     // 宿主有完整且无重复的工作区索引时仅加载命中条目, 仍由本库检查真实类定义.
     DexWorkspace(Function<String, Optional<byte[]>> index, DexClassPath libraries) {
-        this(new DexDefinitionIndex(index), libraries, null, Map.of());
+        this(new DexDefinitionIndex(index), libraries, null, Map.of(), null);
     }
 
     Optional<DexCodeReader.Definition> definition(String owner) {
@@ -415,8 +429,23 @@ final class DexWorkspace {
         calls.verifySuperConstructor(target, caller, code, pc);
     }
 
+    // 非静态成员仅开放已核准的线程构造桥, 不放宽静态成员的访问规则.
     void verifyBridge(DexCode.Method target, String caller, DexCode code, int pc) {
-        calls.verifyBridge(target, caller, code, pc);
+        var member = innerMember(target.owner());
+        if (member.isPresent()) {
+            require(member.get().enclosing().equals(caller) && !Modifier.isStatic(code.accessFlags())
+                    && code.signature().isEmpty() && !inCallback()
+                    && !libraryContains(DexConstructorBridge.marker(target)));
+            DexConstructorBridge.verifyThread(this, target, caller);
+        } else {
+            calls.verifyBridge(target, caller, code, pc);
+        }
+    }
+
+    // 只用真实的具名成员注解区分非静态创建, 不从二进制名称猜测外围实例.
+    Optional<DexMemberClass> innerMember(String owner) {
+        return owner.contains("$") ? definition(owner).flatMap(d -> d.memberClass(owner))
+                .filter(member -> !Modifier.isStatic(member.accessFlags())) : Optional.empty();
     }
 
     DexCode.Method bridgeDelegate(DexCodeReader.Definition def, DexCode.Method target) {
@@ -440,8 +469,10 @@ final class DexWorkspace {
         var member = definition(owner).flatMap(d -> d.memberClass(owner));
         if (member.isPresent()) {
             int flags = member.get().accessFlags();
-            require(Modifier.isStatic(flags)
-                    && (flags & (Modifier.ABSTRACT | Modifier.INTERFACE | AccessFlags.ACC_ENUM)) == 0);
+            require((flags & (Modifier.ABSTRACT | Modifier.INTERFACE | AccessFlags.ACC_ENUM)) == 0);
+            if (!Modifier.isStatic(flags)) {
+                visibility.verifyMemberThread(owner, caller, member.get());
+            }
             String descriptor = "L" + owner + ";";
             type(descriptor, caller);
             return descriptor;
@@ -495,6 +526,11 @@ final class DexWorkspace {
         var declaration = visibility.declaredNode(descriptor.substring(1, descriptor.length() - 1));
         int kind = DexCapturedAction.dispatch(descriptor, declaration, run);
         calls.verifyAction(run, owner, kind);
-        return DexCapturedAction.render(owner, init, run, id, descriptor, expression, kind);
+        String action = DexCapturedAction.render(owner, init, run, id, descriptor, expression, kind);
+        if (replay != null) {
+            var ref = new DexCode.FieldRef(owner, field.name(), descriptor);
+            replay.action(this, def, ref, expression);
+        }
+        return action;
     }
 }

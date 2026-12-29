@@ -9,7 +9,7 @@ import java.util.Map;
 
 /** 在单次请求内按类验证 this(...) 委托链, 只有完整解码的构造器才能提供实例 final 初始化证明. */
 final class DexConstructorDelegation {
-    // 只接受直接继承 Object 的普通顶级类.
+    // Object 无参构造器以外的终点必须经工作区证明实际父构造器.
     private static final String OBJECT = "java/lang/Object";
     // 所有跳转共用唯一定义的声明表和读取器.
     private final DexClassAnalysis analysis;
@@ -23,7 +23,8 @@ final class DexConstructorDelegation {
     // layout 已拒绝重复的擦除原型, 不接受需要额外绑定的成员类或泛型声明.
     DexConstructorDelegation(DexClassAnalysis analysis) {
         var layout = analysis.layout;
-        require(OBJECT.equals(layout.parent()) && !Modifier.isAbstract(layout.flags())
+        require((OBJECT.equals(layout.parent()) || DexAndroidParent.supports(layout.parent()))
+                && !Modifier.isAbstract(layout.flags())
                 && layout.header().member() == null && layout.header().signature().isEmpty());
         this.analysis = analysis;
         for (var method : layout.methods()) {
@@ -69,9 +70,10 @@ final class DexConstructorDelegation {
             int pc = DexConstructorPairs.firstCall(words);
             require(pc >= 0);
             target = body.methods().get(Short.toUnsignedInt(words[pc + 1]));
-            require(target != null);
-            if (OBJECT.equals(target.owner())) {
-                require("<init>".equals(target.name()) && "()V".equals(target.descriptor()));
+            require(target != null && "<init>".equals(target.name()));
+            if (analysis.layout.parent().equals(target.owner())) {
+                // 仅结束收集. 逆序预览仍须核准真实 super 的接收者, 直接父边, 原型和异常.
+                require(!OBJECT.equals(target.owner()) || "()V".equals(target.descriptor()));
                 break;
             }
             from = to;

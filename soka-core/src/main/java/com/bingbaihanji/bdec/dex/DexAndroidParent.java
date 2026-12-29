@@ -30,16 +30,18 @@ final class DexAndroidParent {
     static void verify(String owner, DexWorkspace workspace, DexClassLayout layout) {
         require(layout.header().signature().isEmpty() && !layout.header().capturesOuter()
                 && !Modifier.isAbstract(layout.flags()) && !workspace.libraryContains(owner));
-        require(!workspace.libraries().genericMethod(layout.parent(), "<init>()V"));
         var graph = new DexHierarchy(workspace::node).ancestry(layout.parent());
-        require(!graph.containsKey(owner) && graph.containsKey("java/lang/Object")
-                && !Modifier.isAbstract(graph.get(layout.parent()).flags()));
+        require(!graph.containsKey(owner) && graph.containsKey("java/lang/Object"));
+        // 抽象直接父类仅接受可逐项读取声明和方法注解的本地依赖.
+        require(!Modifier.isAbstract(graph.get(layout.parent()).flags())
+                || workspace.definition(layout.parent()).isPresent());
         var declared = new HashMap<String, DexClassLayout.Method>();
         var arities = new HashSet<String>();
         for (var method : layout.methods()) {
             String key = method.key();
             if (key.startsWith("<")) {
-                require(key.equals("<init>()V") && method.annotations().equals(DexAnnotationReader.Annotations.EMPTY));
+                require(key.startsWith("<init>(") && (method.flags() & SPECIAL) == 0
+                        && method.annotations().equals(DexAnnotationReader.Annotations.EMPTY));
                 continue;
             }
             String name = key.substring(0, key.indexOf('('));
@@ -54,20 +56,41 @@ final class DexAndroidParent {
             arities.add(name + "/" + method.proto().parameterCount());
             arities.add(name);
         }
+        if (graph.containsKey(DexComparableParent.CONTRACT)) {
+            require(!arities.contains("compareTo"));
+            DexComparableParent.verify(workspace, graph);
+        }
         var fields = new HashSet<String>();
         layout.fields().forEach(field -> fields.add(field.name()));
         var obligations = new HashSet<String>();
         for (var entry : graph.entrySet()) {
             String name = entry.getKey();
             var node = entry.getValue();
+            if (name.equals(DexComparableParent.CONTRACT)) {
+                continue;
+            }
             verifyNode(workspace, name, node);
-            require(node.fields().stream().noneMatch(field -> fields.contains(field.name())));
+            // 逐层检查同名声明, 近处的私有字段不能替更远的可见字段消除冲突.
+            for (var field : node.fields()) {
+                if (fields.contains(field.name())) {
+                    require(!Modifier.isInterface(node.flags()) && privateField(field.flags()));
+                }
+            }
             if (!Modifier.isInterface(node.flags())) {
                 require(!name.contains("$"));
             }
             verifyMethods(workspace, node, declared, arities, obligations);
         }
+        // 已对照所有同原型父声明核对可见性和返回值, 由具体子类直接兑现的义务不再向上查找.
+        declared.values().forEach(method -> obligations.remove(method.key()));
         verifyImplementations(graph, layout.parent(), obligations);
+    }
+
+    // 只有合法的普通私有字段不参与继承. 实际指令仍按符号所有者解析, 不授予父字段访问权.
+    private static boolean privateField(int flags) {
+        return (flags & DexMemberFlags.VISIBILITY) == Modifier.PRIVATE
+                && (flags & ~Modifier.fieldModifiers()) == 0
+                && !(Modifier.isFinal(flags) && Modifier.isVolatile(flags));
     }
 
     // 既不能以 APK 覆盖启动类路径, 也不能让回退的内置父边充当库声明.
@@ -79,14 +102,15 @@ final class DexAndroidParent {
         var local = workspace.definition(name);
         if (name.startsWith("androidx/")) {
             var def = local.orElseThrow(IllegalArgumentException::new);
-            require(!workspace.libraryContains(name) && def.reader().classSignature(def.entry()).isEmpty());
+            require(!workspace.libraryContains(name) && (def.reader().classSignature(def.entry()).isEmpty()
+                    || node.interfaces().contains(DexComparableParent.CONTRACT)));
         } else {
             require((name.startsWith("android/") || name.equals("java/lang/Object")) && local.isEmpty()
                     && workspace.libraries().plainType(name));
         }
     }
 
-    // 父链可能存在同名不同元数方法. 只允许精确覆盖, 不允许同元数重载或返回类型漂移.
+    // 父链可能存在同名不同元数方法. 只允许精确覆盖, 拒绝可能竞争的重载和返回类型漂移.
     private static void verifyMethods(DexWorkspace workspace, DexHierarchy.Node node,
                                       Map<String, DexClassLayout.Method> declared, Set<String> arities,
                                       Set<String> obligations) {
@@ -100,14 +124,20 @@ final class DexAndroidParent {
             int flags = method.accessFlags();
             require(!method.name().startsWith("access$") || !arities.contains(method.name()));
             if (Modifier.isAbstract(flags)) {
+                require(Modifier.isPublic(flags) || Modifier.isProtected(flags));
                 obligations.add(key);
             }
             String signature = key.substring(0, key.indexOf(')') + 1);
             var child = declared.get(signature);
             if (child == null) {
                 int count = MethodTypeDesc.ofDescriptor(method.descriptor()).parameterCount();
-                require(!arities.contains(method.name() + "/" + count)
-                        && ((flags & AccessFlags.ACC_VARARGS) == 0 || !arities.contains(method.name())));
+                require((flags & AccessFlags.ACC_VARARGS) == 0 || !arities.contains(method.name()));
+                if (arities.contains(method.name() + "/" + count)) {
+                    var proto = MethodTypeDesc.ofDescriptor(method.descriptor());
+                    require((flags & SPECIAL) == 0 && declared.entrySet().stream()
+                            .filter(e -> e.getKey().startsWith(method.name() + "("))
+                            .allMatch(e -> DexHierarchy.separateArguments(e.getValue().proto(), proto)));
+                }
                 continue;
             }
             require(child.key().equals(key) && (child.flags() & (SPECIAL | Modifier.STATIC)) == 0
@@ -125,7 +155,7 @@ final class DexAndroidParent {
         }
     }
 
-    // 直接父类已声明为具体类. 按最近的实际类声明核验抽象义务, 不用接口默认实现补洞.
+    // 按最近的实际类声明核验抽象义务, 不用接口默认实现补洞.
     private static void verifyImplementations(Map<String, DexHierarchy.Node> graph, String parent, Set<String> required) {
         for (String current = parent; current != null; current = graph.get(current).parent()) {
             for (var method : graph.get(current).methods()) {

@@ -112,6 +112,10 @@ final class DexTypedTry {
                 && !region.type().equals("java/lang/InterruptedException") && joinedRange(region)) {
             return joinedVoid(region, slots, 0);
         }
+        if (!multipleRanges() && DexTerminalTry.supports(words, handlers, nodes)) {
+            new DexTerminalTry(code, ssa, nodes, out).emit(slots, result);
+            return finish();
+        }
         out.append(0, region.start(), slots, false, 0);
         if (multipleRanges()) {
             return emitShared(slots, region);

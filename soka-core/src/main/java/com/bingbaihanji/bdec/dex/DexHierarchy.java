@@ -62,6 +62,19 @@ final class DexHierarchy {
         this.lookup = Objects.requireNonNull(lookup);
     }
 
+    // 实参已按目标原型定型. 引用和基本类型分属不同的严格调用集合, 不依赖装箱选择重载.
+    static boolean separateArguments(MethodTypeDesc target, MethodTypeDesc other) {
+        if (target.parameterCount() != other.parameterCount()) {
+            return true;
+        }
+        for (int i = 0; i < target.parameterCount(); i++) {
+            if (target.parameterType(i).isPrimitive() != other.parameterType(i).isPrimitive()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // 整类继承核验复用相同的环检测和图预算. 调用方还须确认每个节点都来自真实声明.
     Map<String, Node> ancestry(String parent) {
         var graph = new Graph();
@@ -376,12 +389,12 @@ final class DexHierarchy {
             return visibleType(owner, caller, nodes.get(owner).flags());
         }
 
-        // 先只遍历父类一侧的声明. 没有实参的源码类型时, 不猜测同元数重载或可变参数的选择.
+        // 先只遍历父类一侧的声明. 只排除不参与严格调用的重载, 不猜测数值提升或可变参数.
         private boolean validSuperPath(String owner, String caller, String name, String descriptor) {
             if (nodes.containsKey(caller) || (nodes.get(owner).flags() & ACC_INTERFACE) != 0) {
                 return false;
             }
-            int arity = MethodTypeDesc.ofDescriptor(descriptor).parameterCount();
+            var prototype = MethodTypeDesc.ofDescriptor(descriptor);
             int remaining = MAX_MEMBERS;
             for (var entry : nodes.entrySet()) {
                 Node type = entry.getValue();
@@ -400,7 +413,7 @@ final class DexHierarchy {
                     String other = method.descriptor();
                     if (!entry.getKey().equals(method.owner()) || other == null || other.length() > 4096
                             || !validPrototype(other) || (method.accessFlags() & ACC_VARARGS) != 0
-                            || MethodTypeDesc.ofDescriptor(other).parameterCount() == arity
+                            || !separateArguments(prototype, MethodTypeDesc.ofDescriptor(other))
                             && (!descriptor.equals(other) || (method.accessFlags() & (ACC_BRIDGE | ACC_SYNTHETIC)) != 0)) {
                         return false;
                     }

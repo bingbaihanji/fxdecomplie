@@ -3,7 +3,10 @@ package com.bingbaihanji.bdec.dex;
 import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
 
 import java.lang.reflect.Modifier;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
@@ -12,6 +15,9 @@ final class DexStaticQualifier {
     private final DexTypeVisibility visibility;
     // 不使用普通赋值的占位父边. DexHierarchy 只持有查找入口, 每次解析独立建图.
     private final DexHierarchy declarations = new DexHierarchy(this::staticNode);
+
+    // 仅在当前工作区复用已核准的本地静态块写入, 不缓存方法体.
+    private final Map<String, Set<DexCode.FieldRef>> initialized = new HashMap<>();
 
     // 限定名核验不使用缺失声明的推测父边.
     DexStaticQualifier(DexTypeVisibility visibility) {
@@ -75,7 +81,14 @@ final class DexStaticQualifier {
         require(type.isPresent() ? DexHierarchy.visibleType(owner, caller, type.get().flags())
                 : DexGenericSignature.publicPlatformType(owner));
         if (owner.contains("$") && visibility.definition(owner).isPresent()) {
-            require((type.orElseThrow(IllegalArgumentException::new).flags() & AccessFlags.ACC_ENUM) != 0);
+            // 普通成员值须有公开静态声明, 限定名各段沿用静态访问的遮蔽检查.
+            if ((type.orElseThrow(IllegalArgumentException::new).flags() & AccessFlags.ACC_ENUM) == 0) {
+                var member = visibility.definition(owner).flatMap(d -> d.memberClass(owner))
+                        .orElseThrow(IllegalArgumentException::new);
+                require(Modifier.isPublic(member.accessFlags()) && Modifier.isStatic(member.accessFlags()));
+                verifyMemberQualifier(owner, caller, member);
+                return;
+            }
             visibility.type(descriptor, caller);
         } else {
             require(!owner.contains("$") || visibility.libraries.sourceName(owner).isPresent());
@@ -101,8 +114,14 @@ final class DexStaticQualifier {
         }
         verifyStaticValueType(descriptor, caller);
         boolean isFinal = Modifier.isFinal(flags);
-        require(!isFinal || member.owner().equals(caller) || member.runtimeValue()
-                || descriptor.length() > 1 && !descriptor.equals("Ljava/lang/String;"));
+        if (isFinal && !member.owner().equals(caller) && !member.runtimeValue()
+                && (descriptor.length() == 1 || descriptor.equals("Ljava/lang/String;"))) {
+            // 只补充直接声明的本地基本类型字段. 未知平台声明和字符串仍须有原有的常量属性证据.
+            require(descriptor.length() == 1 && member.owner().equals(ref.owner()) && !ref.owner().contains("$"));
+            verifyQualifierScopes(ref.owner(), caller, DexTypes.sourceName(ref.owner()));
+            require(initialized.computeIfAbsent(ref.owner(), owner -> DexFieldInitializers.read(owner,
+                    visibility.definition(owner).orElseThrow(IllegalArgumentException::new))).contains(ref));
+        }
         return new DexCode.Field(member.name(), descriptor, isFinal, true, false, "", Modifier.isVolatile(flags));
     }
 

@@ -213,11 +213,19 @@ final class DexClassParent {
                 found = true;
                 continue;
             }
-            var code = layout.reader().apply(method);
+            // 派生声明也可用独立布局检查, 只有当前分析会话自己创建的声明才能复用方法缓存.
+            var analysis = workspace.analysis(owner);
+            var code = layout == analysis.layout ? analysis.body(method).code : layout.reader().apply(method);
             int pc = DexConstructorPairs.firstCall(code.units());
             require(pc >= 0);
             var target = code.methods().get(Short.toUnsignedInt(code.units()[pc + 1]));
-            require(target != null && layout.parent().equals(target.owner()));
+            require(target != null);
+            if (owner.equals(target.owner()) && DexAndroidParent.supports(layout.parent())) {
+                // 同类委托必须到达已验证的真实父构造器, 不用另一个无关构造器替代链终点.
+                require(workspace.analysis(owner).body(method).preview().isPresent());
+                continue;
+            }
+            require(layout.parent().equals(target.owner()));
             workspace.verifySuperConstructor(target, owner, code, pc);
             found = true;
         }

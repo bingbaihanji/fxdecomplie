@@ -88,8 +88,7 @@ final class DexClassContracts {
             return known.height();
         }
         require(active.add(contract));
-        var definition = workspace.definition(contract).orElseThrow(IllegalArgumentException::new);
-        var node = member ? memberInterface(caller, contract) : definition.reader().plainInterface(definition.entry());
+        var node = member ? memberInterface(caller, contract) : plainInterface(contract);
         require(DexHierarchy.visibleType(contract, caller, node.flags()));
         merge(node);
         int height = 1;
@@ -101,9 +100,18 @@ final class DexClassContracts {
         return height;
     }
 
+    // 顶级接口只使用 DEX 中的完整声明.
+    private DexHierarchy.Node plainInterface(String contract) {
+        var def = workspace.definition(contract).orElseThrow(IllegalArgumentException::new);
+        return def.reader().plainInterface(def.entry());
+    }
+
     // 公开依赖与同一外围声明内的静态兄弟成员使用不同的可见性证据.
     private DexHierarchy.Node memberInterface(String caller, String contract) {
         var impl = workspace.analysis(caller).layout;
+        if (DexAndroidParent.supports(impl.parent()) && contract.startsWith("android/")) {
+            return platformInterface(caller, contract);
+        }
         if (DexAndroidParent.supports(impl.parent()) && contract.startsWith("androidx/")) {
             return publicInterface(caller, contract);
         }
@@ -120,6 +128,24 @@ final class DexClassContracts {
             require(method.offset() == 0 && method.annotations().equals(DexAnnotationReader.Annotations.EMPTY));
         }
         return workspace.node(contract).orElseThrow(IllegalArgumentException::new);
+    }
+
+    // SDK 成员接口必须双向登记且只声明普通抽象方法. 每项义务都交由 checkMethods 兑现.
+    private DexHierarchy.Node platformInterface(String caller, String contract) {
+        var library = workspace.libraries();
+        String outer = contract.substring(0, contract.indexOf('$'));
+        require(contract.indexOf('$') == contract.lastIndexOf('$') && workspace.definition(outer).isEmpty()
+                && workspace.definition(contract).isEmpty() && library.plainType(contract)
+                && library.publicMemberInterface(contract));
+        require(library.sourceName(contract).orElseThrow(IllegalArgumentException::new)
+                .equals(workspace.type("L" + contract + ";", caller)));
+        var node = library.node(contract).orElseThrow(IllegalArgumentException::new);
+        require(node.flags() == (DECLARATION | Modifier.INTERFACE) && node.interfaces().isEmpty()
+                && node.fields().isEmpty() && !node.methods().isEmpty() && "java/lang/Object".equals(node.parent()));
+        for (var method : node.methods()) {
+            require(!library.genericMethod(contract, method.name() + method.descriptor()));
+        }
+        return node;
     }
 
     // 直接实现外部公开成员接口时, 核对双向登记及完整原型, 不借用兄弟成员的访问权限.
@@ -164,6 +190,14 @@ final class DexClassContracts {
         var matched = new HashSet<String>();
         for (var method : layout.methods()) {
             String signature = DexClassLayout.Method.inheritedKey(method.key());
+            int split = signature.indexOf('(');
+            String name = signature.substring(0, split);
+            if (DexNestAccessor.matches(name)) {
+                // 静态访问器的源码别名不得与任何接口实例方法同签名, 也不能替代接口实现.
+                require(!iface && DexNestAccessor.validFlags(method.flags())
+                        && !requirements.containsKey(DexNestAccessor.aliasName(name) + signature.substring(split)));
+                continue;
+            }
             String expected = requirements.get(signature);
             if (expected == null && !iface) {
                 continue;

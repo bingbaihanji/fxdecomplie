@@ -196,10 +196,22 @@ final class DexTypedSsa {
 
     // 被隐藏的构造器标记必须来自唯一的零常量, 不能跳过普通引用求值.
     void verifyNullMarker(int pc, int slot, short[] words) {
-        var sources = reaching.sources(pc, slot);
-        require(sources.size() == 1);
-        int source = sources.iterator().next();
-        require(constants.contains(source) && (words[source] & 0xf0ff) == 0x12);
+        DexConstructorPairs.checkPadding(words, pc);
+        // 每个使用点独立回溯. 只穿透单一前向的对象复制, 不把同槽旧值或循环合流当作空引用.
+        while (true) {
+            var sources = reaching.sources(pc, slot);
+            require(sources.size() == 1);
+            int source = sources.iterator().next();
+            require(source >= 0 && source < pc);
+            if (constants.contains(source)) {
+                require((words[source] & 0xf0ff) == 0x12);
+                return;
+            }
+            int op = words[source] & 255;
+            require(op >= 7 && op <= 9 && moves.containsKey(source));
+            slot = moves.get(source);
+            pc = source;
+        }
     }
 
     // 写入和读取分开记录. 即使 2addr 覆盖输入, 也从执行前的定义读取.

@@ -405,10 +405,7 @@ final class DexCodeReader {
             boolean accessor = DexNestAccessor.matches(name);
             if (accessor) {
                 // 访问器不是实例协变桥. 保留原始方法键和代码项, 组装时还须核验私有目标及整个转发体.
-                require(!iface && (parent.equals("java/lang/Object") || DexAndroidParent.supports(parent)
-                        || header.member() != null && parent.equals(header.member().enclosing()))
-                        && contracts.isEmpty()
-                        && header.signature().isEmpty() && DexNestAccessor.validFlags(access));
+                require(!iface && DexNestAccessor.validHost(parent, header, contracts) && DexNestAccessor.validFlags(access));
             } else if (name.equals("<init>")) {
                 require(DexConstructorPairs.validFlags(access) && descriptor.endsWith(")V"));
                 constructor = true;

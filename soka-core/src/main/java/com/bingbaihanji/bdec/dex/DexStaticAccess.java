@@ -21,6 +21,14 @@ record DexStaticAccess(DexCode.Field field, String qualifier, int slot, boolean 
             field = workspace.staticField(ref, owner);
             target = ref.owner();
         }
+        int op = words[pc] & 255;
+        verifyOpcode(field, op);
+        return new DexStaticAccess(field, workspace.type("L" + target + ";", owner),
+                Short.toUnsignedInt(words[pc]) >>> 8, op >= 0x67, local);
+    }
+
+    // 静态块的写入证据与普通访问使用相同的声明和指令类型检查.
+    static void verifyOpcode(DexCode.Field field, int op) {
         require(field.isStatic() && DexTypes.validName(field.name()) && DexTypes.validType(field.descriptor()));
         int offset = switch (field.descriptor().charAt(0)) {
             case 'I', 'F' -> 0;
@@ -32,9 +40,6 @@ record DexStaticAccess(DexCode.Field field, String qualifier, int slot, boolean 
             case 'S' -> 6;
             default -> throw new IllegalArgumentException();
         };
-        int op = words[pc] & 255;
         require(op == 0x60 + offset || op == 0x67 + offset);
-        return new DexStaticAccess(field, workspace.type("L" + target + ";", owner), Short.toUnsignedInt(words[pc]) >>> 8,
-                op >= 0x67, local);
     }
 }

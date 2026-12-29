@@ -129,7 +129,8 @@ record DexAnonymous(List<String> declarations, String expression) {
     private static String body(DexWorkspace child, DexCodeReader.Definition def, String owner, String key) {
         var code = def.read(owner, key).orElseThrow(IllegalArgumentException::new);
         require(code.accessFlags() == Modifier.PUBLIC && code.exceptions().isEmpty() && code.signature().isEmpty());
-        return DexFrontend.decodeMethod(code, owner, key, child).orElseThrow(IllegalArgumentException::new)
-                .source().indent(8);
+        var preview = DexFrontend.decodeMethod(code, owner, key, child).orElseThrow(IllegalArgumentException::new);
+        child.recordCallback(owner, key, code, preview);
+        return preview.source().indent(8);
     }
 }

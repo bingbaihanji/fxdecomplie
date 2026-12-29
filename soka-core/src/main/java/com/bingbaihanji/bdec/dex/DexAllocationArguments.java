@@ -28,7 +28,7 @@ record DexAllocationArguments(DexCode code, short[] words, DexTypedSsa ssa, DexW
         int op = words[at] & 255;
         Plan plan;
         int field = DexPackedArguments.referenceAfterNumbers(words, at, end);
-        if (field >= 0) {
+        if (field >= 0 && (field != at || code.handlers().isEmpty())) {
             require(!constructor && !workspace.inCallback() && code.handlers().isEmpty()
                     && !DexWorkspace.anonymousCandidate(target, owner));
             var packed = DexPackedArguments.read(code, ssa, slots, at, field, end, receiver, constant);
@@ -45,7 +45,7 @@ record DexAllocationArguments(DexCode code, short[] words, DexTypedSsa ssa, DexW
             int split = chain.callPc() < 0 ? -1 : chain.slot();
             plan = arguments(chain.init(), call, false, false, split);
             slots.invalidate(chain.slot());
-        } else if (op == 0x6e || op == 0x74 || op == 0x52) {
+        } else if (op == 0x6e || op == 0x74 || op == 0x52 || op == 0x62) {
             require(!constructor && !workspace.inCallback() && !DexWorkspace.anonymousCandidate(target, owner));
             if (op == 0x52 && code.handlers().isEmpty()) {
                 var reads = DexConstructorFields.read(code, ssa, owner, slots, at, end, receiver);
