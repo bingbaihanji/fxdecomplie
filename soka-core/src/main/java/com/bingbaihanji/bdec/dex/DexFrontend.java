@@ -1,7 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
 import com.bingbaihanji.bdec.ast.stmt.MethodDeclaration;
-import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
 import com.bingbaihanji.bdec.emit.ExpressionEmitter;
 import com.bingbaihanji.bdec.emit.IndentWriter;
 import com.bingbaihanji.bdec.emit.StatementEmitter;
@@ -150,32 +149,41 @@ public final class DexFrontend {
         if (code.inputs() > 255 || DexConstructorBridge.hasMarker(key)) {
             return Optional.empty();
         }
+        String descriptor = key.substring(split);
         if (DexNestAccessor.matches(name)) {
-            String descriptor = key.substring(split);
             String alias = workspace.accessorName(owner, name, descriptor, flags);
             return DexTypedMethod.emit(analysis, owner, alias, descriptor, workspace, progress);
         }
-        int supported = AccessFlags.ACC_PUBLIC | AccessFlags.ACC_PROTECTED | AccessFlags.ACC_PRIVATE
-                | AccessFlags.ACC_STATIC | AccessFlags.ACC_FINAL;
-        boolean initializer = name.equals("<init>") || name.equals("<clinit>");
-        if ((!initializer && (flags & ~supported) != 0) || Integer.bitCount(flags & 7) > 1) {
-            return Optional.empty();
+        DexMethodFlags.validate(flags, name, descriptor);
+        if (DexMethodFlags.declaredSynchronized(flags)) {
+            var body = DexMethodFlags.synchronizedBody(analysis, owner, descriptor, workspace);
+            return renderBody(body.analysis(), owner, name, descriptor, workspace, progress).map(body::restore);
         }
-        String descriptor = key.substring(split);
+        return renderBody(analysis, owner, name, descriptor, workspace, progress);
+    }
+
+    // 同步外壳只在入口核准一次, 两条路径均使用已经转换为 Java 语义的标志.
+    private static Optional<Preview> renderBody(DexMethodAnalysis analysis, String owner, String name,
+                                                String descriptor, DexWorkspace workspace,
+                                                DexDiagnostic.Progress progress) {
+        var code = analysis.code;
         if (!descriptor.matches("\\(I*\\)I")) {
             return DexTypedMethod.emit(analysis, owner, name, descriptor, workspace, progress);
         }
         progress.stage = Reason.INTEGER_FLOW;
-        var original = renderInteger(analysis, owner, key, name, flags, split);
+        var original = renderInteger(analysis, owner, name, descriptor);
         if (original.isPresent() || code.types().isEmpty() && code.fieldRefs().isEmpty() && code.fields().isEmpty()
                 && code.methods().isEmpty()) {
             return original;
         }
-        // 保留既有整数路径. 只按指令边界识别需要类型化求值的静态访问, 类型检查或数组构造.
+        // 保留既有整数路径. 只按指令边界识别需要类型化求值的对象字段和静态访问, 类型检查或数组构造.
         short[] words = code.units();
         for (var node : analysis.graph().nodes()) {
             int op = words[node.pc()] & 255;
+            // 仅为对象字段开启额外路径. 数组元素仍须通过已有的数组类型和转换校验.
+            var field = op == 0x54 ? code.fieldRefs().get(Short.toUnsignedInt(words[node.pc() + 1])) : null;
             if (op == 0x1f || op == 0x20 || DexFilledArray.supports(op) || op >= 0x60 && op <= 0x6d
+                    || field != null && field.descriptor().startsWith("L")
                     || DexInvokeDecoder.isSuper(op) || op == 0x6e || op == 0x74) {
                 return DexTypedMethod.emit(analysis, owner, name, descriptor, workspace, progress);
             }
@@ -184,15 +192,15 @@ public final class DexFrontend {
     }
 
     // 整数专用 AST 和异常结构化.
-    private static Optional<Preview> renderInteger(DexMethodAnalysis analysis, String owner, String key, String name,
-                                                   int flags, int split) {
+    private static Optional<Preview> renderInteger(DexMethodAnalysis analysis, String owner, String name,
+                                                   String descriptor) {
         var code = analysis.code;
         // 整数 AST 尚不能表达 throws 声明, 不能悄悄丢弃.
         if (!code.exceptions().isEmpty() || !code.signature().isEmpty()) {
             return Optional.empty();
         }
-        String params = key.substring(split + 1, key.length() - 2);
-        String[] names = new String[params.length()];
+        // 原型已经限定为 (I*)I, 每个形参恰好占一个字符.
+        String[] names = new String[descriptor.length() - 3];
         Arrays.setAll(names, i -> "p" + i);
         if (!code.handlers().isEmpty() || !code.types().isEmpty()) {
             // 优先保留既有已验证方案. 新结构必须独立消费完整 CFG, 不拼接失败路径的部分源码.
@@ -204,7 +212,8 @@ public final class DexFrontend {
                     ? DexLoopFinally.emit(analysis, owner, name, names)
                     : DexCatchFinally.emit(analysis, owner, name, names);
         }
-        return DexRegisterIr.decode(code, names, owner).flatMap(program -> emit(flags, name, names, program));
+        return DexRegisterIr.decode(code, names, owner)
+                .flatMap(program -> emit(code.accessFlags(), name, names, program));
     }
 
     /** 整类候选, 方法签名隔离同一 code-unit 地址. 行号从 1 开始. */

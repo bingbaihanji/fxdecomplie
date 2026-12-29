@@ -1,6 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_ABSTRACT;
+import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_ENUM;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_FINAL;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_INTERFACE;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_PRIVATE;
@@ -19,7 +20,9 @@ record DexMemberClass(int accessFlags, String simpleName, String enclosing) {
             expected |= ACC_PUBLIC;
         }
         int split = Math.max(enclosing.lastIndexOf('/'), enclosing.lastIndexOf('$'));
-        return validClassFlags(classFlags) && classFlags == expected
+        // 仅开放隐式静态且无常量专属子类的成员枚举, 不扩大整类发布范围.
+        boolean memberEnum = (accessFlags & ACC_STATIC) != 0 && (classFlags & ~ACC_PUBLIC) == (ACC_ENUM | ACC_FINAL);
+        return (validClassFlags(classFlags) || memberEnum) && classFlags == expected
                 && Integer.bitCount(accessFlags & VISIBILITY) <= 1
                 && ((classFlags & ACC_INTERFACE) == 0 || (accessFlags & ACC_STATIC) != 0)
                 && DexTypes.validOwner(enclosing) && !simpleName.contains("$")

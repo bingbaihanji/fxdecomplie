@@ -47,8 +47,8 @@ final class DexGenericFlow {
             } else if (calls.containsKey(pc)) {
                 var call = calls.get(pc);
                 String inferred = flow.infer(pc, op, call, bindings);
-                // hasNext 的结果仅为布尔值, 不能提供元素类型或 check-cast 证据.
-                int moveResult = DexGenericCalls.isIteratorHasNext(call.method()) ? 0x0a : 0x0c;
+                // 按实际返回原型核对结果槽, 不用泛型实参推测指令宽度.
+                int moveResult = 0x0a + DexTypedRegisters.kind(call.result());
                 require(inferred.length() <= 8192 && pc + 3 < words.length && (words[pc + 3] & 255) == moveResult);
                 if (matches(inferred, call.result(), signature)) {
                     declarations.put(pc, inferred);

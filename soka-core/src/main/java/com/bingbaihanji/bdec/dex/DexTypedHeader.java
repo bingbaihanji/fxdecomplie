@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
+import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_SYNTHETIC;
 import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 import com.bingbaihanji.bdec.dex.DexDiagnostic.Reason;
@@ -22,6 +23,7 @@ record DexTypedHeader(String source, String result, DexGenericSignature signatur
                 && code.exceptions().isEmpty());
         int slot = code.registers() - code.inputs();
         int flags = code.accessFlags();
+        DexMethodFlags.validateVarargs(flags, proto);
         if (!Modifier.isStatic(flags)) {
             slots.put(slot++, "L" + owner + ";", "this");
         }
@@ -32,8 +34,7 @@ record DexTypedHeader(String source, String result, DexGenericSignature signatur
             var variables = Modifier.isStatic(flags) ? java.util.List.<String>of() : bindings.variables(owner);
             signature = bindings.parse(code.signature(), proto, variables);
         }
-        require(signature == null || !init && !clinit && code.handlers().isEmpty()
-                && (result.startsWith("L") || result.startsWith("[")));
+        require(signature == null || !init && !clinit && code.handlers().isEmpty());
         var params = new ArrayList<String>();
         // 调试名不能隐藏生成的临时变量或静态调用限定名, 有冲突时整组回退.
         var debug = code.parameterNames();
@@ -66,7 +67,7 @@ record DexTypedHeader(String source, String result, DexGenericSignature signatur
             String param = named ? debug.get(i) : "p" + params.size();
             String sourceType = signature == null ? workspace.type(descriptor, owner) : signature.parameters().get(i);
             roots.add(param);
-            params.add(sourceType + " " + param);
+            params.add(DexMethodFlags.parameterType(flags, proto, i, sourceType) + " " + param);
             slots.put(slot, descriptor, param);
             slot += DexTypedRegisters.width(descriptor);
         }
@@ -78,7 +79,7 @@ record DexTypedHeader(String source, String result, DexGenericSignature signatur
         }
         if (!clinit) {
             if (init) {
-                require((flags & ~0x10007) == 0);
+                require(DexConstructorPairs.validFlags(flags) && (flags & ACC_SYNTHETIC) == 0);
                 progress.stage = Reason.NESTED_CONSTRUCTOR;
                 text.append(workspace.constructorName(owner, capturesOuter));
                 progress.stage = Reason.SIGNATURE;

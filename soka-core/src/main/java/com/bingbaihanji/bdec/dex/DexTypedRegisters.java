@@ -6,6 +6,15 @@ final class DexTypedRegisters {
     private record Value(String descriptor, String expression, int width, String generic, boolean sharedNull,
                          Integer compact) {}
 
+    // 返回值与字段读写共用 DEX 宽度分类.
+    static int kind(String descriptor) {
+        return switch (descriptor.charAt(0)) {
+            case 'L', '[' -> 2;
+            case 'D', 'J' -> 1;
+            default -> 0;
+        };
+    }
+
     // 只在起始槽保存定义, 宽值的第二槽和未定义槽都不可单独读取.
     private final Value[] starts;
 

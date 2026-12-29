@@ -74,7 +74,7 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
             return reject(Status.UNSUPPORTED_CLASS);
         }
         try {
-            return found.layout().assemble(owner, new DexWorkspace(files, libraries));
+            return found.layout().assemble(owner, new DexWorkspace(files, libraries), new HashSet<>(), 0);
         } catch (IllegalArgumentException | IndexOutOfBoundsException | BufferUnderflowException invalid) {
             return reject(Status.UNSUPPORTED_CLASS);
         }
@@ -85,7 +85,10 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
     }
 
     // 方法片段先独立验证, 然后统一平移行号. 所有方法完整才发布, 不混拼另一条转换链的行号.
-    private Assessment assemble(String owner, DexWorkspace workspace) {
+    private Assessment assemble(String owner, DexWorkspace workspace, Set<String> visited, int depth) {
+        // 整棵成员树共享数量预算. 不以重复出现的同名类补全不完整的声明链.
+        DexChecks.require(depth <= 16 && visited.size() < 256 && visited.add(owner));
+        DexChecks.require((depth == 0) == (header.member() == null));
         var declaration = header.declaration(owner, workspace, this);
         var text = new StringBuilder(declaration.source());
         var pendingFinals = new HashSet<String>();
@@ -104,8 +107,12 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
             if (Thread.currentThread().isInterrupted()) {
                 return reject(Status.CANCELLED);
             }
+            if (DexCovariantBridge.bridge(method.flags)) {
+                // 父类验证已逐条核对转发体, 地址在目标方法的声明行统一登记.
+                continue;
+            }
             if (method.offset == 0) {
-                String source = DexClassHeader.abstractMethod(owner, workspace, method, declaration.variables());
+                String source = DexClassHeader.abstractMethod(owner, workspace, method, declaration.scope());
                 text.append("\n    ").append(source).append(";\n");
                 if (text.length() >= 1_048_576) {
                     return reject(Status.UNSUPPORTED_CLASS);
@@ -116,6 +123,9 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
                 continue;
             }
             var code = reader.apply(method);
+            if (header.capturesOuter() && method.key.startsWith("<init>")) {
+                DexChecks.require((code.units()[0] & 255) == 0x5b);
+            }
             var result = DexFrontend.decodeMethod(code, owner, method.key, workspace);
             if (result.isEmpty()) {
                 rejected.add(method.key);
@@ -126,8 +136,17 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
                 return reject(Status.UNSUPPORTED_CLASS);
             }
             int base = ++count;
-            var body = fragment.source().lines().toList();
-            if (text.length() + fragment.source().length() + 4L * body.size() > 1_048_576
+            String bridge = declaration.bridges().get(method.key);
+            if (bridge != null) {
+                int declarationLine = base + 1;
+                rows.put(bridge, Map.of(0, declarationLine, 3, declarationLine, 4, declarationLine));
+                structural.put(bridge, Set.of(0, 3, 4));
+            }
+            // default 只属于接口上下文, 不改变单方法片段的原始地址或行数.
+            boolean defaultMethod = Modifier.isInterface(flags) && !Modifier.isStatic(method.flags);
+            String source = defaultMethod ? "default " + fragment.source() : fragment.source();
+            var body = source.lines().toList();
+            if (text.length() + source.length() + 4L * body.size() > 1_048_576
                     || fragment.lines().isEmpty() || fragment.lines().values().stream().anyMatch(n -> n < 1 || n > body.size())) {
                 return reject(Status.UNSUPPORTED_CLASS);
             }
@@ -166,11 +185,14 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
             }
             var child = workspace.definition(nested).orElseThrow(IllegalArgumentException::new).layout();
             var member = child.header.member();
-            if (member == null || !owner.equals(member.enclosing()) || !Modifier.isStatic(member.accessFlags())
-                    || Modifier.isInterface(flags) && !Modifier.isPublic(member.accessFlags())) {
+            if (member == null || !owner.equals(member.enclosing())
+                    || Modifier.isInterface(flags) && (!Modifier.isPublic(member.accessFlags())
+                    || !Modifier.isStatic(member.accessFlags()))) {
                 return reject(Status.UNSUPPORTED_CLASS);
             }
-            var result = child.assemble(nested, workspace);
+            // 在递归前核对完整的外围名称链, 包括任意两层的同名冲突.
+            workspace.type("L" + nested + ";", owner);
+            var result = child.assemble(nested, workspace, visited, depth + 1);
             if (result.preview().isEmpty()) {
                 return reject(result.status() == Status.CANCELLED ? Status.CANCELLED : Status.UNSUPPORTED_CLASS);
             }
@@ -179,7 +201,7 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
                 return reject(Status.UNSUPPORTED_CLASS);
             }
         }
-        header.verifyScope(text, declaration.variables());
+        header.verifyScope(text, declaration.scope().names());
         var candidate = new ClassPreview(text.append("}\n").toString(), rows, structural);
         return new Assessment(Status.CANDIDATE, Optional.of(candidate), List.of());
     }

@@ -13,6 +13,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static com.bingbaihanji.bdec.dex.DexChecks.require;
+import static com.bingbaihanji.bdec.dex.DexTypedRegisters.kind;
 
 /** 类型化方法的声明和直线片段. 每次字段读取和调用都在原位置求值, 复制只传播不可变版本. */
 final class DexTypedMethod {
@@ -165,11 +166,11 @@ final class DexTypedMethod {
         }
         text.append(header.source());
         progress.stage = Reason.SUPER_CONSTRUCTOR;
-        int pc = init ? superCall(header.capturesOuter()) : 0;
+        int pc = init ? constructorCall(header.capturesOuter()) : 0;
         progress.stage = init ? Reason.CONSTRUCTOR : Reason.STRAIGHT_LINE;
         int last = ssa.graph().nodes().getLast().pc();
         straight(pc, last);
-        // 构造器只走直线路径. 每个重载都必须独立完成全部实例 final 赋值.
+        // 构造器只走直线路径. 实例 final 必须由本体或已核准的委托目标完成赋值.
         if (init) {
             require(code.fields().values().stream().allMatch(field -> field.isStatic() || !field.isFinal()
                     || initialized.contains(field.name())));
@@ -305,7 +306,7 @@ final class DexTypedMethod {
     }
 
     // 构造调用前只传播无副作用的常量和复制. this 可以复制到连续参数区, 但不能作为实参逸出.
-    private int superCall(boolean capturesOuter) {
+    private int constructorCall(boolean capturesOuter) {
         int pc = 0;
         if (capturesOuter) {
             // 隐式外围赋值归属构造器声明. 被隐藏的形参不进入槽表, 后续不能误用.
@@ -334,14 +335,28 @@ final class DexTypedMethod {
             int packed = Short.toUnsignedInt(words[pc + 2]) | (words[pc] & 0xf00) << 8;
             require((packed >>> ((Short.toUnsignedInt(words[pc]) >>> 12) * 4)) == 0);
         }
-        workspace.verifySuperConstructor(call.method(), owner, code, pc);
+        boolean delegates = call.method().owner().equals(owner);
+        if (delegates) {
+            require(!capturesOuter);
+            DexConstructorDelegation.verify(workspace, owner, methodKey, code, call.method());
+        } else {
+            workspace.verifySuperConstructor(call.method(), owner, code, pc);
+        }
         var args = new ArrayList<String>();
         for (var arg : call.arguments()) {
             require(!slots.read(arg.slot(), slots.descriptor(arg.slot())).equals("this"));
             args.add(workspace.argument(slots, arg.slot(), arg.type()));
         }
         lines.put(pc, line);
-        statement("super(" + String.join(", ", args) + ")");
+        statement((delegates ? "this(" : "super(") + String.join(", ", args) + ")");
+        if (delegates) {
+            // 只在委托正常返回后传播初始化事实. 不复制目标写入, 后续重复写仍由 field 拒绝.
+            for (var field : code.fields().values()) {
+                if (field.isFinal() && !field.isStatic()) {
+                    require(initialized.add(field.name()));
+                }
+            }
+        }
         return pc + 3;
     }
 
@@ -366,6 +381,10 @@ final class DexTypedMethod {
     // 两个参数化字段之间的直接赋值必须保留相同实参, 不能只比较擦除描述符.
     private String fieldValue(DexCode.Field field, int slot) {
         String source = slots.generic(slot);
+        // 对变量字段不能把擦除类型的任意值写回 T, 即使上界恰为 Object.
+        if (!field.sourceType().isEmpty() && !field.sourceType().contains(".")) {
+            require(field.sourceType().equals(source));
+        }
         require(source.isEmpty() || field.sourceType().isEmpty() || field.sourceType().equals(source));
         return workspace.argument(slots, slot, field.descriptor(), owner);
     }
@@ -732,15 +751,6 @@ final class DexTypedMethod {
                 yield Long.toString(bits);
             }
             default -> { require(kind(descriptor) == 2 && bits == 0); yield "null"; }
-        };
-    }
-
-    // 返回值与字段读写共用 DEX 宽度分类.
-    private static int kind(String descriptor) {
-        return switch (descriptor.charAt(0)) {
-            case 'L', '[' -> 2;
-            case 'D', 'J' -> 1;
-            default -> 0;
         };
     }
 

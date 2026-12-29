@@ -72,7 +72,7 @@ final class DexEffectVerifier {
                 collect(statement, -1, actual);
             }
         }
-        return found && actual.isEmpty();
+        return found && expected(selection.tail().stream()).equals(actual);
     }
 
     // 空标签贯穿到下一段正文, 按完整标签集合配对并且每个目标只消费一次.

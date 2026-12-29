@@ -84,6 +84,13 @@ final class DexThrowTail {
                 message = register(constant);
                 require(message != exception);
                 source.append(DexTypes.quote(code.strings().get(Short.toUnsignedInt(words[constant + 1]))));
+            } else if ((op() == 0x70 || op() == 0x76) && STRING_INIT.equals(ssa.call(pc).method().descriptor())) {
+                // 多个失败出口可共用校验前求值的消息. 只读取原有局部值, 不在抛出点重算表达式.
+                var arguments = ssa.call(pc).arguments();
+                require(arguments.size() == 1);
+                message = arguments.getFirst().slot();
+                require(message != exception);
+                source.append(slots.read(message, "Ljava/lang/String;"));
             }
             return finish(source, type, exception, message);
         }

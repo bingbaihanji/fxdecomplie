@@ -20,26 +20,33 @@ final class DexClassParent {
         throw new AssertionError();
     }
 
+    /** 继承方法和类型投影必须来自同一次父类验证. */
+    record Verified(Map<String, DexClassLayout.Method> inherited, DexClassProjection projection,
+                    Map<String, String> bridges) {}
+
     /** 验证非 Object 直接父类, 无法证明源码继承安全时抛出 IllegalArgumentException. */
-    static Map<String, DexClassLayout.Method> verify(String owner, DexWorkspace workspace, DexClassLayout layout) {
+    static Verified verify(String owner, DexWorkspace workspace, DexClassLayout layout) {
         require(DexTypes.validOwner(owner) && workspace != null && layout != null);
         String parent = layout.parent();
         require(DexTypes.validOwner(parent) && !parent.contains("$") && !parent.equals(owner)
                 && !parent.equals("java/lang/Object") && !owner.equals("java/lang/Object")
-                && !Modifier.isInterface(layout.flags()) && layout.header().signature().isEmpty()
+                && !Modifier.isInterface(layout.flags())
                 && !layout.contracts().contains(parent));
         try {
             workspace.verifyPackageRoot(parent, owner);
             var base = workspace.definition(parent).orElseThrow(IllegalArgumentException::new).layout();
-            // 不沿未知祖先或接口推断成员, 也不把泛型父类擦除为普通类.
+            // 参数化父类必须由子类的实际继承签名证明, 不能把缺失签名当作原样转发.
+            var projection = layout.header().signature().isEmpty() ? null
+                    : DexClassProjection.superclass(owner, workspace, layout);
             require((base.flags() & ~Modifier.PUBLIC) == 0 && DexHierarchy.visibleType(parent, owner, base.flags())
                     && "java/lang/Object".equals(base.parent()) && base.contracts().isEmpty()
-                    && DexClassHeader.EMPTY.equals(base.header()));
-            var inherited = verifyMembers(owner, layout, base);
+                    && (projection != null || DexClassHeader.EMPTY.equals(base.header())));
+            var bridges = DexCovariantBridge.verify(owner, workspace, layout);
+            var inherited = verifyMembers(owner, layout, base, projection, bridges);
             // 父类即使有匹配的构造器声明, 也不能缺少通向 Object 的初始化调用.
             verifyConstructors(parent, workspace, base);
             verifyConstructors(owner, workspace, layout);
-            return inherited;
+            return new Verified(inherited, projection, bridges);
         } catch (IndexOutOfBoundsException | BufferUnderflowException invalid) {
             throw new IllegalArgumentException(invalid);
         }
@@ -47,7 +54,7 @@ final class DexClassParent {
 
     // 字段隐藏可能改变源码绑定. 方法按 Java 签名定位, 再对照包含返回类型的完整原型.
     private static Map<String, DexClassLayout.Method> verifyMembers(String owner, DexClassLayout layout,
-                                                                     DexClassLayout base) {
+            DexClassLayout base, DexClassProjection projection, Map<String, String> bridges) {
         var fields = new HashSet<String>();
         for (var field : base.fields()) {
             require(field.sourceType().isEmpty());
@@ -59,7 +66,12 @@ final class DexClassParent {
         var inherited = new HashMap<String, DexClassLayout.Method>();
         var constructors = new HashSet<Integer>();
         for (var method : base.methods()) {
-            require(method.annotations().signature().isEmpty() && (method.flags() & UNSUPPORTED) == 0);
+            require((method.flags() & UNSUPPORTED) == 0);
+            if (!method.annotations().signature().isEmpty()) {
+                require(projection != null && !method.key().startsWith("<") && !Modifier.isStatic(method.flags()));
+                DexGenericSignature.parse(method.annotations().signature(), method.proto(),
+                        projection.variables(), name -> -1);
+            }
             if (method.key().startsWith("<init>(")) {
                 // 同元数构造器可能让源码实参重新选择重载.
                 require(constructors.add(method.proto().parameterCount()));
@@ -67,8 +79,9 @@ final class DexClassParent {
                 inherited.put(DexClassLayout.Method.inheritedKey(method.key()), method);
             }
         }
+        var unmatched = new HashMap<>(bridges);
         for (var method : layout.methods()) {
-            if (method.key().startsWith("<")) {
+            if (method.key().startsWith("<") || DexCovariantBridge.bridge(method.flags())) {
                 continue;
             }
             var previous = inherited.remove(DexClassLayout.Method.inheritedKey(method.key()));
@@ -76,13 +89,17 @@ final class DexClassParent {
                 continue;
             }
             int flags = previous.flags();
-            // 只接纳精确实例覆盖, 不推断协变返回值, 泛型替换或受检异常的子类型关系.
+            // 只接纳精确实例覆盖, 泛型覆盖还需逐字核对签名.
             require(!Modifier.isFinal(flags) && !Modifier.isStatic(flags)
                     && (method.flags() & (Modifier.STATIC | UNSUPPORTED)) == 0
                     && (Modifier.isProtected(flags) || DexHierarchy.visibleType(layout.parent(), owner, flags))
-                    && visibility(method.flags()) >= visibility(flags) && previous.key().equals(method.key())
-                    && method.annotations().signature().isEmpty() && method.annotations().exceptions().isEmpty());
+                    && visibility(method.flags()) >= visibility(flags)
+                    && previous.key().equals(unmatched.getOrDefault(method.key(), method.key()))
+                    && method.annotations().signature().equals(previous.annotations().signature())
+                    && method.annotations().exceptions().isEmpty());
+            unmatched.remove(method.key());
         }
+        require(unmatched.isEmpty());
         return Map.copyOf(inherited);
     }
 

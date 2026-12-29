@@ -176,7 +176,9 @@ final class DexWorkspace {
         }
         var init = def.read(owner, "<init>" + constructor.descriptor()).orElseThrow(IllegalArgumentException::new);
         require(ref.equals(captureField(owner, init, ref.descriptor())));
-        DexNestAccessor.verifyCapture(init, constructor.descriptor());
+        boolean namedMember = def.memberClass(owner).filter(m -> !Modifier.isStatic(m.accessFlags())
+                && m.enclosing().equals(outer)).isPresent();
+        DexNestAccessor.verifyCapture(init, constructor.descriptor(), namedMember);
         def.enclosingMethod(owner).ifPresent(method -> {
             DexNestAccessor.verifyEnclosingMethod(parent, method);
             var creation = definition(outer).orElseThrow(IllegalArgumentException::new)
@@ -197,15 +199,7 @@ final class DexWorkspace {
                     || !bound.isEmpty() && local.enclosingMethod(caller).filter(m -> m.owner().equals(outer)).isPresent());
             var hierarchy = new DexHierarchy(this::staticNode);
             verifyQualifierRoot(hierarchy, outer, caller, qualifier);
-            String scope = outer;
-            while (true) {
-                verifyQualifierRoot(hierarchy, outer, scope, qualifier);
-                if (!scope.contains("$")) {
-                    break;
-                }
-                scope = definition(scope).orElseThrow(IllegalArgumentException::new).memberClass(scope)
-                        .orElseThrow(IllegalArgumentException::new).enclosing();
-            }
+            verifyQualifierScopes(hierarchy, outer, outer, qualifier);
             receiver = qualifier;
         } else {
             require(local.enclosingOwner(caller).filter(outer::equals).isPresent() && receiver.equals(qualifier + ".this"));
@@ -234,6 +228,12 @@ final class DexWorkspace {
             var def = definition(current).orElseThrow(IllegalArgumentException::new);
             var member = def.memberClass(current).orElseThrow(IllegalArgumentException::new);
             int flags = member.accessFlags();
+            if ((flags & AccessFlags.ACC_ENUM) != 0) {
+                // 枚举只提供引用名称, 不能还原为普通构造器或猜测缺失的父类.
+                require(!constructor && names.isEmpty());
+                var type = node(current).orElseThrow(IllegalArgumentException::new);
+                require("java/lang/Enum".equals(type.parent()) && (type.flags() & AccessFlags.ACC_ENUM) != 0);
+            }
             if (constructor && names.isEmpty()) {
                 // 非静态内部类的构造器可能带合成外围参数, 不能原样发布.
                 require(Modifier.isStatic(flags) != capturesOuter && !Modifier.isInterface(flags));
@@ -474,7 +474,7 @@ final class DexWorkspace {
         // 首次初始化 this 并非 new, 允许抽象父类和受保护构造器. 其余分配仍走常规检查.
         if (target.name().equals("<init>") && (code.accessFlags() & 0x10000) != 0
                 && !Modifier.isStatic(code.accessFlags()) && pc == DexConstructorPairs.firstCall(code.units())) {
-            // 调用和受检异常已经由 superCall 核准.
+            // 调用和受检异常已经由构造调用校验核准.
             return;
         }
         if (target.accessFlags() != -1 || !libraries.contains(owner) || definition(owner).isPresent()) {
@@ -611,6 +611,13 @@ final class DexWorkspace {
     // 核准符号所有者本身, 不能改用实际声明类绕过隐藏或把二进制名猜成成员限定名.
     private void verifyStaticQualifier(DexHierarchy declarations, String owner, String caller) {
         require(owner.contains("/") || !caller.contains("/"));
+        if (owner.contains("$") && definition(owner).isPresent()) {
+            var member = definition(owner).flatMap(d -> d.memberClass(owner))
+                    .orElseThrow(IllegalArgumentException::new);
+            require((member.accessFlags() & AccessFlags.ACC_ENUM) != 0);
+            verifyMemberQualifier(declarations, owner, caller, member);
+            return;
+        }
         String source = owner.contains("$")
                 ? libraries.sourceName(owner, declarations::unshadowed).orElseThrow(IllegalArgumentException::new)
                 : DexTypes.sourceName(owner);
@@ -646,7 +653,12 @@ final class DexWorkspace {
         var type = staticNode(owner);
         require(type.isPresent() ? DexHierarchy.visibleType(owner, caller, type.get().flags())
                 : DexGenericSignature.publicPlatformType(owner));
-        require(!owner.contains("$") || libraries.sourceName(owner).isPresent());
+        if (owner.contains("$") && definition(owner).isPresent()) {
+            require((type.orElseThrow(IllegalArgumentException::new).flags() & AccessFlags.ACC_ENUM) != 0);
+            type(descriptor, caller);
+        } else {
+            require(!owner.contains("$") || libraries.sourceName(owner).isPresent());
+        }
     }
 
     // 静态读写共用声明核准. 保留 final 供写入检查, 不能让 javac 把外部读取改成常量加载.
@@ -679,10 +691,29 @@ final class DexWorkspace {
         String owner = method.owner();
         var def = definition(owner).orElseThrow(IllegalArgumentException::new);
         var member = def.memberClass(owner).orElseThrow(IllegalArgumentException::new);
-        require(Modifier.isStatic(member.accessFlags()) && !libraries.contains(owner));
+        require(Modifier.isStatic(member.accessFlags()) && !libraries.contains(owner)
+                && (member.accessFlags() & AccessFlags.ACC_ENUM) == 0);
+        verifyMemberQualifier(new DexHierarchy(this::staticNode), owner, caller, member);
+        var body = def.read(owner, method.name() + method.descriptor()).orElseThrow(IllegalArgumentException::new);
+        require(Modifier.isStatic(body.accessFlags()) && body.signature().isEmpty() && body.exceptions().isEmpty());
+    }
+
+    // 表达式首段也可绑定到外围类及其继承字段. 逐层核对具名成员, 不靠截断二进制名猜测作用域.
+    private void verifyQualifierScopes(DexHierarchy declarations, String owner, String scope, String source) {
+        while (true) {
+            verifyQualifierRoot(declarations, owner, scope, source);
+            if (!scope.contains("$")) {
+                return;
+            }
+            scope = definition(scope).orElseThrow(IllegalArgumentException::new).memberClass(scope)
+                    .orElseThrow(IllegalArgumentException::new).enclosing();
+        }
+    }
+
+    // 成员枚举常量和静态方法共用限定名检查, 不允许中间段被同名字段遮蔽.
+    private void verifyMemberQualifier(DexHierarchy declarations, String owner, String caller, DexMemberClass member) {
         String source = type("L" + owner + ";", caller);
-        var declarations = new DexHierarchy(this::staticNode);
-        verifyQualifierRoot(declarations, owner, caller, source);
+        verifyQualifierScopes(declarations, owner, caller, source);
         // 作为表达式时中间段也可能绑定到字段, 即使该字段上恰好有同名可调用方法.
         while (true) {
             String enclosing = member.enclosing();
@@ -692,8 +723,6 @@ final class DexWorkspace {
             }
             member = definition(enclosing).flatMap(d -> d.memberClass(enclosing)).orElseThrow(IllegalArgumentException::new);
         }
-        var body = def.read(owner, method.name() + method.descriptor()).orElseThrow(IllegalArgumentException::new);
-        require(Modifier.isStatic(body.accessFlags()) && body.signature().isEmpty() && body.exceptions().isEmpty());
     }
 
     // 已有声明时必须核对分派, 不允许把缺失或私有方法当成外部 API.
@@ -780,6 +809,7 @@ final class DexWorkspace {
         String owner = target.owner();
         var def = definition(owner).orElseThrow(IllegalArgumentException::new);
         var member = def.memberClass(owner).orElseThrow(IllegalArgumentException::new);
+        require((member.accessFlags() & AccessFlags.ACC_ENUM) == 0);
         require(Modifier.isStatic(member.accessFlags()) && (member.enclosing().equals(caller)
                 || definition(caller).flatMap(d -> d.memberClass(caller)).filter(m -> m.enclosing().equals(owner)).isPresent()));
         var method = bridgeDelegate(def, target);
@@ -805,7 +835,7 @@ final class DexWorkspace {
             return;
         }
         var type = node(target.owner()).orElseThrow(IllegalArgumentException::new);
-        require(!Modifier.isAbstract(type.flags()) && !Modifier.isInterface(type.flags()));
+        require((type.flags() & (Modifier.ABSTRACT | Modifier.INTERFACE | AccessFlags.ACC_ENUM)) == 0);
         require(hierarchy.method(target.owner(), "<init>", target.descriptor(), caller, false).isPresent());
     }
 
@@ -822,7 +852,8 @@ final class DexWorkspace {
         var member = definition(owner).flatMap(d -> d.memberClass(owner));
         if (member.isPresent()) {
             int flags = member.get().accessFlags();
-            require(Modifier.isStatic(flags) && !Modifier.isAbstract(flags) && !Modifier.isInterface(flags));
+            require(Modifier.isStatic(flags)
+                    && (flags & (Modifier.ABSTRACT | Modifier.INTERFACE | AccessFlags.ACC_ENUM)) == 0);
             String descriptor = "L" + owner + ";";
             type(descriptor, caller);
             return descriptor;

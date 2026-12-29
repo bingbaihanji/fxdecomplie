@@ -101,7 +101,9 @@ final class DexMethodAst {
         var statement = new SwitchStatement(expression(selection.selector()), cases);
         statement.setSourceOffset(selection.pc());
         body.add(statement);
-        if (selection.join() >= 0) {
+        if (!selection.tail().isEmpty()) {
+            body.addAll(statements(selection.tail()));
+        } else if (selection.join() >= 0) {
             var ret = new ReturnStatement(new VarExpr("joined"));
             ret.setSourceOffset(selection.join());
             body.add(ret);

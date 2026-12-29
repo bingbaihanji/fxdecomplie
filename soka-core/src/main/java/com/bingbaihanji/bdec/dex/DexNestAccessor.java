@@ -4,6 +4,7 @@ import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
 
 import java.lang.constant.MethodTypeDesc;
 import java.lang.reflect.Modifier;
+import java.util.HashSet;
 import java.util.List;
 
 import static com.bingbaihanji.bdec.dex.DexChecks.require;
@@ -54,7 +55,7 @@ final class DexNestAccessor {
     }
 
     // 已检查首条 iput-object. 只证明外围字段身份, 不消除构造器中的其他初始化动作.
-    static void verifyCapture(DexCode init, String descriptor) {
+    static void verifyCapture(DexCode init, String descriptor, boolean namedMember) {
         var words = init.units();
         require(init.inputs() >= 2 && init.handlers().isEmpty() && words.length >= 6 && words[words.length - 1] == 0xe
                 && ((words[2] & 255) == 0x70 || (words[2] & 255) == 0x76));
@@ -62,8 +63,13 @@ final class DexNestAccessor {
         var proto = MethodTypeDesc.ofDescriptor(descriptor);
         int self = init.registers() - init.inputs();
         require(proto.parameterCount() > 0 && self >= 0 && call.receiver() == self && call.method().name().equals("<init>")
-                && call.method().descriptor().equals(proto.dropParameterTypes(0, 1).descriptorString())
                 && call.method().accessFlags() == -1 && !DexConstructorBridge.hasMarker(descriptor));
+        if (!call.method().descriptor().equals(proto.dropParameterTypes(0, 1).descriptorString())) {
+            require(namedMember && call.method().owner().equals("java/lang/Object")
+                    && call.method().descriptor().equals("()V"));
+            verifyMemberAssignments(init, proto, self);
+            return;
+        }
         int slot = self + 2;
         for (var arg : call.arguments()) {
             require(arg.slot() == slot);
@@ -74,6 +80,25 @@ final class DexNestAccessor {
             require(call.method().owner().equals("java/lang/Object") && call.arguments().isEmpty());
             verifyInitializers(init, self);
         }
+    }
+
+    // 具名内部类允许在 Object 构造后按原型顺序保存显式参数, 不接受改写外围引用或重复写入.
+    private static void verifyMemberAssignments(DexCode init, MethodTypeDesc proto, int self) {
+        var words = init.units();
+        require(proto.parameterCount() > 1 && words.length == 6 + 2 * (proto.parameterCount() - 1));
+        var written = new HashSet<Integer>();
+        written.add(Short.toUnsignedInt(words[1]));
+        int slot = self + 2;
+        for (int i = 1, pc = 5; i < proto.parameterCount(); i++, pc += 2) {
+            String type = proto.parameterType(i).descriptorString();
+            int word = Short.toUnsignedInt(words[pc]);
+            require((word & 255) == DexCaptureLayout.iput(type) && word >>> 12 == self && (word >>> 8 & 15) == slot);
+            int index = Short.toUnsignedInt(words[pc + 1]);
+            var field = init.fields().get(index);
+            require(written.add(index) && field != null && !field.isStatic() && type.equals(field.descriptor()));
+            slot += DexTypedRegisters.width(type);
+        }
+        require(slot == init.registers());
     }
 
     // 父构造后的直线初始化只能写入已声明的其他实例字段. 拒绝跳入保存序列或改写捕获槽.

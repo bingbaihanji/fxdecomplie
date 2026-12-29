@@ -11,9 +11,14 @@ final class DexFieldSignature {
 
     /** 签名不受支持或擦除与字段描述符不符时抛出 IllegalArgumentException. */
     static String parse(String signature, String descriptor) {
-        if (descriptor == null || !descriptor.startsWith("L")) {
+        return parse(signature, descriptor, DexClassVariables.EMPTY);
+    }
+
+    /** 只有实例字段能引用类变量, 静态字段继续使用无作用域入口. */
+    static String parse(String signature, String descriptor, DexClassVariables scope) {
+        if (descriptor == null || !descriptor.startsWith("L") && !descriptor.startsWith("[L")) {
             throw new IllegalArgumentException();
         }
-        return DexGenericSignature.field(signature, ClassDesc.ofDescriptor(descriptor));
+        return DexGenericSignature.field(signature, ClassDesc.ofDescriptor(descriptor), scope);
     }
 }

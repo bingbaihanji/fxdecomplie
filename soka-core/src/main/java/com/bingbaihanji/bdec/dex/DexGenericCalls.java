@@ -33,6 +33,18 @@ final class DexGenericCalls {
         require(receiver != null && receiver.startsWith(target.owner().replace('/', '.') + "<")
                 && receiver.endsWith(">"));
         List<String> types = parameters(receiver, 0);
+        // 查询容器本身不读取元素, 不应尝试对通配符执行捕获转换.
+        if (args.isEmpty() && switch (target.owner()) {
+            case "java/util/Collection", "java/util/List", "java/util/Set", "java/util/Map" -> true;
+            default -> false;
+        }) {
+            if (matches(target, "size", "()I")) {
+                return "int";
+            }
+            if (matches(target, "isEmpty", "()Z")) {
+                return "boolean";
+            }
+        }
         return switch (target.owner()) {
             case "java/lang/Iterable", "java/util/List", "java/util/Collection", "java/util/Set" -> {
                 if (isSubList(target)) {

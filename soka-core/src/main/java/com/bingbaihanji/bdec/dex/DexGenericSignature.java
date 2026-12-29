@@ -52,13 +52,44 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
     // 解析工作区签名时, 包括被擦除的嵌套类型也必须对调用方可见.
     static DexGenericSignature parse(String signature, MethodTypeDesc proto, List<String> classVariables,
                                      ToIntFunction<String> customArity, Consumer<String> checkOwner) {
-        if (proto == null || classVariables == null || classVariables.size() > MAX_VARIABLES || customArity == null) {
+        return method(signature, proto, DexClassVariables.unbounded(classVariables), customArity, checkOwner);
+    }
+
+    // 类变量只导入擦除表, 方法声明不会再次输出类形参.
+    static DexGenericSignature method(String signature, MethodTypeDesc proto, DexClassVariables scope,
+                                      ToIntFunction<String> customArity, Consumer<String> checkOwner) {
+        if (proto == null || scope == null || customArity == null || checkOwner == null) {
             throw new IllegalArgumentException();
         }
         var parser = new Parser(signature, customArity, checkOwner, Context.DECLARATION);
-        // 即使直接传入列表, 也不能绕过类签名的长度和标识符限制.
+        parser.bounds.putAll(scope.bounds());
+        return parser.method(proto);
+    }
+
+    // 字段仍只接受参数化类, 或已绑定的类变量及其一维数组.
+    static String field(String signature, ClassDesc expected, DexClassVariables scope) {
+        var parser = new Parser(signature, owner -> -1, name -> {}, Context.FIELD);
+        if (expected == null || scope == null || !signature.startsWith("L")
+                && !signature.startsWith("T") && !signature.startsWith("[T")) {
+            throw new IllegalArgumentException();
+        }
+        parser.bounds.putAll(scope.bounds());
+        Type field = parser.type(0);
+        parser.finish();
+        return field.checked(expected);
+    }
+
+    // 无界父边和旧方法入口只有名称, 仍按完整的无界类签名预算校验.
+    static DexClassVariables unbounded(List<String> names) {
+        if (names == null || names.size() > MAX_VARIABLES) {
+            throw new IllegalArgumentException();
+        }
+        if (names.isEmpty()) {
+            return DexClassVariables.EMPTY;
+        }
+        var parser = new Parser("", owner -> -1, name -> {}, Context.DECLARATION);
         int remaining = MAX_LENGTH - OBJECT.length() - 2;
-        for (String name : classVariables) {
+        for (String name : names) {
             if (name == null || name.length() > remaining - OBJECT.length() - 1) {
                 throw new IllegalArgumentException();
             }
@@ -66,19 +97,25 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
             checkText(name);
             parser.addClassVariable(name);
         }
-        return parser.method(proto);
+        String prefix = "<" + String.join(", ", parser.bounds.keySet()) + ">";
+        return new DexClassVariables(prefix, parser.bounds);
     }
 
-    /** 按字段描述符核对单个参数化类型, 不引入类变量或外部声明. */
-    static String field(String signature, ClassDesc expected) {
-        var parser = new Parser(signature, owner -> -1, name -> {}, Context.FIELD);
-        if (expected == null) {
-            throw new IllegalArgumentException();
+    // 类声明没有工作区可见性回调, 上界和嵌套实参只允许已核准的平台类型.
+    static DexClassVariables classScope(String signature) {
+        var parser = new Parser(signature, owner -> -1, owner -> {
+            if (!publicPlatformType(owner)) {
+                throw new IllegalArgumentException();
+            }
+        }, Context.CLASS);
+        if (signature.isEmpty()) {
+            return DexClassVariables.EMPTY;
         }
-        parser.expect('L');
-        Type field = parser.classType(parser.owner(), 0);
+        parser.expect('<');
+        String prefix = parser.declarations();
+        parser.expectObject();
         parser.finish();
-        return field.checked(expected);
+        return new DexClassVariables(prefix, parser.bounds);
     }
 
     /** 空串表示无类签名. 其余仅接受无界形参和唯一的 Object 父类, 保留声明顺序. */
@@ -166,7 +203,7 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
     }
 
     /** 继承实参不可直接使用通配符. 字段仅保留最外层通配符, 不猜测嵌套捕获的转换. */
-    private enum Context { DECLARATION, PARENT, FIELD }
+    private enum Context { DECLARATION, CLASS, PARENT, FIELD }
 
     /** 单次解析的游标和变量表, 先绑定类变量再解析方法声明. */
     private static final class Parser {
@@ -273,7 +310,8 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
                 expect('L');
                 String owner = owner();
                 expect(';');
-                if (INDEPENDENT_INTERFACES.contains(owner) || EXCLUSIVE_INTERFACES.contains(owner)) {
+                if (INDEPENDENT_INTERFACES.contains(owner) || EXCLUSIVE_INTERFACES.contains(owner)
+                        || context == Context.CLASS && platformArity(owner) != 0) {
                     throw new IllegalArgumentException();
                 }
                 bounds.put(name, "L" + owner + ";");
@@ -361,7 +399,8 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
                 }
                 expect('>');
                 source += "<" + String.join(", ", arguments) + ">";
-            } else if (context != Context.DECLARATION && (depth == 0 || arity(owner) != 0)) {
+            } else if (context != Context.DECLARATION
+                    && (depth == 0 && context != Context.CLASS || arity(owner) != 0)) {
                 throw new IllegalArgumentException();
             }
             expect(';');

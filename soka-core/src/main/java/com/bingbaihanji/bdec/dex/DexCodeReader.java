@@ -208,10 +208,15 @@ final class DexCodeReader {
                 id = tables.fields.nextIndex(cursor, id, i == 0 || i == statics);
                 int ref = tables.fields.at(id);
                 int access = uleb(cursor);
-                require(dex.getChar(ref) == ownerId && validFieldFlags(access & ~AccessFlags.ACC_SYNTHETIC, i < statics));
+                require(dex.getChar(ref) == ownerId);
                 String name = tables.memberText(dex.getInt(ref + 4), MAX_MEMBER_NAME);
                 String descriptor = tables.typeText(dex.getChar(ref + 2));
                 require(!name.isEmpty() && DexTypes.validType(descriptor));
+                // 枚举常量的专属标志只在本类同型的公开静态常量上有效.
+                boolean constant = i < statics && (flags & AccessFlags.ACC_ENUM) != 0
+                        && descriptor.equals("L" + owner + ";") && access == (AccessFlags.ACC_ENUM
+                        | AccessFlags.ACC_PUBLIC | AccessFlags.ACC_STATIC | AccessFlags.ACC_FINAL);
+                require(constant || validFieldFlags(access & ~AccessFlags.ACC_SYNTHETIC, i < statics));
                 textBudget -= name.length() + descriptor.length();
                 require(textBudget >= 0);
                 members.add(new DexHierarchy.Member(owner, name, descriptor, access));
@@ -404,7 +409,7 @@ final class DexCodeReader {
     // 严格类模式: 依赖尚未完整表达的元数据时不构造残缺类壳. 只扫描一次声明表.
     private DexClassLayout layout(int entry) {
         int flags = dex.getInt(entry + 4);
-        require(DexMemberClass.validClassFlags(flags));
+        require(DexMemberClass.validClassFlags(flags) || DexInterfaceDeclaration.annotation(flags));
         boolean iface = (flags & AccessFlags.ACC_INTERFACE) != 0;
         String parent = tables.classOwner(dex.getInt(entry + 8));
         require(!iface || parent.equals("java/lang/Object"));
@@ -421,17 +426,19 @@ final class DexCodeReader {
         int direct = offset == 0 ? 0 : uleb(cursor);
         int virtual = offset == 0 ? 0 : uleb(cursor);
         require(statics <= 128 - instances && direct <= 128 - virtual);
-        require(iface ? statics + instances + direct == 0 && dex.getInt(entry + 28) == 0 : direct > 0);
+        require(iface ? statics + instances == 0 && dex.getInt(entry + 28) == 0 : direct > 0);
         var annotations = declaredAnnotations(dex.getInt(entry + 20), direct + virtual, header);
         var members = new ArrayList<DexClassLayout.Field>();
         var encoded = staticInitializers(dex.getInt(entry + 28), statics);
         var fieldTypes = fieldSignatures(dex.getInt(entry + 20), statics + instances, true);
-        var declared = readFields(cursor, statics, instances, encoded, owner, iface, members, fieldTypes);
+        var declared = readFields(cursor, statics, instances, encoded, owner, iface, members, fieldTypes, entry);
         require(fieldTypes.isEmpty());
-        require(declared.size() == statics + instances);
+        // 仅非静态成员允许隐藏一个合成外围字段. 随后每个构造器都必须证明它的真实保存指令.
+        require(declared.size() + (header.capturesOuter() ? 1 : 0) == statics + instances);
         var declarations = new HashMap<Integer, Integer>();
         var pending = new ArrayList<DexClassLayout.Method>();
         var signatures = new LinkedHashSet<String>();
+        var bridges = new HashSet<String>();
         boolean constructor = false;
         int index = 0;
         int budget = 65536;
@@ -444,10 +451,15 @@ final class DexCodeReader {
             require((i < direct) == ((access & DIRECT_FLAGS) != 0));
             if (code == 0) {
                 require((flags & AccessFlags.ACC_ABSTRACT) != 0 && (access & NO_CODE) == AccessFlags.ACC_ABSTRACT);
-                require((access & ~(AccessFlags.ACC_ABSTRACT | AccessFlags.ACC_PUBLIC | AccessFlags.ACC_PROTECTED)) == 0);
-                require(!iface || access == (AccessFlags.ACC_PUBLIC | AccessFlags.ACC_ABSTRACT));
+                int declaration = access & ~AccessFlags.ACC_VARARGS;
+                require((declaration & ~(AccessFlags.ACC_ABSTRACT | AccessFlags.ACC_PUBLIC
+                        | AccessFlags.ACC_PROTECTED)) == 0);
+                require(!iface || declaration == (AccessFlags.ACC_PUBLIC | AccessFlags.ACC_ABSTRACT));
             } else {
-                require(!iface && (access & NO_CODE) == 0);
+                require((access & NO_CODE) == 0);
+                if (iface) {
+                    DexInterfaceDeclaration.verifyBody(access, contracts);
+                }
                 tables.checkData(code, 16);
                 int size = dex.getInt(code + 12);
                 require(code % 4 == 0 && size > 0 && size <= budget);
@@ -464,13 +476,21 @@ final class DexCodeReader {
                 require(DexTypes.validName(name) && validMethodFlags(access));
             }
             // Java 不允许仅靠返回类型重载, 也不能在生成时覆盖已有位置表.
-            require(signatures.add(name + descriptor.substring(0, descriptor.indexOf(')') + 1)));
+            String key = name + descriptor.substring(0, descriptor.indexOf(')') + 1);
+            if (iface && code != 0) {
+                DexClassLayout.Method.inheritedKey(key);
+            }
+            if (DexCovariantBridge.bridge(access)) {
+                require(!iface && !parent.equals("java/lang/Object") && bridges.add(key));
+            } else {
+                require(signatures.add(key));
+            }
             var metadata = annotations.remove(index);
             require(metadata == null || !name.equals("<clinit>"));
             pending.add(new DexClassLayout.Method(name + descriptor, access, code,
                     MethodTypeDesc.ofDescriptor(descriptor), metadata == null ? Annotations.EMPTY : metadata));
         }
-        require(constructor != iface && annotations.isEmpty());
+        require(constructor != iface && annotations.isEmpty() && signatures.containsAll(bridges));
         return new DexClassLayout(flags, parent, contracts, header, List.copyOf(members), List.copyOf(pending),
                 method -> readCode(method.offset(), method.flags(), method.proto(), declared, entry, declarations,
                         method.annotations()));
@@ -483,6 +503,10 @@ final class DexCodeReader {
 
     private Optional<DexCode> findMethod(int classEntry, String name, MethodTypeDesc proto, DexDiagnostic.Progress progress) {
         int ownerId = dex.getInt(classEntry);
+        // 成员枚举的值工厂并不总带 synthetic 标志, 不能按普通成员发布. 注解损坏也不能绕过.
+        if ((dex.getInt(classEntry + 4) & AccessFlags.ACC_ENUM) != 0) {
+            require(!tables.classOwner(ownerId).contains("$"));
+        }
         int offset = dex.getInt(classEntry + 24);
         if (offset == 0) {
             return Optional.empty();
@@ -498,7 +522,7 @@ final class DexCodeReader {
         boolean isInterface = (dex.getInt(classEntry + 4) & AccessFlags.ACC_INTERFACE) != 0;
         var encoded = staticInitializers(dex.getInt(classEntry + 28), statics);
         var declared = readFields(cursor, statics, instances, encoded, ownerId, isInterface, null,
-                fieldSignatures(dex.getInt(classEntry + 20), statics + instances, false));
+                fieldSignatures(dex.getInt(classEntry + 20), statics + instances, false), classEntry);
 
         // 两组方法各自从索引 0 开始累加差值, 不能沿用上一组的末尾索引.
         int index = 0;
@@ -555,7 +579,9 @@ final class DexCodeReader {
             int pc = DexConstructorPairs.firstCall(words);
             if (pc >= 0) {
                 var target = result.methods().get(Short.toUnsignedInt(words[pc + 1]));
-                require(target != null && target.owner().equals(parent));
+                // 这里只约束首调用的所有者. 同类委托须在发射前进一步验证终点和字段初始化.
+                require(target != null && target.name().equals("<init>")
+                        && (target.owner().equals(parent) || target.owner().equals(tables.classOwner(ownerId))));
             } else {
                 // 匿名回调允许先保存捕获变量, 由 DexCapturedAction 另行核准完整构造序列.
                 require(parent.equals("java/lang/Object"));
@@ -590,7 +616,8 @@ final class DexCodeReader {
     private Map<Integer, DexCode.Field> readFields(ByteBuffer cursor, int statics, int instances,
                                                    List<DexEncodedValue> encoded,
                                                    int ownerId, boolean isInterface, List<DexClassLayout.Field> members,
-                                                   Map<Integer, String> signatures) {
+                                                   Map<Integer, String> signatures, int classEntry) {
+        DexClassVariables scope = null;
         int count = statics + instances;
         boolean collect = !isInterface && count <= MAX_FIELD_DECLARATIONS;
         var firstIds = new HashMap<String, Integer>();
@@ -629,7 +656,16 @@ final class DexCodeReader {
                 String source = "";
                 if (signature != null) {
                     try {
-                        source = DexFieldSignature.parse(signature, descriptor);
+                        // 静态字段不共享类变量. 仅按需解析声明, 不让无关的类注解阻断普通字段读取.
+                        if (!isStatic && scope == null) {
+                            try {
+                                scope = DexClassVariables.parse(classSignature(classEntry));
+                            } catch (IllegalArgumentException unsupported) {
+                                scope = DexClassVariables.EMPTY;
+                            }
+                        }
+                        source = isStatic ? DexFieldSignature.parse(signature, descriptor)
+                                : DexFieldSignature.parse(signature, descriptor, scope);
                     } catch (IllegalArgumentException unsupported) {
                         // 单方法不使用未证实的泛型推断, 整类不能悄悄擦除原签名.
                         if (members != null) {
@@ -735,7 +771,7 @@ final class DexCodeReader {
         return result;
     }
 
-    // 整类不能忽略声明注解. 仅接受已消费的签名, 直接成员列表或完整的一对外围声明.
+    // 整类不能忽略声明注解. 仅接受已消费的签名, 直接成员列表及成对的外围声明.
     private DexClassHeader classHeader(int entry) {
         int directory = dex.getInt(entry + 20);
         if (directory == 0) {
@@ -748,25 +784,40 @@ final class DexCodeReader {
         }
         tables.checkData(set, 4);
         int size = dex.getInt(set);
-        require(set % 4 == 0 && size >= 0 && size <= 2);
-        if (size == 0) {
-            return DexClassHeader.EMPTY;
+        require(set % 4 == 0 && size >= 0 && size <= 4);
+        tables.checkData(set, 4 + 4 * size);
+        int previous = -1;
+        String signature = "";
+        List<String> members = List.of();
+        boolean inner = false;
+        boolean enclosing = false;
+        // 同一成员既可被外层声明, 也可拥有自己的成员. 每种系统注解必须完整且唯一.
+        for (int i = 0; i < size; i++) {
+            int offset = dex.getInt(set + 4 + 4 * i);
+            tables.checkData(offset, 3);
+            var cursor = dex.duplicate().position(offset);
+            require(cursor.get() == 2);
+            int type = uleb(cursor);
+            require(type > previous);
+            previous = type;
+            switch (tables.classOwner(type)) {
+                case "dalvik/annotation/Signature" -> {
+                    require(signature.isEmpty());
+                    signature = readSignature(cursor);
+                }
+                case "dalvik/annotation/MemberClasses" -> {
+                    require(members.isEmpty());
+                    members = annotationTypes(cursor);
+                }
+                case "dalvik/annotation/EnclosingClass" -> enclosing = true;
+                case "dalvik/annotation/InnerClass" -> inner = true;
+                default -> throw new IllegalArgumentException();
+            }
         }
-        if (size == 2) {
-            var member = enclosure(entry, tables.classOwner(dex.getInt(entry))).map(Enclosure::member);
-            return new DexClassHeader("", List.of(), member.orElseThrow(IllegalArgumentException::new));
-        }
-        tables.checkData(set + 4, 4);
-        int offset = dex.getInt(set + 4);
-        tables.checkData(offset, 3);
-        var cursor = dex.duplicate().position(offset);
-        require(cursor.get() == 2);
-        int type = uleb(cursor);
-        if (tables.typeMatches(type, "Ldalvik/annotation/Signature;")) {
-            return new DexClassHeader(readSignature(cursor), List.of(), null);
-        }
-        require(tables.typeMatches(type, "Ldalvik/annotation/MemberClasses;"));
-        return new DexClassHeader("", annotationTypes(cursor), null);
+        require(inner == enclosing);
+        var member = inner ? enclosure(entry, tables.classOwner(dex.getInt(entry))).map(Enclosure::member)
+                .orElseThrow(IllegalArgumentException::new) : null;
+        return new DexClassHeader(signature, members, member);
     }
 
     // 整类模式拒绝不属于本类的方法, 类级注解由 classHeader 单独核准.
@@ -793,10 +844,44 @@ final class DexCodeReader {
             int set = dex.getInt(entry + 4);
             tables.checkData(set, 4);
             require(dex.getInt(set) > 0 && dex.getInt(set) <= 2);
-            result.put(method, readAnnotations(set, true));
+            if (header.capturesOuter() && implicitParameters(method, set, header.member())) {
+                result.put(method, Annotations.EMPTY);
+            } else {
+                result.put(method, readAnnotations(set, true));
+            }
             previous = method;
         }
         return result;
+    }
+
+    // D8 为成员构造器保存的隐式首参必须是 final mandated, 其余参数不能丢失标志或名字.
+    private boolean implicitParameters(int id, int set, DexMemberClass member) {
+        if (dex.getInt(set) != 1 || set % 4 != 0) {
+            return false;
+        }
+        tables.checkData(set, 8);
+        int offset = dex.getInt(set + 4);
+        tables.checkData(offset, 3);
+        var cursor = dex.duplicate().position(offset);
+        if (cursor.get() != 2 || !tables.typeMatches(uleb(cursor), "Ldalvik/annotation/MethodParameters;")) {
+            return false;
+        }
+        int method = tables.methods.at(id);
+        require(tables.stringMatches(dex.getInt(method + 4), "<init>"));
+        var proto = MethodTypeDesc.ofDescriptor(tables.referenceDescriptor(dex.getChar(method + 2)));
+        int count = proto.parameterCount();
+        require(count > 0 && proto.parameterType(0).descriptorString().equals("L" + member.enclosing() + ";"));
+        require(uleb(cursor) == 2 && tables.stringMatches(uleb(cursor), "accessFlags"));
+        require(cursor.get() == 0x1c && uleb(cursor) == count);
+        for (int i = 0; i < count; i++) {
+            var flag = DexEncodedValue.read(cursor, tables::stringLiteral, tables::typeText);
+            require("I".equals(flag.valueType()) && flag.bits() == (i == 0 ? 0x8010 : 0));
+        }
+        require(tables.stringMatches(uleb(cursor), "names") && cursor.get() == 0x1c && uleb(cursor) == count);
+        for (int i = 0; i < count; i++) {
+            require(cursor.get() == 0x1e);
+        }
+        return true;
     }
 
     // 只读取目标方法的系统注解. 不能从调用名称猜测受检异常或静默丢失损坏的声明.
@@ -943,7 +1028,7 @@ final class DexCodeReader {
                 String descriptor = tables.typeText(id);
                 require(DexTypes.validType(descriptor));
                 allocations.put(id, descriptor.startsWith("[") ? descriptor : tables.classOwner(id));
-            } else if (op == 0x22) {
+            } else if (op == 0x1c || op == 0x22) {
                 allocations.computeIfAbsent(Short.toUnsignedInt(units[pc + 1]), tables::classOwner);
             } else if ((op == 0x23 || DexFilledArray.supports(op)) && units.length <= 512) {
                 int id = Short.toUnsignedInt(units[pc + 1]);
@@ -1052,7 +1137,7 @@ final class DexCodeReader {
             case 0 -> word == 0 ? 1 : 0;
             case 7, 8, 9 -> op - 6; // move-object*
             case 0x0d, 0x1d, 0x1e, 0x27 -> 1; // move-exception, monitor-*, throw
-            case 0x1a, 0x1f, 0x20, 0x22 -> 2; // const-string, check-cast, instance-of, new-instance
+            case 0x1a, 0x1c, 0x1f, 0x20, 0x22 -> 2; // const-string, const-class, check-cast, instance-of, new-instance
             case 0x0a, 0x0b, 0x0c, 0x0e, 0x0f, 0x10, 0x11 -> 1; // move-result*, return*
             case 0x28, 0x29, 0x2a -> op - 0x28 + 1; // goto*
             case 0x24, 0x25, 0x26, 0x2b, 0x2c -> 3; // filled-new-array*, fill-array-data, switch

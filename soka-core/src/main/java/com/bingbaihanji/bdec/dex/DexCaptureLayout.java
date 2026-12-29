@@ -104,7 +104,7 @@ final class DexCaptureLayout {
     }
 
     // 窄整数各有独立写指令, 不能仅凭寄存器宽度判断.
-    private static int iput(String descriptor) {
+    static int iput(String descriptor) {
         return switch (descriptor.charAt(0)) {
             case 'I', 'F' -> 0x59;
             case 'J', 'D' -> 0x5a;

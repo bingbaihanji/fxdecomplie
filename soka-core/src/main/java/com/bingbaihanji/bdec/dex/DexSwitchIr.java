@@ -1,17 +1,19 @@
 package com.bingbaihanji.bdec.dex;
 
 import com.bingbaihanji.bdec.dex.DexRegisterIr.Step;
+import com.bingbaihanji.bdec.ir.IrInstruction;
 import com.bingbaihanji.bdec.ir.Variable;
+import com.bingbaihanji.bdec.type.JavaType;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.TreeMap;
 
-/** 每个 switch 目标必须是独立的直线区域, 以 return 或跳至同一个共享 return 结束. */
+/** 每个目标是独立的直线区域. 共享计算只记录一次, join 始终指向真实返回指令. */
 record DexSwitchIr(List<Step> prefix, int pc, Variable selector, List<Arm> arms, int join,
-                   List<Integer> offsets) implements DexRegisterIr.Program {
-    /** exit 是本臂的末条指令, returnPc 是该路径实际执行的返回指令. */
+                   List<Step> tail, List<Integer> offsets) implements DexRegisterIr.Program {
+    /** exit 对应显式出口, 自然落入尾部的臂以共享返回地址标识. */
     record Arm(List<Integer> keys, boolean fallback, List<Step> steps, int exit, int returnPc, Variable value) {
         // 直接返回时两个地址相同, 仅 goto 需要生成 break.
         boolean jump() {
@@ -19,6 +21,7 @@ record DexSwitchIr(List<Step> prefix, int pc, Variable selector, List<Arm> arms,
         }
     }
 
+    // 按物理地址划分臂, 跳转目标必须在后续解码中得到独立的边界证明.
     static Optional<DexRegisterIr.Program> decode(short[] words, int pc, Variable[] values, List<Step> prefix) {
         var table = DexSwitchPayload.read(words, pc, values.length).orElse(null);
         if (table == null || values[table.register()] == null) {
@@ -47,7 +50,7 @@ record DexSwitchIr(List<Step> prefix, int pc, Variable selector, List<Arm> arms,
             int start = entry.getKey();
             Integer next = keys.higherKey(start);
             int end = next == null ? last + 1 : next;
-            var arm = readArm(words, start, end, last, values.clone(), arms.size() + 1, offsets,
+            var arm = readArm(words, start, end, last, join, values.clone(), arms.size() + 1, offsets,
                     entry.getValue(), start == fallback);
             if (arm == null) {
                 return Optional.empty();
@@ -62,31 +65,48 @@ record DexSwitchIr(List<Step> prefix, int pc, Variable selector, List<Arm> arms,
             }
             arms.add(arm);
         }
+        List<Step> tail = List.of();
         if (join >= 0) {
-            // 只认可独立解码出的 return, 不能跳入恰好含有 0x0f 的操作数.
+            // 只认可独立解码出的汇合点, 不能跳入操作数或其他 case 的入口.
             if (joinIndex < 0) {
                 return Optional.empty();
+            }
+            if ((words[join] & 255) != 0x0f) {
+                if (join <= keys.lastKey()) {
+                    return Optional.empty();
+                }
+                tail = readTail(words, join, last, values.clone(), arms, offsets);
+                if (tail.isEmpty()) {
+                    return Optional.empty();
+                }
+                join = last;
             }
             // 该臂没有 break, 必须最后发射才能直接落到共享返回. 偏移表仍按原地址排列.
             arms.add(arms.remove(joinIndex));
         }
         return Optional.of(new DexSwitchIr(List.copyOf(prefix), pc, values[table.register()], List.copyOf(arms),
-                join, List.copyOf(offsets)));
+                join, tail, List.copyOf(offsets)));
     }
 
     // 即使共享 return, 每条路径也只能读取本臂寄存器快照中的返回值.
-    private static Arm readArm(short[] words, int pc, int end, int last, Variable[] values, int block,
+    private static Arm readArm(short[] words, int pc, int end, int last, int join, Variable[] values, int block,
                                List<Integer> offsets, List<Integer> keys, boolean fallback) {
         var steps = new ArrayList<Step>();
         while (pc < end) {
             int op = words[pc] & 255;
+            if (pc == join && op != 0x0f) {
+                return end == last + 1 ? incoming(keys, fallback, steps, pc, join) : null;
+            }
             int id = offsets.size();
             offsets.add(pc);
             boolean jump = op >= 0x28 && op <= 0x2a;
             if (op == 0x0f || jump) {
-                int returnPc = jump ? forwardReturn(words, pc, end, last) : pc;
+                int returnPc = jump ? forwardTarget(words, pc, end, last) : pc;
                 if (returnPc < 0 || !jump && pc + 1 != end) {
                     return null;
+                }
+                if (jump && (words[returnPc] & 255) != 0x0f) {
+                    return incoming(keys, fallback, steps, pc, returnPc);
                 }
                 int reg = Short.toUnsignedInt(words[returnPc]) >>> 8;
                 if (reg >= values.length || values[reg] == null) {
@@ -109,8 +129,65 @@ record DexSwitchIr(List<Step> prefix, int pc, Variable selector, List<Arm> arms,
         return null;
     }
 
+    // 计算尾只接受显式赋值的前驱. 暂用尾部入口关联各臂, 汇合后再绑定真实返回地址.
+    private static Arm incoming(List<Integer> keys, boolean fallback, List<Step> steps, int exit, int target) {
+        if (steps.isEmpty()) {
+            return null;
+        }
+        var value = (Variable) steps.getLast().instruction().resultValue();
+        return new Arm(List.copyOf(keys), fallback, List.copyOf(steps), exit, target, value);
+    }
+
+    // 各臂最后写入同一槽才能合并. 其他被任一前驱覆盖的槽不可继续引用分支前的旧值.
+    private static List<Step> readTail(short[] words, int start, int last, Variable[] values,
+                                       List<Arm> arms, List<Integer> offsets) {
+        int slot = -1;
+        for (int i = 0; i < arms.size(); i++) {
+            var arm = arms.get(i);
+            if (arm.returnPc() != start) {
+                continue;
+            }
+            if (slot >= 0 && slot != arm.value().slot()) {
+                return List.of();
+            }
+            slot = arm.value().slot();
+            for (var step : arm.steps()) {
+                values[((Variable) step.instruction().resultValue()).slot()] = null;
+            }
+            arms.set(i, new Arm(arm.keys(), arm.fallback(), arm.steps(), arm.jump() ? arm.exit() : last,
+                    last, arm.value()));
+        }
+        var joined = new Variable(slot, -1, JavaType.INT, false, slot);
+        joined.setName("joined");
+        values[slot] = joined;
+        var tail = new ArrayList<Step>();
+        boolean used = false;
+        int block = arms.size() + 1;
+        for (int pc = start; pc < last;) {
+            int width = DexIntDecoder.width(words[pc] & 255);
+            if (width == 0 || pc + width > last) {
+                return List.of();
+            }
+            var step = DexIntDecoder.decode(words, pc, offsets.size(), block, values);
+            if (step == null) {
+                return List.of();
+            }
+            used |= step.instruction().operands().contains(joined);
+            tail.add(step);
+            offsets.add(pc);
+            pc += width;
+        }
+        var result = DexIntDecoder.read(values, Short.toUnsignedInt(words[last]) >>> 8);
+        if (!used || result == null) {
+            return List.of();
+        }
+        tail.add(new Step(IrInstruction.returnInsn(offsets.size(), result, last, block), null, null));
+        offsets.add(last);
+        return List.copyOf(tail);
+    }
+
     // 只允许完整终结本臂的前向 goto. 先校验相对距离再相加, 避免 32 位偏移溢出.
-    private static int forwardReturn(short[] words, int pc, int end, int last) {
+    private static int forwardTarget(short[] words, int pc, int end, int last) {
         int distance = switch (words[pc] & 255) {
             case 0x28 -> end - pc == 1 ? words[pc] >> 8 : -1;
             case 0x29 -> end - pc == 2 && words[pc] == 0x29 ? words[pc + 1] : -1;
@@ -121,7 +198,6 @@ record DexSwitchIr(List<Step> prefix, int pc, Variable selector, List<Arm> arms,
         if (distance < end - pc || distance > last - pc) {
             return -1;
         }
-        int target = pc + distance;
-        return (words[target] & 255) == 0x0f ? target : -1;
+        return pc + distance;
     }
 }

@@ -13,7 +13,7 @@ import static com.bingbaihanji.bdec.dex.DexChecks.require;
 final class DexGenericBindings {
     private final DexWorkspace workspace;
     private final String caller;
-    private final Map<String, List<String>> classes = new HashMap<>();
+    private final Map<String, DexClassVariables> classes = new HashMap<>();
     private final Map<String, DexGenericSignature.Parent> parents = new HashMap<>();
     private final HashSet<String> resolving = new HashSet<>();
     private int budget = 65_536;
@@ -24,14 +24,34 @@ final class DexGenericBindings {
         this.caller = caller;
     }
 
-    // 只在实际出现自定义参数化类时解析其声明. 平台类继续由已核准的签名表处理.
+    // 静态方法传空列表, 实例方法按声明类取回完整擦除表并核对形参顺序.
     DexGenericSignature parse(String signature, MethodTypeDesc proto, List<String> variables) {
-        return DexGenericSignature.parse(signature, proto, variables, name -> variables(name).size(),
+        require(variables != null);
+        var scope = variables.isEmpty() ? DexClassVariables.EMPTY : scope(caller);
+        require(scope.names().equals(variables));
+        return parse(signature, proto, scope);
+    }
+
+    /** 抽象方法和调用目标直接传入声明类作用域, 不借用调用方的同名变量. */
+    DexGenericSignature parse(String signature, MethodTypeDesc proto, DexClassVariables scope) {
+        return DexGenericSignature.method(signature, proto, scope, this::unboundedArity,
                 name -> workspace.verifySignatureType(name, caller));
+    }
+
+    // 元数证据不能证明自定义实参满足上界, 也不能将交叉上界简化为首界.
+    private int unboundedArity(String owner) {
+        var scope = scope(owner);
+        require(!scope.prefix().contains(" extends "));
+        return scope.bounds().size();
     }
 
     // 类变量按声明顺序对应接收者实参. 未提供声明的类没有可推断的泛型元数.
     List<String> variables(String owner) {
+        return scope(owner).names();
+    }
+
+    // 以声明类为键缓存完整作用域, 保留原有解析预算和环检查.
+    private DexClassVariables scope(String owner) {
         var known = classes.get(owner);
         if (known != null) {
             return known;
@@ -40,18 +60,18 @@ final class DexGenericBindings {
         try {
             String signature = workspace.classSignature(owner);
             require((budget -= signature.length() + 1) >= 0);
-            List<String> names;
+            DexClassVariables scope;
             if (signature.isEmpty() || workspace.genericParent(owner).equals("java/lang/Object")) {
-                names = DexGenericSignature.classVariables(signature);
+                scope = DexClassVariables.parse(signature);
             } else {
                 var parent = DexGenericSignature.parent(signature, workspace.genericParent(owner),
-                        name -> variables(name).size(), name -> workspace.verifySignatureType(name, caller),
+                        this::unboundedArity, name -> workspace.verifySignatureType(name, caller),
                         workspace.genericInterface(owner));
                 parents.put(owner, parent);
-                names = parent.variables();
+                scope = DexClassVariables.unbounded(parent.variables());
             }
-            classes.put(owner, names);
-            return names;
+            classes.put(owner, scope);
+            return scope;
         } finally {
             resolving.remove(owner);
         }
@@ -92,8 +112,10 @@ final class DexGenericBindings {
         require(receiver == null || !receiver.endsWith("[]"));
         String owner = receiver == null ? null : receiver.split("<", 2)[0].replace('.', '/');
         var resolved = workspace.genericTarget(target, caller, op, owner, arguments);
-        List<String> variables = receiver == null ? List.of() : variables(resolved.owner());
-        var declaration = parse(resolved.signature(), MethodTypeDesc.ofDescriptor(target.descriptor()), variables);
+        var scope = receiver == null ? DexClassVariables.EMPTY : scope(resolved.owner());
+        require(!scope.prefix().contains(" & "));
+        var variables = scope.names();
+        var declaration = parse(resolved.signature(), MethodTypeDesc.ofDescriptor(target.descriptor()), scope);
         require(declaration.parameters().size() == arguments.size() && !declaration.prefix().contains(" & "));
         var bindings = new HashMap<String, String>();
         if (receiver != null) {

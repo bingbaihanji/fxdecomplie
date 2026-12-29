@@ -1,9 +1,10 @@
 package com.bingbaihanji.bdec.dex;
 
+import com.bingbaihanji.bdec.dex.DexRegionJoins.Join;
+
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -19,6 +20,7 @@ final class DexLoopRegions {
     private final String result;
     // 仅由输出器维护文本, 行号和生成名称.
     private final DexLoopOutput output;
+    private final DexRegionJoins joins;
     private final short[] words;
     private final Map<Integer, BitSet> live;
     private final Map<Integer, DexExceptionGraph.Node> nodes = new HashMap<>();
@@ -31,8 +33,7 @@ final class DexLoopRegions {
     private DexTryPrefix prefix;
     private Join fastExit;
     private int normalEnd;
-    private DexFrontend.Preview throwExit;
-    private int checks;
+    private DexGuardExits failures;
     private ForwardExit forward;
     // 末尾回跳之前内嵌的共享返回区间, 与循环体互斥.
     private DexLoopTail embedded;
@@ -51,6 +52,7 @@ final class DexLoopRegions {
         this.method = method;
         this.result = result;
         output = new DexLoopOutput(header, reserved);
+        joins = new DexRegionJoins(code, ssa, method, output, result);
         this.live = live;
         words = code.units();
         branches = new DexBranchRegion(nodes, previous, ssa, words);
@@ -85,7 +87,7 @@ final class DexLoopRegions {
         // 被忽略的 move-exception 不得覆盖共享后继仍要读取的值.
         int afterJump = prefix.normalEnd() + nodes.get(prefix.normalEnd()).width();
         require(!ssa.overwritten(afterJump, fallback).intersects(live.get(fallback)));
-        var join = new Join(start, exit, exit, initial);
+        var join = joins.at(start, exit, exit, initial);
         output.open("fastPath: {");
         if (guarded) {
             var branch = condition(before);
@@ -174,7 +176,7 @@ final class DexLoopRegions {
         output.close();
         output.append(method.segment(resume, plan.exit(), result, inside, false));
         int outside = plan.exit() + 1;
-        var join = new Join(plan.enter() + 1, outside, outside, slots);
+        var join = joins.at(plan.enter() + 1, outside, outside, slots);
         join.transfer(inside);
         output.mark(plan.exit(), true);
         for (int pc = plan.inner(); pc < plan.inner() + 3; pc++) {
@@ -212,18 +214,15 @@ final class DexLoopRegions {
             normalEnd = ssa.graph().nodes().stream().mapToInt(DexExceptionGraph.Node::pc)
                     .filter(pc -> DexLoopCatch.isReturn(words[pc] & 255)).max()
                     .orElseThrow(IllegalArgumentException::new) + 1;
+            failures = new DexGuardExits(ssa.graph(), words, normalEnd);
         }
         if (prefix == null) {
             sequence(0, normalEnd, slots, null);
         } else {
             sequence(prefix.exit(), words.length, fastPath(slots), null);
         }
-        if (normalEnd < words.length) {
-            require(throwExit != null && output.depth() == checks + 1);
-            for (int i = 0; i < checks; i++) {
-                output.close();
-            }
-            output.append(throwExit);
+        if (failures != null) {
+            failures.finish(output);
         }
         return finish(prefix != null ? prefix.protections() : guard == null ? List.of() : guard.protections());
     }
@@ -329,14 +328,9 @@ final class DexLoopRegions {
                 pc = target;
                 continue;
             }
-            if (target == normalEnd && normalEnd < words.length) {
-                // 正常路径逐层深入且最终返回. 共享抛出尾部的每条入边都须生成相同实参.
-                require(start == 0 && end == normalEnd && frame == null && output.depth() == checks + 1 && checks < 16);
-                var part = method.segment(target, words.length, result, state.copy(), true);
-                require(throwExit == null || throwExit.source().equals(part.source()));
-                throwExit = part;
-                output.open("if (" + DexPureChoice.predicate(state, test, true) + ") {");
-                checks++;
+            if (failures != null && target >= normalEnd) {
+                require(start == 0 && end == normalEnd && frame == null);
+                failures.emit(test, state, method, result, output);
                 pc += 2;
                 continue;
             }
@@ -354,20 +348,23 @@ final class DexLoopRegions {
                     && DexLoopCatch.isReturn(words[target - 1] & 255)) {
                 output.open("if (" + DexPureChoice.predicate(state, test, true) + ") {");
                 var selected = state.copy();
-                var second = previous.get(target - 1);
-                if (second.pc() >= pc + 2 && second.next().size() == 2) {
-                    // 两个条件都跳到同一正文, 仅连续落空时提前返回. 第二次求值不能提升到外层.
-                    require(code.handlers().isEmpty() && (frame != null || start == 0 && end == words.length));
-                    require(second.next().getLast() == target);
-                    // 共享正文沿用首次判断前的快照, 因此不允许第二次求值改变其活跃输入.
-                    require(!ssa.overwritten(pc + 2, second.pc()).intersects(live.get(target)));
-                    output.append(method.segment(pc + 2, second.pc(), result, selected, false));
-                    output.mark(second.pc(), false);
-                    output.open("if (" + DexPureChoice.predicate(selected, condition(second.pc()), true) + ") {");
-                    output.append(method.segment(target - 1, target, result, selected, true));
-                    output.close();
+                var conditions = code.handlers().isEmpty() ? branches.returnGuards(pc, target) : List.<Integer>of();
+                if (!conditions.isEmpty()) {
+                    // 每个条件只在之前各项都成立时求值, 保留各段局部定义的嵌套作用域.
+                    int fromGuard = pc + 2;
+                    for (int check : conditions) {
+                        output.append(method.segment(fromGuard, check, result, selected, false));
+                        output.mark(check, false);
+                        String predicate = DexPureChoice.predicate(selected, condition(check), true);
+                        output.open("if (" + predicate + ") {");
+                        fromGuard = check + 2;
+                    }
+                    output.append(method.segment(fromGuard, target, result, selected, true));
+                    for (int ignored : conditions) {
+                        output.close();
+                    }
                 } else if (exceptional != null || frame == null && code.handlers().isEmpty()
-                        && (containsLoop(pc, target) || nodes.get(pc + 2).next().size() == 2)) {
+                        && (containsLoop(pc, target) || branches.hasBranch(pc + 2, target - 1))) {
                     selected = sequence(pc + 2, target - 1, selected, frame);
                     output.append(method.segment(target - 1, target, result, selected, true));
                 } else {
@@ -516,7 +513,7 @@ final class DexLoopRegions {
                 pc = merge;
                 continue;
             }
-            var join = new Join(pc, merge, merge, state);
+            var join = joins.at(pc, merge, merge, state);
             int thenStart = pc + 2;
             String predicate = DexPureChoice.predicate(state, test, true);
             if (diamond && skipped) {
@@ -524,7 +521,7 @@ final class DexLoopRegions {
                 output.open("if (" + DexPureChoice.predicate(state, test, false) + ") {");
                 output.mark(tail.pc(), true);
                 join.transfer(sequence(target, merge, state.copy(), frame));
-                if (!join.changes.isEmpty()) {
+                if (join.changed()) {
                     output.nextArm("else");
                     join.transfer(state);
                 }
@@ -554,7 +551,7 @@ final class DexLoopRegions {
             if (diamond) {
                 output.mark(tail.pc(), true);
             }
-            if (diamond || !join.changes.isEmpty()) {
+            if (diamond || join.changed()) {
                 output.nextArm("else");
                 join.transfer(diamond ? sequence(target, merge, state.copy(), frame) : state);
             }
@@ -602,15 +599,15 @@ final class DexLoopRegions {
                                           DexTypedRegisters state, Frame frame) {
         require(forward == null && code.handlers().isEmpty());
         int target = test.target();
-        var out = new Join(pc, merge, merge, state);
-        var entry = new Join(pc, target, target, state);
+        var out = joins.at(pc, merge, merge, state);
+        var entry = joins.at(pc, target, target, state);
         forward = new ForwardExit(jump, output.freshName(), out);
         output.open(forward.label() + ": {");
         output.open("if (" + DexPureChoice.predicate(state, test, true) + ") {");
         entry.transfer(sequence(pc + 2, target, state.copy(), frame));
-        require(out.ready);
+        require(out.ready());
         forward = null;
-        if (!entry.changes.isEmpty()) {
+        if (entry.changed()) {
             output.nextArm("else");
             entry.transfer(state);
         }
@@ -647,10 +644,10 @@ final class DexLoopRegions {
         for (int ignored : tests) {
             output.close();
         }
-        var join = new Join(bodyStart, merge, merge, state);
+        var join = joins.at(bodyStart, merge, merge, state);
         output.open("if (" + flag + ") {");
         join.transfer(sequence(bodyStart, merge, state.copy(), frame));
-        if (!join.changes.isEmpty()) {
+        if (join.changed()) {
             output.nextArm("else");
             join.transfer(state);
         }
@@ -664,8 +661,8 @@ final class DexLoopRegions {
         var tail = previous.get(bodyEnd);
         require(bodyEnd == exit || isGoto(tail.pc()));
         require(loop.latches().contains(tail.pc()) && tail.next().getLast() == loop.header());
-        var entry = new Join(loop.header(), bodyEnd, loop.header(), state);
-        var out = new Join(loop.header(), prefix == null ? bodyEnd : exit, exit, state);
+        var entry = joins.at(loop.header(), bodyEnd, loop.header(), state);
+        var out = joins.at(loop.header(), prefix == null ? bodyEnd : exit, exit, state);
         String label = layout.labeled().contains(loop.header()) ? output.freshName() : "";
         var frame = new Frame(entry, out, prefix == null ? exit : bodyEnd, consumesElement(loop, exit),
                 loop.exits(), parent, label);
@@ -674,7 +671,7 @@ final class DexLoopRegions {
             exceptional = new ArrayList<>();
             for (var arm : guard.arms()) {
                 var handler = arm.handler();
-                var snapshot = new Join(loop.header(), handler.end(), handler.target(), entry.state);
+                var snapshot = joins.at(loop.header(), handler.end(), handler.target(), entry.state);
                 // Java 不分析异常发生前必经的赋值, 每臂必须有独立的入口定义.
                 snapshot.transfer(entry.state);
                 exceptional.add(snapshot);
@@ -698,7 +695,7 @@ final class DexLoopRegions {
         if (guard != null) {
             emitCatch(exit, out);
         }
-        require(out.ready);
+        require(out.ready());
         return out.state;
     }
 
@@ -753,59 +750,6 @@ final class DexLoopRegions {
         }
         exceptional = null;
         output.close();
-    }
-
-    /** 仅为本区间内重定义且在目标处活跃的槽分配 PHI, 每个前驱均须提供可赋值的值. */
-    private final class Join {
-        private final int pc;
-        private final DexTypedRegisters state;
-        private final BitSet changes;
-        private boolean ready;
-
-        // 清除作用域内临时定义, 防止错误沿用执行前的寄存器或残缺宽值.
-        Join(int start, int end, int pc, DexTypedRegisters before) {
-            this.pc = pc;
-            state = before.copy();
-            changes = ssa.overwritten(start, end);
-            changes.stream().forEach(state::invalidate);
-            changes.and(live.get(pc));
-            live.get(pc).stream().forEach(slot -> ssa.verifyLive(pc, slot));
-        }
-
-        // 先保存所有 RHS 再提交, 避免交叉 move 或共享旧定义被顺序赋值破坏.
-        boolean transfer(DexTypedRegisters incoming) {
-            var copies = new ArrayList<String>();
-            var pendingWrites = new HashSet<String>();
-            for (int slot = changes.nextSetBit(0); slot >= 0; slot = changes.nextSetBit(slot + 1)) {
-                String actual = incoming.descriptor(slot);
-                String type = ready ? state.descriptor(slot) : actual;
-                if (!ready && actual.length() > 1) {
-                    // 泛型循环不能只凭擦除结果声明 PHI, 避免把类型变量改写成 Object.
-                    require(code.signature().isEmpty());
-                    type = ssa.loopReference(pc, slot);
-                }
-                require(ssa.acceptsType(actual, type));
-                String javaType = method.localType(type);
-                if (!ready) {
-                    String name = output.declare(javaType);
-                    state.put(slot, type, name);
-                }
-                String dest = state.read(slot, type);
-                String value = incoming.read(slot, actual);
-                if (!dest.equals(value)) {
-                    if (pendingWrites.contains(value)) {
-                        String saved = output.freshName();
-                        output.line(javaType + " " + saved + " = " + value + ";");
-                        value = saved;
-                    }
-                    pendingWrites.add(dest);
-                    copies.add(dest + " = " + value + ";");
-                }
-            }
-            copies.forEach(output::line);
-            ready = true;
-            return !copies.isEmpty();
-        }
     }
 
     // 拒绝把无条件跳转或返回误判为 if.

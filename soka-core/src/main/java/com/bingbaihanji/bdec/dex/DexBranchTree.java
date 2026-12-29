@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -11,6 +12,8 @@ import static com.bingbaihanji.bdec.dex.DexChecks.require;
 /** 无异常边的前向判定树. 各路径独立求值, 不把字段读取或调用提升到短路条件之前. */
 final class DexBranchTree {
     private final Map<Integer, DexExceptionGraph.Node> nodes = new HashMap<>();
+    // 按目标记录最后一条显式跳转, 区分可合流的提前返回和普通的两条返回路径.
+    private final Map<Integer, Integer> lastJump = new HashMap<>();
     private final Map<Integer, Integer> lines = new HashMap<>();
     private final Set<Integer> structural = new HashSet<>();
     private final StringBuilder text;
@@ -32,21 +35,37 @@ final class DexBranchTree {
         for (var node : graph.nodes()) {
             require(node.next().stream().allMatch(next -> next > node.pc()));
             nodes.put(node.pc(), node);
+            int op = words[node.pc()] & 255;
+            if (op >= 0x28 && op <= 0x2a) {
+                lastJump.put(node.next().getFirst(), node.pc());
+            }
         }
     }
 
     // 整张图必须被消费, 不发布包含不可达指令的部分结果.
     DexFrontend.Preview emit(DexTypedRegisters slots) {
-        path(0, slots, 1);
+        path(0, slots, 1, null);
         require(lines.keySet().equals(nodes.keySet()));
         return new DexFrontend.Preview(text.append("}\n").toString(), lines, structural, List.of());
     }
 
-    // 每个叶子都返回, 因而不必跨分支引入未初始化的合并局部变量.
-    private void path(int pc, DexTypedRegisters slots, int depth) {
+    /** 未提前返回的路径在此合流, 跳转行号等共享正文开始时再定位. */
+    private record Tail(int target, DexTypedRegisters inputs, List<Integer> jumps) {}
+
+    // 条件内的路径只能提前返回或转向同一个共享尾部, 不允许越过合流点.
+    private void path(int pc, DexTypedRegisters slots, int depth, Tail tail) {
         require(depth <= 16);
         int start = pc;
         while (true) {
+            if (tail != null) {
+                if (pc == tail.target()) {
+                    // 只有所有到达路径都未覆盖的定义才在外层可用, 包括宽值的高半槽.
+                    require(start == pc);
+                    tail.inputs().retain(slots);
+                    return;
+                }
+                require(pc < tail.target());
+            }
             require(--budget >= 0);
             var node = nodes.get(pc);
             int op = words[pc] & 255;
@@ -59,20 +78,44 @@ final class DexBranchTree {
                 var test = DexCondition.read(words, pc, registers).orElseThrow(IllegalArgumentException::new);
                 locate(pc, row, false);
                 line(depth, "if (" + DexPureChoice.predicate(slots, test, true) + ") {");
-                path(node.next().getFirst(), slots.copy(), depth + 1);
+                int target = test.target();
+                if (tail == null && guardedTail(pc, target)) {
+                    // 外层跳转保留原始输入, 顺序臂内部仍逐层短路求值.
+                    var shared = new Tail(target, slots, new ArrayList<>());
+                    path(node.next().getFirst(), slots.copy(), depth + 1, shared);
+                    require(!shared.jumps().isEmpty());
+                    line(depth, "}");
+                    for (int jump : shared.jumps()) {
+                        locate(jump, row, true);
+                    }
+                    start = target;
+                    pc = target;
+                    continue;
+                }
+                path(node.next().getFirst(), slots.copy(), depth + 1, tail);
                 line(depth, "} else {");
-                path(test.target(), slots, depth + 1);
+                path(target, slots, depth + 1, tail);
                 line(depth, "}");
                 return;
             }
             require(node.next().size() == 1);
             if (op >= 0x28 && op <= 0x2a) {
                 append(method.segment(start, pc, result, slots, false), depth);
-                locate(pc, row, true);
                 start = node.next().getFirst();
+                if (tail != null && start == tail.target()) {
+                    tail.jumps().add(pc);
+                } else {
+                    locate(pc, row, true);
+                }
             }
             pc = node.next().getFirst();
         }
+    }
+
+    // 内层 goto 跨过提前返回, 与外层条件共享不能复制的正文. 纯返回继续按原路径展开.
+    private boolean guardedTail(int pc, int target) {
+        return lastJump.getOrDefault(target, -1) > pc + 2 && nodes.containsKey(target - 1)
+                && DexLoopCatch.isReturn(words[target - 1] & 255) && !duplicable(words[target] & 255);
     }
 
     // 片段的第一层缩进已经由直线发射器生成.
@@ -84,13 +127,17 @@ final class DexBranchTree {
     // 只允许复制纯尾部. 共享位置不能声称与其中任意一条路径一一对应.
     private void locate(int pc, int line, boolean inferred) {
         if (lines.putIfAbsent(pc, line) != null) {
-            int op = words[pc] & 255;
-            require(op >= 1 && op <= 9 || op >= 0xe && op <= 0x19 || op >= 0x28 && op <= 0x2a);
+            require(duplicable(words[pc] & 255));
             inferred = true;
         }
         if (inferred) {
             structural.add(pc);
         }
+    }
+
+    // 仅移动, 返回, 数值常量和无条件跳转允许在不同叶子中重复出现.
+    private static boolean duplicable(int op) {
+        return op >= 1 && op <= 9 || op >= 0xe && op <= 0x19 || op >= 0x28 && op <= 0x2a;
     }
 
     // 限制菱形图展开后的源码总量.

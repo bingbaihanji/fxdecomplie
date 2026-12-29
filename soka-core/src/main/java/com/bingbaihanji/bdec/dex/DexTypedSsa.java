@@ -91,7 +91,7 @@ final class DexTypedSsa {
             if (signature != null && iterator < 0) {
                 // 对象调用和转换在到达定义构造后另行核对源码类型.
                 int op = words[node.pc()] & 255;
-                require(op >= 7 && op <= 9 || op == 0x11 || op == 0x12 || op >= 0x28 && op <= 0x2a
+                require(op >= 7 && op <= 9 || op >= 0x0e && op <= 0x12 || op >= 0x28 && op <= 0x2a
                         || op == 0x62 || op == 0x54 || op == 0x38 || op == 0x39 || op == 0x0a || op == 0x0c
                         || op == 0x1f || DexInvokeDecoder.width(op) != 0);
             }

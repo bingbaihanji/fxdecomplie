@@ -12,39 +12,31 @@ import static com.bingbaihanji.bdec.dex.DexChecks.require;
 record DexClassHeader(String signature, List<String> members, DexMemberClass member) {
     static final DexClassHeader EMPTY = new DexClassHeader("", List.of(), null);
 
-    // 泛型接口只接受逐个转发形参的单父边, 不允许通过实参特化把两个重载变成同一签名.
-    private DexGenericSignature.Parent projection(String owner, DexWorkspace workspace, DexClassLayout layout) {
-        require(Modifier.isInterface(layout.flags()) && layout.contracts().size() == 1 && layout.methods().isEmpty());
-        String contract = layout.contracts().getFirst();
-        require(!owner.equals(contract));
-        workspace.verifyPackageRoot(contract, owner);
-        var base = workspace.definition(contract).orElseThrow(IllegalArgumentException::new).layout();
-        require(Modifier.isInterface(base.flags()) && base.contracts().isEmpty() && base.header().member() == null
-                && DexHierarchy.visibleType(contract, owner, base.flags()));
-        var names = DexGenericSignature.classVariables(base.header().signature());
-        var parent = DexGenericSignature.parent(signature, contract, name -> name.equals(contract) ? names.size() : -1,
-                name -> workspace.verifySignatureType(name, owner), true);
-        require(parent.source().equals(DexTypes.sourceName(contract) + "<" + String.join(", ", parent.variables()) + ">"));
-        for (var method : base.methods()) {
-            abstractMethod(contract, workspace, method, names);
-        }
-        return parent;
+    // 外围成员表和内部声明会再次交叉核对, 不依赖类名中的分隔符判断静态性.
+    boolean capturesOuter() {
+        return member != null && !Modifier.isStatic(member.accessFlags());
     }
 
-    // 已校验的类变量和方法声明使用同一作用域.
-    record Declaration(String source, List<String> variables) {}
+    /** 已校验的类变量和方法声明使用同一作用域. */
+    record Declaration(String source, DexClassVariables scope, Map<String, String> bridges) {}
 
-    // 类型变量只接受解析器已证明的无界形参, 不把参数化父边降级为原始类型.
+    // 使用已验证的类形参和上界, 不把参数化父边降级为原始类型.
     Declaration declaration(String owner, DexWorkspace workspace, DexClassLayout layout) {
+        if (DexInterfaceDeclaration.annotation(layout.flags())) {
+            return DexInterfaceDeclaration.annotationHeader(owner, layout);
+        }
         boolean iface = Modifier.isInterface(layout.flags());
         boolean derived = !layout.parent().equals("java/lang/Object");
-        require(!derived || signature.isEmpty());
-        var edge = !signature.isEmpty() && !layout.contracts().isEmpty() ? projection(owner, workspace, layout) : null;
-        var variables = edge == null ? DexGenericSignature.classVariables(signature) : edge.variables();
-        Map<String, DexClassLayout.Method> inherited = derived ? DexClassParent.verify(owner, workspace, layout) : Map.of();
-        if (edge == null && !layout.contracts().isEmpty()) {
-            DexClassContracts.verify(owner, workspace, layout, inherited);
+        var parent = derived ? DexClassParent.verify(owner, workspace, layout) : null;
+        var edge = parent == null ? null : parent.projection();
+        if (!layout.contracts().isEmpty()) {
+            if (signature.isEmpty()) {
+                DexClassContracts.verify(owner, workspace, layout, parent == null ? Map.of() : parent.inherited());
+            } else {
+                edge = DexClassProjection.interfaces(owner, workspace, layout);
+            }
         }
+        var scope = edge == null ? DexClassVariables.parse(signature) : DexClassVariables.unbounded(edge.variables());
         var text = new StringBuilder();
         int split = owner.lastIndexOf('/');
         if (split >= 0 && member == null) {
@@ -59,18 +51,16 @@ record DexClassHeader(String signature, List<String> members, DexMemberClass mem
         }
         text.append(iface ? "interface " : "class ");
         text.append(member == null ? owner.substring(split + 1) : member.simpleName());
-        if (!variables.isEmpty()) {
-            text.append('<').append(String.join(", ", variables)).append('>');
-        }
+        text.append(scope.prefix());
         if (derived) {
-            text.append(" extends ").append(DexTypes.sourceName(layout.parent()));
+            text.append(" extends ").append(edge == null ? DexTypes.sourceName(layout.parent()) : edge.source());
         }
         if (!layout.contracts().isEmpty()) {
             text.append(iface ? " extends " : " implements ");
             text.append(edge == null ? String.join(", ", layout.contracts().stream().map(DexTypes::sourceName).toList())
                     : edge.source());
         }
-        return new Declaration(text.append(" {\n").toString(), variables);
+        return new Declaration(text.append(" {\n").toString(), scope, parent == null ? Map.of() : parent.bridges());
     }
 
     // 完整正文才包含静态访问, 字段和成员方法使用的全部限定名. 只作否决检查, 不猜测替代名称.
@@ -98,7 +88,9 @@ record DexClassHeader(String signature, List<String> members, DexMemberClass mem
             if (ch == '\'' || ch == '"') {
                 quote = ch;
             }
-            if (ch == '.' && start < i && (start == 0 || source.charAt(start - 1) != '.')) {
+            // T... 是可变参数声明, 第一个点不是限定名分隔符.
+            if (ch == '.' && start < i && (start == 0 || source.charAt(start - 1) != '.')
+                    && i + 1 < source.length() && Character.isJavaIdentifierStart(source.charAt(i + 1))) {
                 require(!names.contains(source.substring(start, i)));
             }
             if (!Character.isJavaIdentifierPart(ch)) {
@@ -108,13 +100,17 @@ record DexClassHeader(String signature, List<String> members, DexMemberClass mem
     }
 
     // 无代码项没有调试参数名. 方法签名必须能逐项擦除回原始原型, 否则拒绝整个声明.
-    static String abstractMethod(String owner, DexWorkspace workspace, DexClassLayout.Method method, List<String> variables) {
+    static String abstractMethod(String owner, DexWorkspace workspace, DexClassLayout.Method method,
+                                 DexClassVariables scope) {
+        var variables = scope.names();
         DexClassLayout.Method.inheritedKey(method.key());
         var proto = method.proto();
         String raw = method.annotations().signature();
-        var signature = raw.isEmpty() ? null : new DexGenericBindings(workspace, owner).parse(raw, proto, variables);
+        var signature = raw.isEmpty() ? null : new DexGenericBindings(workspace, owner).parse(raw, proto, scope);
         String name = method.key().substring(0, method.key().indexOf('('));
-        var text = new StringBuilder(Modifier.toString(method.flags())).append(' ');
+        DexMethodFlags.validateVarargs(method.flags(), proto);
+        String modifiers = Modifier.toString(method.flags() & Modifier.methodModifiers());
+        var text = new StringBuilder(modifiers).append(' ');
         if (signature != null && !signature.prefix().isEmpty()) {
             text.append(signature.prefix()).append(' ');
         }
@@ -125,7 +121,7 @@ record DexClassHeader(String signature, List<String> members, DexMemberClass mem
         for (int i = 0; i < proto.parameterCount(); i++) {
             String type = signature == null ? type(proto.parameterType(i).descriptorString(), owner, workspace, variables)
                     : signature.parameters().get(i);
-            params.add(type + " p" + i);
+            params.add(DexMethodFlags.parameterType(method.flags(), proto, i, type) + " p" + i);
         }
         text.append(String.join(", ", params)).append(')');
         var exceptions = new ArrayList<String>();

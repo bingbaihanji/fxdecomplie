@@ -57,6 +57,40 @@ final class DexBranchRegion {
         return graph().dominates(pc, tail.pc()) && graph().postDominates(tail.pc(), pc + 2) ? tail.pc() : -1;
     }
 
+    // 不能因为分支前有调用或字段读取就把整个返回臂交给直线发射器.
+    boolean hasBranch(int start, int end) {
+        for (int at = start; at < end;) {
+            var node = nodes.get(at);
+            if (node.next().size() == 2) {
+                return true;
+            }
+            at += node.width();
+        }
+        return false;
+    }
+
+    // 连续落空才执行提前返回. 任一跳出路径都必须能沿用首次判断前的活跃槽.
+    List<Integer> returnGuards(int pc, int target) {
+        var tests = new ArrayList<Integer>();
+        for (int at = pc + 2; at < target - 1;) {
+            var node = nodes.get(at);
+            if (isGoto(at) || node.next().isEmpty() || node.next().getFirst() != at + node.width()) {
+                return List.of();
+            }
+            if (node.next().size() == 2) {
+                if (node.next().getLast() != target || tests.size() >= 12) {
+                    return List.of();
+                }
+                tests.add(at);
+            }
+            at += node.width();
+        }
+        if (tests.isEmpty() || ssa.overwritten(pc + 2, tests.getLast()).intersects(live.get(target))) {
+            return List.of();
+        }
+        return List.copyOf(tests);
+    }
+
     // 将 A || B || C 的各个求值区间分开. 最后一个条件的跳转方向与前面的条件相反.
     List<Integer> alternatives(int pc, int body, int last, int merge) {
         var tests = new ArrayList<Integer>();
