@@ -154,13 +154,23 @@ final class DexCodeReader {
 
         // 只核验原始 class_def, 不把来源字符串或 synthetic 位单独当作 D8 空标记类的证明.
         boolean isEmptyD8Marker() {
+            return plainD8Header() && reader.dex.getInt(entry + 24) == 0;
+        }
+
+        // 转发类与空标记共用头部约束. 有 class_data 时另行核验所有成员和目标方法体.
+        boolean plainD8Header() {
             var dex = reader.dex;
             int flags = AccessFlags.ACC_PUBLIC | AccessFlags.ACC_FINAL | AccessFlags.ACC_SYNTHETIC;
             return dex.getInt(entry + 4) == flags
                     && reader.tables.typeMatches(dex.getInt(entry + 8), "Ljava/lang/Object;")
                     && dex.getInt(entry + 12) == 0
                     && reader.tables.stringMatches(dex.getInt(entry + 16), "D8$$SyntheticClass")
-                    && dex.getInt(entry + 20) == 0 && dex.getInt(entry + 24) == 0 && dex.getInt(entry + 28) == 0;
+                    && dex.getInt(entry + 20) == 0 && dex.getInt(entry + 28) == 0;
+        }
+
+        // 只核对依赖类声明的成员目录, 不要求它的全部方法都能组装成源码.
+        boolean declaresMember(String owner) {
+            return reader.annotationReader.classHeader(entry).members().contains(owner);
         }
 
         DexClassLayout layout() {
@@ -395,7 +405,9 @@ final class DexCodeReader {
             boolean accessor = DexNestAccessor.matches(name);
             if (accessor) {
                 // 访问器不是实例协变桥. 保留原始方法键和代码项, 组装时还须核验私有目标及整个转发体.
-                require(!iface && parent.equals("java/lang/Object") && contracts.isEmpty()
+                require(!iface && (parent.equals("java/lang/Object") || DexAndroidParent.supports(parent)
+                        || header.member() != null && parent.equals(header.member().enclosing()))
+                        && contracts.isEmpty()
                         && header.signature().isEmpty() && DexNestAccessor.validFlags(access));
             } else if (name.equals("<init>")) {
                 require(DexConstructorPairs.validFlags(access) && descriptor.endsWith(")V"));

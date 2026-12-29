@@ -43,7 +43,7 @@ record DexAnonymous(List<String> declarations, String expression) {
 
     // 只捕获寄存器当前的稳定值, 不在回调中重复计算调用或重新读取外围字段.
     static DexAnonymous render(DexWorkspace workspace, String caller, String key, DexTypedCall call,
-                               List<String> args, int pc, String inferred) {
+                               List<String> args, int pc, String inferred, DexTypedRegisters slots) {
         String owner = call.method().owner();
         var def = workspace.definition(owner).orElseThrow(IllegalArgumentException::new);
         var enclosing = def.enclosingMethod(owner).orElseThrow(IllegalArgumentException::new);
@@ -59,12 +59,13 @@ record DexAnonymous(List<String> declarations, String expression) {
                 : DexCaptureLayout.fields(init, node, descriptor);
         require(!fields.isEmpty() && fields.size() == args.size());
         var declarations = new ArrayList<String>();
-        var bindings = new HashMap<DexCode.FieldRef, String>();
+        var bindings = new HashMap<DexCode.FieldRef, DexCaptureScope.Binding>();
         for (int i = 0; i < args.size(); i++) {
             String type = call.arguments().get(i).type();
             String field = fields.get(i);
             String value = args.get(i);
             String name;
+            String generic = "";
             if (field.startsWith("this$")) {
                 require(i == 0 && value.equals("this") && type.equals("L" + caller + ";"));
                 // 嵌套匿名类没有可写出的 Outer.this 名称, 仅允许继续读取上层捕获.
@@ -72,14 +73,23 @@ record DexAnonymous(List<String> declarations, String expression) {
             } else {
                 if (workspace.inCallback()) {
                     require(workspace.capturedLocal(value, type));
-                    bindings.put(new DexCode.FieldRef(owner, field, type), value);
+                    var binding = new DexCaptureScope.Binding(value, slots.generic(call.arguments().get(i).slot()));
+                    bindings.put(new DexCode.FieldRef(owner, field, type), binding);
                     continue;
                 }
                 require(value.matches("(?:p|value)[0-9]+"));
                 name = "capture" + pc + "_" + i;
-                declarations.add("final " + workspace.type(type, caller) + " " + name + " = " + value);
+                String source = workspace.type(type, caller);
+                if (type.equals("Ljava/util/Iterator;")) {
+                    String declared = slots.generic(call.arguments().get(i).slot());
+                    if (declared.startsWith("java.util.Iterator<")) {
+                        generic = declared;
+                        source = declared;
+                    }
+                }
+                declarations.add("final " + source + " " + name + " = " + value);
             }
-            bindings.put(new DexCode.FieldRef(owner, field, type), name);
+            bindings.put(new DexCode.FieldRef(owner, field, type), new DexCaptureScope.Binding(name, generic));
         }
         // 同一匿名对象的初始化块与回调共享捕获值, 不共享解析额度或外围字段缓存.
         var captures = Map.copyOf(bindings);

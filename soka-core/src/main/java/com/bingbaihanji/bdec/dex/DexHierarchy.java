@@ -62,6 +62,18 @@ final class DexHierarchy {
         this.lookup = Objects.requireNonNull(lookup);
     }
 
+    // 整类继承核验复用相同的环检测和图预算. 调用方还须确认每个节点都来自真实声明.
+    Map<String, Node> ancestry(String parent) {
+        var graph = new Graph();
+        DexChecks.require(graph.load(parent, false));
+        int remaining = MAX_MEMBERS;
+        for (var node : graph.nodes.values()) {
+            remaining -= node.fields().size() + node.methods().size();
+            DexChecks.require(remaining >= 0);
+        }
+        return Map.copyOf(graph.nodes);
+    }
+
     /** 用完整描述符证明赋值关系, 不做基本类型提升或装箱. */
     boolean assignable(String actual, String expected) {
         if (!DexTypes.validType(actual) || !DexTypes.validType(expected)) {

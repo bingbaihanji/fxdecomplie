@@ -387,7 +387,7 @@ final class DexTypedMethod {
                 if (capture.isEmpty()) {
                     slots.putEnclosing(word >>> 8 & 15, ref.descriptor());
                 } else {
-                    slots.put(word >>> 8 & 15, ref.descriptor(), capture);
+                    slots.put(word >>> 8 & 15, ref.descriptor(), capture, workspace.capturedType(ref));
                 }
                 structural.add(pc);
                 return;
@@ -463,7 +463,8 @@ final class DexTypedMethod {
                 bind(pc, slot, contract, action);
             } else {
                 require(!plan.bridge() && invoke == capturedEnd);
-                var action = DexAnonymous.render(workspace, owner, methodKey, call, args, pc, ssa.sourceType(pc));
+                var action = DexAnonymous.render(workspace, owner, methodKey, call, args, pc,
+                        ssa.sourceType(pc), slots);
                 action.declarations().forEach(this::statement);
                 lines.put(pc, line);
                 lines.put(invoke, line);
@@ -490,6 +491,10 @@ final class DexTypedMethod {
             return invokeAccessor(pc, decoded);
         }
         boolean nestedStatic = stat && method.owner().contains("$");
+        if (nestedStatic && DexApiOutline.matches(method.owner())) {
+            require(ssa.sourceType(pc) == null);
+            return finishInvocation(pc, decoded.result(), DexApiOutline.call(workspace, owner, decoded, slots), "");
+        }
         if (nestedStatic) {
             workspace.verifyStaticMember(method, owner);
         }
@@ -539,6 +544,9 @@ final class DexTypedMethod {
             require(!typed || !slots.isSharedNull(arg.slot()));
             args.add(!typed ? workspace.argument(slots, arg.slot(), arg.type(), owner)
                     : slots.read(arg.slot(), slots.descriptor(arg.slot())));
+        }
+        if (!typed && !stat && generic.isEmpty()) {
+            inferred = DexIterableContract.invocation(workspace, decoded, slots, op);
         }
         String call = receiver + "." + method.name() + "(" + String.join(", ", args) + ")";
         return finishInvocation(pc, decoded.result(), call, inferred);

@@ -89,7 +89,7 @@ final class DexClassContracts {
         }
         require(active.add(contract));
         var definition = workspace.definition(contract).orElseThrow(IllegalArgumentException::new);
-        var node = member ? siblingInterface(caller, contract) : definition.reader().plainInterface(definition.entry());
+        var node = member ? memberInterface(caller, contract) : definition.reader().plainInterface(definition.entry());
         require(DexHierarchy.visibleType(contract, caller, node.flags()));
         merge(node);
         int height = 1;
@@ -101,9 +101,12 @@ final class DexClassContracts {
         return height;
     }
 
-    // 只允许同一外围声明直接列出的静态兄弟成员. 接口不能有父边, 默认实现或额外签名.
-    private DexHierarchy.Node siblingInterface(String caller, String contract) {
+    // 公开依赖与同一外围声明内的静态兄弟成员使用不同的可见性证据.
+    private DexHierarchy.Node memberInterface(String caller, String contract) {
         var impl = workspace.analysis(caller).layout;
+        if (DexAndroidParent.supports(impl.parent()) && contract.startsWith("androidx/")) {
+            return publicInterface(caller, contract);
+        }
         var member = impl.header().member();
         require(member != null && Modifier.isStatic(member.accessFlags()) && !Modifier.isInterface(impl.flags()));
         var outer = workspace.analysis(member.enclosing()).layout;
@@ -117,6 +120,26 @@ final class DexClassContracts {
             require(method.offset() == 0 && method.annotations().equals(DexAnnotationReader.Annotations.EMPTY));
         }
         return workspace.node(contract).orElseThrow(IllegalArgumentException::new);
+    }
+
+    // 直接实现外部公开成员接口时, 核对双向登记及完整原型, 不借用兄弟成员的访问权限.
+    private DexHierarchy.Node publicInterface(String caller, String contract) {
+        var def = workspace.definition(contract).orElseThrow(IllegalArgumentException::new);
+        var nested = def.memberClass(contract).orElseThrow(IllegalArgumentException::new);
+        var outer = workspace.definition(nested.enclosing()).orElseThrow(IllegalArgumentException::new);
+        require(outer.declaresMember(contract));
+        var type = workspace.metadata(contract);
+        int flags = Modifier.PUBLIC | Modifier.INTERFACE | Modifier.ABSTRACT;
+        require(!workspace.libraryContains(contract) && nested.matches(contract, flags)
+                && nested.accessFlags() == (flags | Modifier.STATIC) && type.node().flags() == flags
+                && type.node().interfaces().isEmpty() && type.node().fields().isEmpty()
+                && type.node().methods().size() == 1 && "java/lang/Object".equals(type.node().parent())
+                && def.reader().classSignature(def.entry()).isEmpty());
+        workspace.type("L" + contract + ";", caller);
+        var method = type.node().methods().getFirst();
+        require(def.reader().methodAnnotations(def.entry(), type, method)
+                .equals(DexAnnotationReader.Annotations.EMPTY));
+        return type.node();
     }
 
     // 单个接口内不允许重复声明, 不同接口可声明完全相同的方法.

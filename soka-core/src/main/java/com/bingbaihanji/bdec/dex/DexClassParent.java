@@ -11,7 +11,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 
-/** 核准本地普通父类或平台异常基类的继承声明. */
+/** 核准普通父类, 跨库 Android 父链和平台异常的继承声明. */
 final class DexClassParent {
     // 仅核对平台异常的固定直接父边, 每一层实际声明均须来自外部索引.
     private static final Map<String, String> EXCEPTION_PARENTS = Map.of(
@@ -39,6 +39,11 @@ final class DexClassParent {
                 && !layout.contracts().contains(parent));
         try {
             workspace.verifyPackageRoot(parent, owner);
+            if (DexAndroidParent.supports(parent)) {
+                DexAndroidParent.verify(owner, workspace, layout);
+                verifyConstructors(owner, workspace, layout);
+                return new Verified(Map.of(), null, Map.of());
+            }
             var local = workspace.definition(parent);
             if (local.isEmpty()) {
                 return verifyException(owner, workspace, layout);
@@ -60,7 +65,11 @@ final class DexClassParent {
             var inherited = verifyMembers(owner, layout, base, projection, bridges);
             if (enclosing) {
                 require(bridges.isEmpty() && inherited.values().stream().noneMatch(m -> Modifier.isAbstract(m.flags())));
-                DexClassContracts.verifyContracts(owner, workspace, layout, inherited, base.contracts());
+                if (DexIterableContract.matches(base)) {
+                    DexIterableContract.verifyChild(parent, workspace, base, layout);
+                } else {
+                    DexClassContracts.verifyContracts(owner, workspace, layout, inherited, base.contracts());
+                }
             }
             // 父类即使有匹配的构造器声明, 也不能缺少通向 Object 的初始化调用.
             verifyConstructors(parent, workspace, base);
@@ -76,7 +85,8 @@ final class DexClassParent {
         require(Modifier.isStatic(layout.header().member().accessFlags()) && !Modifier.isAbstract(layout.flags())
                 && layout.header().signature().isEmpty() && layout.contracts().isEmpty());
         require((base.flags() & ~(Modifier.PUBLIC | Modifier.ABSTRACT)) == 0
-                && base.header().member() == null && base.header().signature().isEmpty()
+                && base.header().member() == null
+                && (base.header().signature().isEmpty() || DexIterableContract.matches(base))
                 && base.header().members().contains(owner));
     }
 
@@ -144,6 +154,12 @@ final class DexClassParent {
         }
         var unmatched = new HashMap<>(bridges);
         for (var method : layout.methods()) {
+            String name = method.key().substring(0, method.key().indexOf('('));
+            if (DexNestAccessor.matches(name)) {
+                String alias = DexNestAccessor.aliasName(name);
+                require(base.methods().stream().noneMatch(m -> m.key().startsWith(alias + "(")));
+                continue;
+            }
             if (method.key().startsWith("<") || DexCovariantBridge.bridge(method.flags())) {
                 continue;
             }
@@ -167,7 +183,7 @@ final class DexClassParent {
     }
 
     // 按 Java 覆盖允许的可见性顺序比较, 不能直接比较修饰符位值.
-    private static int visibility(int flags) {
+    static int visibility(int flags) {
         if (Modifier.isPublic(flags)) {
             return 3;
         }

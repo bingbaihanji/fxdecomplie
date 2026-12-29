@@ -76,9 +76,16 @@ final class DexBranchTree {
                 append(method.segment(start, pc, result, slots, false), depth);
                 var test = DexCondition.read(words, pc, registers).orElseThrow(IllegalArgumentException::new);
                 locate(pc, row, false);
-                line(depth, "if (" + DexPureChoice.predicate(slots, test, true) + ") {");
                 int target = test.target();
                 int fall = node.next().getFirst();
+                if (tail == null && skipsToExit(fall, target)) {
+                    line(depth, "if (" + DexPureChoice.predicate(slots, test, false) + ") {");
+                    start = guardedBody(target, words.length - 1, slots, depth);
+                    locate(fall, row, true);
+                    pc = start;
+                    continue;
+                }
+                line(depth, "if (" + DexPureChoice.predicate(slots, test, true) + ") {");
                 if (tail != null && target == tail.target()) {
                     // 跳转臂直接到达外层尾部. 先保存该边的证据, 再解释可能改写槽的顺序臂.
                     tail.inputs().retain(slots);
@@ -96,14 +103,8 @@ final class DexBranchTree {
                 }
                 if ((tail == null || target < tail.target()) && guardedTail(pc, target)) {
                     // 外层跳转保留原始输入, 顺序臂内部仍逐层短路求值.
-                    var shared = new Tail(target, slots, new ArrayList<>());
-                    path(fall, slots.copy(), depth + 1, shared);
-                    line(depth, "}");
-                    for (int jump : shared.jumps()) {
-                        locate(jump, row, true);
-                    }
-                    start = target;
-                    pc = target;
+                    start = guardedBody(fall, target, slots, depth);
+                    pc = start;
                     continue;
                 }
                 path(fall, slots.copy(), depth + 1, tail);
@@ -124,6 +125,25 @@ final class DexBranchTree {
             }
             pc = node.next().getFirst();
         }
+    }
+
+    // 顺序臂只有一条跳往末尾的 goto 时, 将跳转臂作为守卫正文, 不复制共享的无值返回.
+    private boolean skipsToExit(int fall, int target) {
+        int op = words[fall] & 255;
+        int exit = words.length - 1;
+        return op >= 0x28 && op <= 0x2a && nodes.get(fall).next().getFirst() == exit
+                && target < exit && words[exit] == 0x0e && lastPredecessor.get(exit) > fall;
+    }
+
+    // 从未执行正文的路径保留入口定义, 在公共尾部再合并其他路径的寄存器状态.
+    private int guardedBody(int body, int exit, DexTypedRegisters slots, int depth) {
+        var shared = new Tail(exit, slots, new ArrayList<>());
+        path(body, slots.copy(), depth + 1, shared);
+        line(depth, "}");
+        for (int jump : shared.jumps()) {
+            locate(jump, row, true);
+        }
+        return exit;
     }
 
     // 仅有纯指令的返回链仍可按路径独立解释. 不把紧邻条件的空 goto 臂当作守卫.

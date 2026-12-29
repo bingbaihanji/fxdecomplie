@@ -5,7 +5,7 @@ import java.util.List;
 
 import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
-/** 锁内前向菱形的两个直线臂及汇合后仍需读取的值. */
+/** 同步区和清理区外前向菱形的两个直线臂及汇合后仍需读取的值. */
 record DexMonitorChoice(DexFrontend.Preview first, DexFrontend.Preview second, List<Value> values) {
     /** 两个表达式均在原分支末尾读取, 不提升可能抛出的求值. */
     record Value(String type, String name, String first, String second) {}

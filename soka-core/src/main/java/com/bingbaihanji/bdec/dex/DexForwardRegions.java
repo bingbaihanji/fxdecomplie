@@ -30,11 +30,11 @@ final class DexForwardRegions {
     }
 
     // 从短到长闭合区间. 若新边跨过先前块的结尾, 向前扩展到该块入口, 不复制共享的副作用.
-    private Map<Integer, List<Integer>> openings() {
+    private Map<Integer, List<Integer>> openings(short[] words) {
         var starts = new TreeMap<Integer, Integer>();
         for (var node : joins.ssa().graph().nodes()) {
             int pc = node.pc();
-            int op = code.units()[pc] & 255;
+            int op = words[pc] & 255;
             require(node.handlers().isEmpty());
             if (DexCondition.supports(op) || op >= 0x28 && op <= 0x2a) {
                 int target = node.next().getLast();
@@ -61,8 +61,8 @@ final class DexForwardRegions {
 
     // 直线区间必须在任意入口之前结束. 只有存在真实落空边时才能向出口补交当前快照.
     DexFrontend.Preview emit(DexTypedRegisters state) {
-        var openings = openings();
         var words = code.units();
+        var openings = openings(words);
         var instructions = new java.util.HashSet<Integer>();
         int from = 0;
         for (var node : joins.ssa().graph().nodes()) {

@@ -24,7 +24,8 @@ final class DexCovariantBridge {
     static Map<String, String> verify(String owner, DexWorkspace workspace, DexClassLayout layout) {
         var result = new HashMap<String, String>();
         for (var bridge : layout.methods()) {
-            if (!bridge(bridge.flags())) {
+            String name = bridge.key().substring(0, bridge.key().indexOf('('));
+            if (!bridge(bridge.flags()) || DexNestAccessor.matches(name)) {
                 continue;
             }
             require(layout.contracts().isEmpty() && layout.header().signature().isEmpty());

@@ -21,13 +21,11 @@ import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.function.BiPredicate;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
@@ -39,7 +37,7 @@ public final class DexClassPath {
     // 只允许公开且非合成的成员类型参与源码名还原.
     private static final int ACCESS = ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED | ACC_SYNTHETIC;
     // 损坏和重复的类仍占用名称, 不能回退到平台桩.
-    private static final Declaration INVALID = new Declaration(null, Map.of(), Map.of(), Set.of());
+    private static final Declaration INVALID = new Declaration(null, Map.of(), Map.of(), Map.of(), "", false);
     // 无外部声明时共享实例, 供工作区按身份快速判断.
     private static final DexClassPath EMPTY = new DexClassPath(Map.of());
     // 只读声明索引.
@@ -50,7 +48,8 @@ public final class DexClassPath {
 
     /** 方法异常以名称和完整描述符为键, 不跨重载共享. */
     private record Declaration(DexHierarchy.Node node, Map<String, List<String>> exceptions,
-                               Map<String, Inner> members, Set<String> genericFactories) {}
+                               Map<String, Inner> members, Map<String, String> genericMethods,
+                               String signature, boolean plainType) {}
 
     // 构建结束后不再共享可变索引.
     private DexClassPath(Map<String, Declaration> classes) {
@@ -90,10 +89,28 @@ public final class DexClassPath {
         return Optional.ofNullable(lookup(owner)).map(Declaration::node);
     }
 
-    // 只在核准静态工厂的直接声明后使用, 不以擦除后的返回类型代替泛型推断.
-    boolean genericFactory(String owner, String key) {
+    // 普通父边无法表达参数化继承和密封许可表, 不能只检查擦除后的父类名.
+    boolean plainType(String owner) {
         var declaration = lookup(owner);
-        return declaration != null && declaration.genericFactories.contains(key);
+        return declaration != null && declaration.plainType;
+    }
+
+    // 在直接声明上查询, 不以擦除原型代替泛型推断.
+    boolean genericMethod(String owner, String key) {
+        var declaration = lookup(owner);
+        return declaration != null && declaration.genericMethods.containsKey(key);
+    }
+
+    // 泛型接口投影需要真实的形参和返回值绑定, 不能只依赖擦除后的描述符.
+    String classSignature(String owner) {
+        var declaration = lookup(owner);
+        return declaration == null ? "" : declaration.signature;
+    }
+
+    // 按完整原型取唯一的方法泛型签名.
+    String methodSignature(String owner, String key) {
+        var declaration = lookup(owner);
+        return declaration == null ? "" : declaration.genericMethods.getOrDefault(key, "");
     }
 
     // 按声明顺序返回 Exceptions 属性中的内部名.
@@ -269,7 +286,7 @@ public final class DexClassPath {
                 fields.add(new DexHierarchy.Member(owner, name, descriptor, flags,
                         initialized && field.findAttribute(Attributes.constantValue()).isEmpty()));
             }
-            var genericFactories = new HashSet<String>();
+            var genericMethods = new HashMap<String, String>();
             for (var method : model.methods()) {
                 String name = method.methodName().stringValue();
                 String descriptor = method.methodType().stringValue();
@@ -280,9 +297,12 @@ public final class DexClassPath {
                     flags |= DexMemberFlags.ACC_CONSTRUCTOR;
                 }
                 methods.add(new DexCode.Method(owner, name, descriptor, flags));
-                if ((flags & ACC_STATIC) != 0 && descriptor.startsWith("()L")
-                        && method.findAttribute(Attributes.signature()).isPresent()) {
-                    genericFactories.add(name + descriptor);
+                for (var signature : method.findAttributes(Attributes.signature())) {
+                    String text = signature.signature().stringValue();
+                    charge(name.length() + descriptor.length() + text.length());
+                    if (text.isEmpty() || genericMethods.put(name + descriptor, text) != null) {
+                        return INVALID;
+                    }
                 }
                 for (var attribute : method.findAttributes(Attributes.exceptions())) {
                     var types = new ArrayList<String>();
@@ -311,7 +331,15 @@ public final class DexClassPath {
             var interfaces = model.interfaces().stream().map(ClassEntry::asInternalName).toList();
             charge(interfaces.size() * 8);
             var node = new DexHierarchy.Node(flags, parent, interfaces, methods, fields);
-            return new Declaration(node, Map.copyOf(exceptions), members(owner, model), Set.copyOf(genericFactories));
+            var signatures = model.findAttributes(Attributes.signature());
+            String signature = signatures.isEmpty() ? "" : signatures.getFirst().signature().stringValue();
+            charge(signature.length());
+            if (signatures.size() > 1 || !signatures.isEmpty() && signature.isEmpty()) {
+                return INVALID;
+            }
+            boolean plain = signature.isEmpty() && model.findAttribute(Attributes.permittedSubclasses()).isEmpty();
+            return new Declaration(node, Map.copyOf(exceptions), members(owner, model),
+                    Map.copyOf(genericMethods), signature, plain);
         }
 
         // 仅认可本类作为内类或直接外类的记录, 忽略引用其他类时附带的条目.

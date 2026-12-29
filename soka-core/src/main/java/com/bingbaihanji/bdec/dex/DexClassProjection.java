@@ -11,6 +11,9 @@ import java.util.List;
 record DexClassProjection(List<String> variables, String source) {
     // 每条父接口边独立核对签名和声明, 不允许跨接口的擦除冲突.
     static DexClassProjection interfaces(String owner, DexWorkspace workspace, DexClassLayout layout) {
+        if (DexIterableContract.matches(layout)) {
+            return DexIterableContract.project(owner, workspace, layout);
+        }
         require(Modifier.isInterface(layout.flags()) && layout.methods().isEmpty());
         String signature = layout.header().signature();
         int split = signature.indexOf('>') + 1;

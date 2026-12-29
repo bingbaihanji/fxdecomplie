@@ -142,10 +142,16 @@ final class DexNestAccessor {
         return (flags & ~AccessFlags.ACC_BRIDGE) == (AccessFlags.ACC_STATIC | AccessFlags.ACC_SYNTHETIC);
     }
 
+    // 继承冲突检查和实际发射共用同一别名.
+    static String aliasName(String name) {
+        require(matches(name));
+        return "access$" + name.substring(PREFIX.length());
+    }
+
     // 单独展示访问器时保留调用边界, 拒绝已有的同名方法.
     static String alias(String owner, String name, String descriptor, int flags, List<DexCode.Method> methods) {
         require(matches(name) && validFlags(flags));
-        String alias = "access$" + name.substring(PREFIX.length());
+        String alias = aliasName(name);
         var target = new DexCode.Method(owner, name, descriptor, flags);
         require(methods.stream().filter(target::equals).count() == 1
                 && methods.stream().noneMatch(method -> alias.equals(method.name())

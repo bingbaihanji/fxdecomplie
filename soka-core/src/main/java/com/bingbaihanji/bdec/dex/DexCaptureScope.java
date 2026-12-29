@@ -13,7 +13,10 @@ final class DexCaptureScope {
     private final DexWorkspace workspace;
     private final Map<DexCode.FieldRef, String> captures = new HashMap<>();
     // 每个匿名方法独立持有其创建点的只读绑定, 不污染其他方法的解析缓存.
-    private final Map<DexCode.FieldRef, String> bound;
+    private final Map<DexCode.FieldRef, Binding> bound;
+
+    /** 捕获值和该定义的源码泛型不可拆开传递, 跨层重新绑定时仍按原字段描述符校验. */
+    record Binding(String name, String generic) {}
     // 每进入一个已验证创建点递增一次, 不用捕获字段数量推测嵌套深度.
     private final int callbackDepth;
 
@@ -30,7 +33,7 @@ final class DexCaptureScope {
     }
 
     // 嵌套回调可以沿用已核准的上层绑定, 但不能重绑已有字段.
-    DexCaptureScope(DexWorkspace workspace, DexCaptureScope parent, Map<DexCode.FieldRef, String> bindings) {
+    DexCaptureScope(DexWorkspace workspace, DexCaptureScope parent, Map<DexCode.FieldRef, Binding> bindings) {
         this.workspace = workspace;
         require(parent.callbackDepth < 8 && parent.bound.size() + bindings.size() <= 64);
         callbackDepth = parent.callbackDepth + 1;
@@ -47,12 +50,19 @@ final class DexCaptureScope {
     // 跨层透传仅允许已经绑定且不可变的同型局部变量.
     boolean capturedLocal(String value, String type) {
         return reserved(value) && bound.entrySet().stream()
-                .anyMatch(e -> e.getKey().descriptor().equals(type) && e.getValue().equals(value));
+                .anyMatch(e -> e.getKey().descriptor().equals(type) && e.getValue().name().equals(value));
     }
 
     // 仅已核准的捕获字段可以绕过普通成员查找.
     String captured(DexCode.FieldRef ref) {
-        return bound.get(ref);
+        var binding = bound.get(ref);
+        return binding == null ? null : binding.name();
+    }
+
+    // 只有实际创建点提供的类型才能进入回调寄存器.
+    String generic(DexCode.FieldRef ref) {
+        var binding = bound.get(ref);
+        return binding == null ? "" : binding.generic();
     }
 
     // 构造器声明与回调中的外围读取必须使用同一个字段.
