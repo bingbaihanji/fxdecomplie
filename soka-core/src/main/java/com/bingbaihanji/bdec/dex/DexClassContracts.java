@@ -67,7 +67,9 @@ final class DexClassContracts {
     private int visit(String caller, String contract, int depth) {
         remainingEdges--;
         require(depth <= MAX_DEPTH && remainingEdges >= 0);
-        require(DexTypes.validOwner(contract) && !contract.contains("$"));
+        require(DexTypes.validOwner(contract));
+        boolean member = contract.contains("$");
+        require(!member || depth == 1);
         workspace.verifyPackageRoot(contract, caller);
         var known = completed.get(contract);
         if (known != null) {
@@ -78,7 +80,7 @@ final class DexClassContracts {
         }
         require(active.add(contract));
         var definition = workspace.definition(contract).orElseThrow(IllegalArgumentException::new);
-        var node = definition.reader().plainInterface(definition.entry());
+        var node = member ? siblingInterface(caller, contract) : definition.reader().plainInterface(definition.entry());
         require(DexHierarchy.visibleType(contract, caller, node.flags()));
         merge(node);
         int height = 1;
@@ -88,6 +90,24 @@ final class DexClassContracts {
         active.remove(contract);
         completed.put(contract, new Verified(node.flags(), height));
         return height;
+    }
+
+    // 只允许同一外围声明直接列出的静态兄弟成员. 接口不能有父边, 默认实现或额外签名.
+    private DexHierarchy.Node siblingInterface(String caller, String contract) {
+        var impl = workspace.analysis(caller).layout;
+        var member = impl.header().member();
+        require(member != null && Modifier.isStatic(member.accessFlags()) && !Modifier.isInterface(impl.flags()));
+        var outer = workspace.analysis(member.enclosing()).layout;
+        require(outer.header().members().contains(caller) && outer.header().members().contains(contract));
+        var base = workspace.analysis(contract).layout;
+        var header = base.header();
+        require(header.member() != null && member.enclosing().equals(header.member().enclosing())
+                && header.signature().isEmpty() && header.members().isEmpty() && base.contracts().isEmpty()
+                && (base.flags() & ~Modifier.PUBLIC) == (Modifier.INTERFACE | Modifier.ABSTRACT));
+        for (var method : base.methods()) {
+            require(method.offset() == 0 && method.annotations().equals(DexAnnotationReader.Annotations.EMPTY));
+        }
+        return workspace.node(contract).orElseThrow(IllegalArgumentException::new);
     }
 
     // 单个接口内不允许重复声明, 不同接口可声明完全相同的方法.

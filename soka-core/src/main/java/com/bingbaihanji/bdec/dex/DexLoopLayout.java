@@ -9,7 +9,8 @@ import java.util.Set;
 import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
 /** 在生成循环前验证回跳, 退出区间和嵌套层次. 不依赖源码发射状态. */
-record DexLoopLayout(Map<Integer, Range> ranges, Set<Integer> labeled, DexLoopTail embedded) {
+record DexLoopLayout(Map<Integer, Range> ranges, Set<Integer> labeled, Set<Integer> alternatives,
+                     DexLoopTail embedded) {
     /** 主出口可能在循环体以外, 不可用它替代实际回边的末端. */
     record Range(int exit, int end) {}
 
@@ -18,6 +19,7 @@ record DexLoopLayout(Map<Integer, Range> ranges, Set<Integer> labeled, DexLoopTa
                                  Map<Integer, DexExceptionGraph.Node> nodes,
                                  Map<Integer, DexExceptionGraph.Node> previous, DexLoopCatch guard, DexTryPrefix prefix) {
         var ranges = new HashMap<Integer, Range>();
+        var alternatives = new HashSet<Integer>();
         var labeled = new HashSet<Integer>();
         DexLoopTail embedded = null;
         for (var loop : loops) {
@@ -45,6 +47,15 @@ record DexLoopLayout(Map<Integer, Range> ranges, Set<Integer> labeled, DexLoopTa
                 }
             }
             int end = extent(loop, exit, code, words, nodes, guard);
+            // 条件的落空边进入循环, 跳转边恰好绕过整个循环. 唯一出口跳过替代臂.
+            var branch = previous.get(loop.header());
+            if (guard == null && prefix == null && branch != null && branch.next().size() == 2
+                    && loop.latches().size() == 1 && loop.exits().equals(Set.of(exit))
+                    && branch.next().getLast() == bodyEnd(loop, nodes) && branch.next().getLast() < exit
+                    && !DexLoopCatch.isReturn(words[exit] & 255)) {
+                alternatives.add(loop.header());
+                end = branch.next().getLast();
+            }
             require(end > loop.header());
             for (int pc : nodes.keySet()) {
                 if (loop.body().contains(pc) != (pc >= loop.header() && pc < end)) {
@@ -58,7 +69,7 @@ record DexLoopLayout(Map<Integer, Range> ranges, Set<Integer> labeled, DexLoopTa
             }
             ranges.put(loop.header(), new Range(exit, prefix == null ? end : bodyEnd(loop, nodes)));
         }
-        return new DexLoopLayout(Map.copyOf(ranges), Set.copyOf(labeled), embedded);
+        return new DexLoopLayout(Map.copyOf(ranges), Set.copyOf(labeled), Set.copyOf(alternatives), embedded);
     }
 
     // 只有已验证的无条件分支可充当出口跳板.

@@ -113,7 +113,7 @@ final class DexCaptureSite {
         if (op >= 4 && op <= 6 || op == 0x0b || op >= 0x16 && op <= 0x19 || op == 0x45 || op == 0x53 || op == 0x61) {
             wideWrites.add(pc);
         }
-        if (DexFloatCompare.supports(op) || op >= 0x44 && op <= 0x4a || op >= 0x60 && op <= 0x66) {
+        if (DexCompare.supports(op) || op >= 0x44 && op <= 0x4a || op >= 0x60 && op <= 0x66) {
             return a;
         }
         return switch (op) {

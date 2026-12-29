@@ -116,7 +116,7 @@ final class DexTypedMethod {
         progress.stage = Reason.SIGNATURE;
         boolean init = name.equals("<init>");
         constructor = init;
-        require(!init || code.handlers().isEmpty() && proto.returnType().descriptorString().equals("V"));
+        require(!init || proto.returnType().descriptorString().equals("V"));
         boolean clinit = name.equals("<clinit>");
         classInitializer = clinit;
         var header = DexTypedHeader.bind(code, owner, name, proto, words, workspace, slots, progress);
@@ -128,7 +128,7 @@ final class DexTypedMethod {
             progress.stage = Reason.BRANCH;
             return DexPureChoice.negate(code, slots, header.result(), header.source());
         }
-        ssa = new DexTypedSsa(analysis, owner, proto, workspace, header.signature(), header.bindings(), progress);
+        ssa = analysis.typedSsa(owner, proto, workspace, header.signature(), header.bindings(), progress);
         text.append(header.source());
         if (!init && !clinit) {
             return new DexControlFlow(code, ssa, header, this).emit(slots, workspace, progress);
@@ -142,12 +142,8 @@ final class DexTypedMethod {
         progress.stage = Reason.FINAL_ASSIGNMENT;
         provenReads = DexConstructorFlow.verify(code, ssa.graph(), start, initialized);
         progress.stage = Reason.CONSTRUCTOR;
-        if (ssa.graph().nodes().stream().anyMatch(node -> node.next().size() == 2)) {
-            var prelude = new DexFrontend.Preview(text.toString(), lines, structural, java.util.List.of());
-            return new DexLoopRegions(code, ssa, this, header.result(), prelude.source(), header.reserved(), ssa.loopInputs())
-                    .emitConstructor(slots, start, prelude);
-        }
-        return linear(header, start, true);
+        var prelude = new DexFrontend.Preview(text.toString(), lines, structural, java.util.List.of());
+        return new DexControlFlow(code, ssa, header, this).constructor(slots, start, prelude);
     }
 
     // 不含跳转的完整正文, 初始化器的隐式返回只登记结构位置.
@@ -224,8 +220,8 @@ final class DexTypedMethod {
                 pc += 2;
             } else if (op >= 0x12 && op <= 0x19) {
                 pc += constant(pc, op);
-            } else if (DexFloatCompare.supports(op)) {
-                var compare = DexFloatCompare.read(words, pc, code.registers());
+            } else if (DexCompare.supports(op)) {
+                var compare = DexCompare.read(words, pc, code.registers());
                 bind(pc, compare.dest(), "I", compare.expression(slots));
                 pc += 2;
             } else if (DexNumeric.width(op) != 0) {
@@ -453,100 +449,12 @@ final class DexTypedMethod {
             }
         }
         int capturedEnd = invoke;
-        // 只折叠无副作用的数值定义, 不把求值移到分配之前. 宽值的高位也不能覆盖未初始化对象.
-        while (invoke < end) {
-            int op = words[invoke] & 255;
-            if (op < 0x12 || op > 0x19) {
-                break;
-            }
-            int dest = Short.toUnsignedInt(words[invoke]) >>> 8;
-            if (op == 0x12) {
-                dest &= 15;
-            }
-            require(dest != slot && (op < 0x16 || dest + 1 != slot));
-            lines.put(invoke, line);
-            structural.add(invoke);
-            invoke += constant(invoke, op, true);
-        }
-        // D8 可把字符串常量放在分配和构造之间. 只在同一直线段保留该参数, 不移动其他调用.
-        if (invoke < end && (words[invoke] & 255) == 0x1a) {
-            int dest = Short.toUnsignedInt(words[invoke]) >>> 8;
-            require(dest != slot && invoke + 5 <= end);
-            var constructor = ssa.call(invoke + 2);
-            require(constructor.method().descriptor().equals("(Ljava/lang/String;)V")
-                    && constructor.arguments().getFirst().slot() == dest);
-            // Java 先分配对象再求值参数, 直接把字面量放回实参, 不把取值提前到 new 之前.
-            String literal = DexTypes.quote(code.strings().get(Short.toUnsignedInt(words[invoke + 1])));
-            slots.put(dest, "Ljava/lang/String;", literal);
-            lines.put(invoke, line);
-            structural.add(invoke);
-            invoke += 2;
-        }
-        // 只有具名对象能直接保留 new 的求值语义, 匿名体和桥接参数另有作用域.
-        DexConstructorArgument chain = null;
-        if (invoke < end && (DexNumeric.width(words[invoke] & 255) != 0
-                || DexEffects.of(words[invoke] & 255) == DexEffects.INVOKE_STATIC)) {
-            require(!DexWorkspace.anonymousCandidate(target, owner));
-            chain = DexConstructorArgument.read(code, ssa, workspace, owner, slots, invoke, end, slot);
-            invoke = chain.init();
-        }
-        DexConstructorFields reads = null;
-        if (invoke < end && (words[invoke] & 255) == 0x52) {
-            require(chain == null && !constructor && !workspace.inCallback()
-                    && !DexWorkspace.anonymousCandidate(target, owner));
-            reads = DexConstructorFields.read(code, ssa, owner, slots, invoke, end, slot);
-            invoke = reads.init();
-        }
-        require(invoke + 3 <= end);
-        ssa.verifySingleEntry(pc, invoke);
-        int word = Short.toUnsignedInt(words[invoke]);
-        var call = ssa.call(invoke);
+        var planner = new DexAllocationArguments(code, words, ssa, workspace, owner, slots, lines, structural, line);
+        var plan = planner.read(pc, capturedEnd, end, slot, target, constructor, at -> constant(at, words[at] & 255, true));
+        invoke = plan.invoke();
+        var call = plan.call();
         var method = call.method();
-        require(((word & 255) == 0x70 || (word & 255) == 0x76)
-                && method.owner().equals(target) && method.name().equals("<init>"));
-        require(call.receiver() == slot && call.result().equals("V"));
-        boolean bridge = DexConstructorBridge.hasMarker(method.descriptor());
-        if (chain != null) {
-            require(!bridge && chain.consumedOnceBy(call));
-            int argumentLine = chain.callPc() < 0 ? line : line + 1;
-            for (int arithmetic : chain.arithmetic()) {
-                structural.add(arithmetic);
-                lines.put(arithmetic, argumentLine);
-            }
-            if (chain.callPc() >= 0) {
-                lines.put(chain.callPc(), argumentLine);
-                lines.put(chain.callPc() + 3, argumentLine);
-            }
-        }
-        if (reads != null) {
-            require(!bridge);
-            reads.locate(call, lines, structural, line);
-        }
-        if (bridge) {
-            require(call.arguments().getLast().slot() != slot);
-            ssa.verifyNullMarker(invoke, call.arguments().getLast().slot(), words);
-            workspace.verifyBridge(method, owner, code, invoke);
-        }
-        var args = new ArrayList<String>();
-        int count = call.arguments().size() - (bridge ? 1 : 0);
-        for (int i = 0; i < count; i++) {
-            var arg = call.arguments().get(i);
-            require(slot < arg.slot() || slot >= arg.slot() + DexTypedRegisters.width(arg.type()));
-            String value = workspace.argument(slots, arg.slot(), arg.type());
-            // 宿主只允许调用和紧邻的结果共享精确行. 构造调用仍锚定 new 所在行.
-            if (chain != null && chain.callPc() >= 0 && arg.slot() == chain.slot()) {
-                value = "\n        " + value;
-            }
-            args.add(value);
-        }
-        if (chain != null) {
-            slots.invalidate(chain.slot());
-        }
-        if (reads != null) {
-            reads.discard(slots);
-        }
-        structural.add(pc);
-        lines.put(invoke, line);
+        var args = plan.values();
         if (DexWorkspace.anonymousCandidate(target, owner)) {
             String contract = workspace.allocationType(target, owner);
             if (contract.equals("Ljava/lang/Runnable;") && args.size() == 1 && !workspace.inCallback()
@@ -554,7 +462,7 @@ final class DexTypedMethod {
                 String action = workspace.action(method, owner, methodKey, call.arguments().getFirst().type(), args.getFirst());
                 bind(pc, slot, contract, action);
             } else {
-                require(!bridge && invoke == capturedEnd);
+                require(!plan.bridge() && invoke == capturedEnd);
                 var action = DexAnonymous.render(workspace, owner, methodKey, call, args, pc, ssa.sourceType(pc));
                 action.declarations().forEach(this::statement);
                 lines.put(pc, line);
@@ -562,11 +470,11 @@ final class DexTypedMethod {
                 bind(pc, slot, contract, action.expression());
             }
         } else {
-            if (!bridge) {
+            if (!plan.bridge()) {
                 workspace.verifyConstructor(method, owner);
             }
             String descriptor = "L" + target + ";";
-            bind(pc, slot, descriptor, "new " + workspace.type(descriptor, owner) + "(" + String.join(", ", args) + ")");
+            bind(pc, slot, descriptor, "new " + workspace.type(descriptor, owner) + "(" + plan.joined() + ")");
         }
         return invoke + 3 - pc;
     }
@@ -762,7 +670,7 @@ final class DexTypedMethod {
 
     // 保留具体接收者类型, 擦除返回值仍在 DEX check-cast 处才允许收窄.
     private void bind(int pc, int slot, String descriptor, String expression, String generic) {
-        if (ssa.unusedPureDefinition(pc)) {
+        if (ssa.liveness().unusedPureDefinition(pc)) {
             // 先让解码器核对操作数和类型再消除结果. 覆盖仍然生效, 不得读回旧版本.
             slots.invalidate(slot);
             if (DexTypedRegisters.width(descriptor) == 2) {

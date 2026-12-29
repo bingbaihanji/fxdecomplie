@@ -57,8 +57,9 @@ record DexClassHeader(String signature, List<String> members, DexMemberClass mem
         }
         if (!layout.contracts().isEmpty()) {
             text.append(iface ? " extends " : " implements ");
-            text.append(edge == null ? String.join(", ", layout.contracts().stream().map(DexTypes::sourceName).toList())
-                    : edge.source());
+            // 私有兄弟接口的可见性和限定名必须从已核验的外围链取得, 不直接替换二进制名中的分隔符.
+            text.append(edge == null ? String.join(", ", layout.contracts().stream()
+                    .map(name -> workspace.type("L" + name + ";", owner)).toList()) : edge.source());
         }
         return new Declaration(text.append(" {\n").toString(), scope, parent == null ? Map.of() : parent.bridges());
     }

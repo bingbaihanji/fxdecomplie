@@ -112,6 +112,11 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
             if (Thread.currentThread().isInterrupted()) {
                 return reject(Status.CANCELLED);
             }
+            if (DexConstructorBridge.hasMarker(method.key)) {
+                // 即使没有调用点也须独立证明桥接体. 成员方法不登记到外围类的地址表.
+                verifyConstructorBridge(owner, workspace, method);
+                continue;
+            }
             if (DexCovariantBridge.bridge(method.flags)) {
                 // 父类验证已逐条核对转发体, 地址在目标方法的声明行统一登记.
                 continue;
@@ -222,6 +227,19 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
         var candidate = new ClassPreview(text.append("}\n").toString(), rows, structural);
         return Thread.currentThread().isInterrupted() ? reject(Status.CANCELLED)
                 : new Assessment(Status.CANDIDATE, Optional.of(candidate), List.of());
+    }
+
+    // 仅消除静态成员的 D8 构造桥, 原始私有构造器仍须按普通声明完整发射.
+    private void verifyConstructorBridge(String owner, DexWorkspace workspace, Method bridge) {
+        var member = header.member();
+        DexChecks.require(member != null && Modifier.isStatic(member.accessFlags()) && !Modifier.isInterface(flags)
+                && bridge.flags == (DexMemberFlags.ACC_CONSTRUCTOR | AccessFlags.ACC_SYNTHETIC)
+                && bridge.annotations.equals(DexAnnotationReader.Annotations.EMPTY));
+        var definition = workspace.definition(owner).orElseThrow(IllegalArgumentException::new);
+        var target = new DexCode.Method(owner, "<init>", bridge.proto.descriptorString(), -1);
+        var delegate = workspace.bridgeDelegate(definition, target);
+        DexChecks.require(methods.stream().anyMatch(m -> m.key.equals("<init>" + delegate.descriptor())
+                && m.flags == delegate.accessFlags() && m.annotations.signature().isEmpty()));
     }
 
     // 方法层已核准直线初始化器. 只在已解码的指令起点核销本类声明, 不把操作数或载荷当成写入.

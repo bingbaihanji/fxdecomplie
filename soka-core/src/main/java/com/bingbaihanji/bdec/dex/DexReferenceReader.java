@@ -155,7 +155,7 @@ final class DexReferenceReader {
             return DexArrayOp.width(op);
         }
         // 实例字段为 22c, 静态字段为 21c, 宽值也只占两个代码单元.
-        if (op >= 0x52 && op <= 0x6d || DexCondition.supports(op) || DexFloatCompare.supports(op)) {
+        if (op >= 0x52 && op <= 0x6d || DexCondition.supports(op) || DexCompare.supports(op)) {
             return 2;
         }
         return switch (op) {

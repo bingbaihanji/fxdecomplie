@@ -28,7 +28,7 @@ record DexRegionJoins(DexCode code, DexTypedSsa ssa, DexTypedMethod method, DexL
         // 清除作用域内临时定义, 防止错误沿用执行前的寄存器或残缺宽值.
         private Join(int start, int end, int pc, DexTypedRegisters before, boolean forward) {
             this.pc = pc;
-            var live = ssa.loopInputs().get(pc);
+            var live = ssa.liveness().snapshot(pc);
             state = before.copy();
             changes = ssa.overwritten(start, end);
             if (forward) {
@@ -36,14 +36,14 @@ record DexRegionJoins(DexCode code, DexTypedSsa ssa, DexTypedMethod method, DexL
                 state.retainLive(live);
                 changes.and(live);
                 for (int slot = changes.nextSetBit(0); slot >= 0; slot = changes.nextSetBit(slot + 1)) {
-                    if (!ssa.definedSince(pc, slot, start)) {
+                    if (!ssa.joins().definedSince(pc, slot, start)) {
                         changes.clear(slot);
                     }
                 }
             }
             changes.stream().forEach(state::invalidate);
             changes.and(live);
-            live.stream().forEach(slot -> ssa.verifyLive(pc, slot));
+            live.stream().forEach(slot -> ssa.joins().verifyLive(pc, slot));
         }
 
         // 无需更新活跃值时, 空分支无需额外的 else.

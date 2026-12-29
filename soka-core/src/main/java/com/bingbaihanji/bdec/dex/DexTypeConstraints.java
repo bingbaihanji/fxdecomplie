@@ -41,10 +41,16 @@ final class DexTypeConstraints {
 
     // 数组和布尔比较补充的使用点也参与后续活跃分析, 不能提前复制使用点列表.
     Result resolve(DexExceptionGraph graph, short[] words, Map<Integer, DexArrayOp> arrays, List<Use> uses,
-                   DexWorkspace workspace, String owner) {
+                   Set<Integer> orderedSources, DexWorkspace workspace, String owner) {
         resolveArrays(words, arrays, uses, workspace, owner);
         constrainBooleanChoices(graph, words, uses);
         solve(uses, workspace, owner, words);
+        // 先由实际布尔用途校验 0/1, 再补关系比较的整数约束. 普通布尔变量不参与转换.
+        for (int source : orderedSources) {
+            if (constants.contains(source) && "Z".equals(types.get(source))) {
+                constrainConstant(source, words, "I");
+            }
+        }
         return new Result(Set.copyOf(sharedNulls), Set.copyOf(sharedIntegers), Map.copyOf(joinedReturns));
     }
 

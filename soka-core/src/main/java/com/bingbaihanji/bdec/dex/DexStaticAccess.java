@@ -34,7 +34,7 @@ record DexStaticAccess(DexCode.Field field, String qualifier, int slot, boolean 
         };
         int op = words[pc] & 255;
         require(op == 0x60 + offset || op == 0x67 + offset);
-        return new DexStaticAccess(field, workspace.type("L" + target + ";"), Short.toUnsignedInt(words[pc]) >>> 8,
+        return new DexStaticAccess(field, workspace.type("L" + target + ";", owner), Short.toUnsignedInt(words[pc]) >>> 8,
                 op >= 0x67, local);
     }
 }

@@ -114,7 +114,8 @@ final class DexFieldReader {
                 continue;
             }
             String descriptor = tables.typeText(type);
-            if (descriptor.startsWith("[[") || !DexTypes.validType(descriptor)) {
+            // 实例字段由类型化路径按完整维数发射, 静态字段仍沿用原有编码初值边界.
+            if (!DexTypes.validType(descriptor) || isStatic && descriptor.startsWith("[[")) {
                 continue;
             }
             var value = i < encoded.size() ? encoded.get(i) : null;

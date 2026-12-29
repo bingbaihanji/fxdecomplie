@@ -84,15 +84,29 @@ final class DexTypedTry {
         return handlers.getFirst().start() != handlers.getLast().start();
     }
 
+    // 委托调用不在 try 内. 只复用单个具名捕获和正常汇合的发射路径, 不能吞掉构造前缀.
+    DexFrontend.Preview emitConstructor(DexTypedRegisters slots, int start, DexFrontend.Preview prelude) {
+        var region = handlers.getFirst();
+        require(handlers.size() == 1 && region.type() != null && region.start() >= start
+                && words[words.length - 1] == 0x0e && joinedRange(region));
+        lines.putAll(prelude.lines());
+        structural.addAll(prelude.structural());
+        line = (int) prelude.source().lines().count() + 1;
+        return joinedVoid(region, slots, start);
+    }
+
     // 所有分支必须终止或汇合, 并且每条原始指令恰有一个来源位置.
     DexFrontend.Preview emit(DexTypedRegisters slots) {
         var region = handlers.getFirst();
         if (region.type() == null) {
-            return handlers.size() == 2 ? splitMonitor(slots, region) : synchronizedReturn(slots, region);
+            if (handlers.size() == 2) {
+                return splitMonitor(slots, region);
+            }
+            return region.target() > region.end() ? finallyReturn(slots, region) : synchronizedReturn(slots, region);
         }
         if (handlers.size() == 1 && result.equals("V") && words[words.length - 1] == 0x0e
                 && !region.type().equals("java/lang/InterruptedException") && joinedRange(region)) {
-            return joinedVoid(region, slots);
+            return joinedVoid(region, slots, 0);
         }
         append(0, region.start(), slots, false, 0);
         if (multipleRanges()) {
@@ -176,7 +190,7 @@ final class DexTypedTry {
     }
 
     // 不把任务提交后的后续调用移入 try. catch 只看得到在所有抛出点均未覆盖的入口值.
-    private DexFrontend.Preview joinedVoid(DexCode.Handler region, DexTypedRegisters slots) {
+    private DexFrontend.Preview joinedVoid(DexCode.Handler region, DexTypedRegisters slots, int start) {
         int end = region.end();
         int handler = region.target();
         int last = words.length - 1;
@@ -187,7 +201,7 @@ final class DexTypedTry {
         } else {
             checkTyped(region);
         }
-        guards(0, region.start(), slots, words.length - 1);
+        guards(start, region.start(), slots, words.length - 1);
         var exceptional = slots.copy();
         var after = slots.copy();
         // 即使 new 和构造被折叠, 也不能让处理器读取尚未初始化的对象.
@@ -274,21 +288,14 @@ final class DexTypedTry {
         int lock = register(enter);
         require(register(exit) == lock && register(release) == lock && register(handler) != lock
                 && !ssa.overwritten(region.start(), exit).get(lock));
-        // D8 可在解锁前复制异常. 重抛槽必须沿纯复制链指向原异常.
-        var saved = new DexTypedRegisters(code.registers());
-        saved.put(register(handler), "Ljava/lang/Throwable;", "caught");
-        for (int pc = handler + 1; pc < release;) {
-            require(op(pc) >= 7 && op(pc) <= 9 && !ssa.writesSlot(pc, lock));
-            pc += saved.move(words, pc);
-        }
-        require(saved.read(register(release + 1), "Ljava/lang/Throwable;").equals("caught"));
+        DexMonitorRelease.verify(code, ssa, nodes.keySet(), handler, release + 1, lock);
         guards(0, enter, slots, tail);
         String type = slots.descriptor(lock);
         require(type.startsWith("L") || type.startsWith("["));
         String expression = slots.read(lock, type);
         var body = method.segment(region.start(), exit, result, slots, false);
         var exports = ssa.overwritten(region.start(), exit);
-        exports.and(ssa.loopInputs().get(exit + 1));
+        exports.and(ssa.liveness().snapshot(exit + 1));
         var copies = new ArrayList<String>();
         for (int slot = exports.nextSetBit(0); slot >= 0; slot = exports.nextSetBit(slot + 1)) {
             String descriptor = slots.descriptor(slot);
@@ -317,17 +324,52 @@ final class DexTypedTry {
         return finish();
     }
 
+    // 正常路径在清理后返回, 异常路径执行相同的清理再重抛. 两份清理都必须位于保护区外.
+    private DexFrontend.Preview finallyReturn(DexTypedRegisters slots, DexCode.Handler region) {
+        int handler = region.target();
+        int returning = handler - 1;
+        int rethrow = words.length - 1;
+        int length = returning - region.end();
+        require(length > 0 && length % 3 == 0 && rethrow == handler + 1 + length);
+        require(op(returning) >= 0x0e && op(returning) <= 0x11 && op(handler) == 0x0d
+                && op(rethrow) == 0x27 && register(rethrow) == register(handler));
+
+        append(0, region.start(), slots, false, 0);
+        // 只允许读取进入 try 前就存在, 且在所有可能的异常点和正常出口都未被覆盖的值.
+        var cleanup = slots.copy();
+        ssa.overwritten(region.start(), region.end()).stream().forEach(cleanup::invalidate);
+        cleanup.invalidate(register(handler));
+        write("    try {");
+        append(region.start(), region.end(), slots, false, 1);
+        // return 只引用已经绑定的值, 不将任何产生返回值的指令移出原保护区.
+        append(returning, handler, slots, true, 1);
+        mark(handler, true);
+        mark(rethrow, true);
+        write("    } finally {");
+        for (int pc = region.end(); pc < returning; pc += 3) {
+            int copy = handler + 1 + pc - region.end();
+            // 校验分派, 方法索引和解码后的所有输入, 不允许清理序列重新定义任何寄存器.
+            require(DexInvokeDecoder.typedWidth(op(pc)) == 3 && op(pc) == op(copy)
+                    && words[pc + 1] == words[copy + 1] && ssa.call(pc).equals(ssa.call(copy))
+                    && ssa.call(pc).result().equals("V"));
+            mark(copy, true);
+            append(pc, pc + 3, cleanup, false, 1);
+            structural.add(pc);
+        }
+        write("    }");
+        return finish();
+    }
+
     // 只消除完整的释放与重抛序列. 返回值已经在锁内求出, 返回指令本身只读一个稳定的槽.
     private DexFrontend.Preview synchronizedReturn(DexTypedRegisters slots, DexCode.Handler h) {
         int enter = h.start() - 1;
         int handler = h.target();
         int exit = handler - 2;
-        require(enter >= 0 && exit > h.start() && handler + 3 == words.length && h.end() == handler + 2);
-        require(op(enter) == 0x1d && op(exit) == 0x1e && op(handler) == 0x0d
-                && op(handler + 1) == 0x1e && op(handler + 2) == 0x27);
+        require(enter >= 0 && exit > h.start() && h.end() == words.length - 1);
+        require(op(enter) == 0x1d && op(exit) == 0x1e);
         int lock = register(enter);
-        require(register(exit) == lock && register(handler + 1) == lock
-                && register(handler) != lock && register(handler + 2) == register(handler));
+        require(register(exit) == lock);
+        DexMonitorRelease.verify(code, ssa, nodes.keySet(), handler, h.end(), lock);
         for (var node : nodes.values()) {
             int pc = node.pc();
             if (pc >= h.start() && pc < exit && ssa.writesSlot(pc, lock)) {
@@ -356,9 +398,9 @@ final class DexTypedTry {
             append(exit + 1, handler, slots, true, 1);
         }
         mark(exit, true);
-        mark(handler, true);
-        mark(handler + 1, true);
-        mark(handler + 2, true);
+        for (int pc = handler; pc <= h.end(); pc += nodes.get(pc).width()) {
+            mark(pc, true);
+        }
         write("    }");
         return finish();
     }

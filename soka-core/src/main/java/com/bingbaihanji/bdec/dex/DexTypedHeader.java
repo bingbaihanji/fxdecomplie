@@ -51,7 +51,7 @@ record DexTypedHeader(String source, String result, DexGenericSignature signatur
                 : DexLoopShape.detect(words, proto.descriptorString());
         roots.addAll(loop.reserved());
         if (!code.handlers().isEmpty()) {
-            require(!init && !clinit);
+            require(!clinit);
             roots.add("caught");
         }
         // 匿名体的静态限定名不在外围方法的引用表中. 内联时避免调试形参名遮蔽其包名.

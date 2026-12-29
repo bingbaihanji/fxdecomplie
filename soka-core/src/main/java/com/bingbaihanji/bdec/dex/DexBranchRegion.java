@@ -1,7 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
 import java.util.ArrayList;
-import java.util.BitSet;
 import java.util.List;
 import java.util.Map;
 
@@ -12,7 +11,7 @@ final class DexBranchRegion {
     private final Map<Integer, DexExceptionGraph.Node> nodes;
     private final Map<Integer, DexExceptionGraph.Node> previous;
     private final DexTypedSsa ssa;
-    private final Map<Integer, BitSet> live;
+    private final DexLiveness live;
     private final short[] words;
     private DexRegionGraph graph;
 
@@ -22,7 +21,7 @@ final class DexBranchRegion {
         this.nodes = nodes;
         this.previous = previous;
         this.ssa = ssa;
-        live = ssa.loopInputs();
+        live = ssa.liveness();
         this.words = words;
     }
 
@@ -85,7 +84,7 @@ final class DexBranchRegion {
             }
             at += node.width();
         }
-        if (tests.isEmpty() || ssa.overwritten(pc + 2, tests.getLast()).intersects(live.get(target))) {
+        if (tests.isEmpty() || live.intersects(target, ssa.overwritten(pc + 2, tests.getLast()))) {
             return List.of();
         }
         return List.copyOf(tests);
@@ -135,7 +134,7 @@ final class DexBranchRegion {
             return -1;
         }
         var written = ssa.overwritten(pc + 2, check);
-        require(!written.intersects(live.get(bodyStart)) && !written.intersects(live.get(target)));
+        require(!live.intersects(bodyStart, written) && !live.intersects(target, written));
         return check;
     }
 }

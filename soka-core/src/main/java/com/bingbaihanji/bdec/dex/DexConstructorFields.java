@@ -41,8 +41,8 @@ record DexConstructorFields(int init, List<Read> fields, List<Integer> moves) {
             pc += slots.move(words, pc);
         }
         require(!reads.isEmpty() && pc + 3 <= end);
-        var live = ssa.loopInputs().get(pc + 3);
-        require(live != null && reads.stream().noneMatch(read -> live.get(read.slot())));
+        int after = pc + 3;
+        require(reads.stream().noneMatch(read -> ssa.liveness().isLive(after, read.slot())));
         return new DexConstructorFields(pc, List.copyOf(reads), List.copyOf(moves));
     }
 

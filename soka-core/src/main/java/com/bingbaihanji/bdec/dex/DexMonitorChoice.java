@@ -18,12 +18,12 @@ record DexMonitorChoice(DexFrontend.Preview first, DexFrontend.Preview second, L
         var first = method.segment(pc + 2, jump, result, left, false);
         var second = method.segment(other, merge, result, right, false);
         var changed = ssa.overwritten(pc + 2, merge);
-        changed.and(ssa.loopInputs().get(merge));
+        changed.and(ssa.liveness().snapshot(merge));
         slots.retain(left);
         slots.retain(right);
         var values = new ArrayList<Value>();
         for (int slot = changed.nextSetBit(0); slot >= 0; slot = changed.nextSetBit(slot + 1)) {
-            ssa.verifyLive(merge, slot);
+            ssa.joins().verifyLive(merge, slot);
             String type = left.descriptor(slot);
             require(type.equals(right.descriptor(slot)) && !type.contains("$"));
             require(left.generic(slot).equals(right.generic(slot)));

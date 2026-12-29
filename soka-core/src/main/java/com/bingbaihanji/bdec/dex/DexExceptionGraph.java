@@ -189,7 +189,8 @@ record DexExceptionGraph(List<Node> nodes) {
         if (DexArrayOp.width(op) != 0) {
             return DexArrayOp.width(op);
         }
-        if (DexIntDecoder.literalOp(op) || DexCondition.supports(op) || DexFloatCompare.supports(op) || op >= 0x52 && op <= 0x6d) {
+        if (DexIntDecoder.literalOp(op) || DexCondition.supports(op) || DexCompare.supports(op)
+                || op >= 0x52 && op <= 0x6d) {
             return 2;
         }
         if (isInvoke(op) || DexFilledArray.supports(op)) {
@@ -217,8 +218,8 @@ record DexExceptionGraph(List<Node> nodes) {
             DexArrayOp.read(words, pc, registers);
             return;
         }
-        if (DexFloatCompare.supports(op)) {
-            DexFloatCompare.read(words, pc, registers);
+        if (DexCompare.supports(op)) {
+            DexCompare.read(words, pc, registers);
             return;
         }
         if (DexFilledArray.supports(op)) {

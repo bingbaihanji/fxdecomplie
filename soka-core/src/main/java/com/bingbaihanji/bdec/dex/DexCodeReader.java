@@ -221,9 +221,7 @@ final class DexCodeReader {
                 require(dex.getChar(ref) == ownerId && (code == 0) == ((access & NO_CODE) != 0));
                 require((i < direct) == ((access & DIRECT_FLAGS) != 0));
                 String name = tables.memberText(dex.getInt(ref + 4), MAX_MEMBER_NAME);
-                boolean syntheticInit = name.equals("<init>") && DexConstructorPairs.validFlags(access)
-                        && (access & AccessFlags.ACC_SYNTHETIC) != 0;
-                String descriptor = tables.referenceDescriptor(dex.getChar(ref + 2), syntheticInit);
+                String descriptor = declaredDescriptor(ref, name, access);
                 require(!name.isEmpty() && ((access & ACC_CONSTRUCTOR) != 0 || validMethodFlags(access)));
                 textBudget -= name.length() + descriptor.length();
                 require(textBudget >= 0);
@@ -236,6 +234,13 @@ final class DexCodeReader {
         }
         var node = new DexHierarchy.Node(flags, parent, interfaces, calls, members);
         return new Metadata(node, single, List.copyOf(methodIds), List.copyOf(offsets));
+    }
+
+    // 两条声明读取路径只为合成构造器保留末尾标记, 不能据此直接发布或隐藏方法.
+    private String declaredDescriptor(int method, String name, int access) {
+        boolean syntheticInit = name.equals("<init>") && DexConstructorPairs.validFlags(access)
+                && (access & AccessFlags.ACC_SYNTHETIC) != 0;
+        return tables.referenceDescriptor(dex.getChar(method + 2), syntheticInit);
     }
 
     // 收集和消费方法偏移共用同一预算, 不保留不完整的方法表.
@@ -386,7 +391,7 @@ final class DexCodeReader {
                 budget -= size;
             }
             String name = tables.memberText(dex.getInt(method + 4), MAX_MEMBER_NAME);
-            String descriptor = tables.referenceDescriptor(dex.getChar(method + 2));
+            String descriptor = declaredDescriptor(method, name, access);
             if (name.equals("<init>")) {
                 require(DexConstructorPairs.validFlags(access) && descriptor.endsWith(")V"));
                 constructor = true;

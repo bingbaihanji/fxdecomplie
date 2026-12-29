@@ -26,6 +26,19 @@ record DexControlFlow(DexCode code, DexTypedSsa ssa, DexTypedHeader header, DexT
         }
     }
 
+    // 构造调用由发射器单独消费. 从正文入口起复用区域规则, 不能回退到普通方法入口.
+    Preview constructor(DexTypedRegisters slots, int start, Preview prelude) {
+        if (!code.handlers().isEmpty()) {
+            return new DexTypedTry(code, header.result(), method, prelude.source(), ssa)
+                    .emitConstructor(slots, start, prelude);
+        }
+        if (!Shape.inspect(ssa.graph()).conditional()) {
+            return method.linear(header, start, true);
+        }
+        return new DexLoopRegions(code, ssa, method, header.result(), prelude.source(), header.reserved())
+                .emitConstructor(slots, start, prelude);
+    }
+
     // 初始化器由专门的赋值验证器把关, 不得绕过构造调用或进入普通方法的回退链.
     Preview emit(DexTypedRegisters slots, DexWorkspace workspace, DexDiagnostic.Progress progress) {
         var shape = Shape.inspect(ssa.graph());
@@ -86,6 +99,6 @@ record DexControlFlow(DexCode code, DexTypedSsa ssa, DexTypedHeader header, DexT
 
     // 发射器持有可变输出和合流状态, 不在不同结构化尝试之间复用.
     private DexLoopRegions regions() {
-        return new DexLoopRegions(code, ssa, method, header.result(), header.source(), header.reserved(), ssa.loopInputs());
+        return new DexLoopRegions(code, ssa, method, header.result(), header.source(), header.reserved());
     }
 }

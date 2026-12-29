@@ -27,7 +27,7 @@ final class DexMonitorPrefix {
     static DexFrontend.Preview emit(DexCode code, DexTypedMethod method, DexTypedRegisters slots,
                                     int end, DexTypedSsa ssa) {
         short[] words = code.units();
-        require(end > 0 && end < words.length && (words[end] & 255) == 0x1d && ssa.loopInputs().containsKey(end));
+        require(end > 0 && end < words.length && (words[end] & 255) == 0x1d && ssa.liveness().hasEntry(end));
         var tests = ssa.graph().nodes().stream().takeWhile(node -> node.pc() < end)
                 .filter(node -> DexCondition.supports(words[node.pc()] & 255)).toList();
         require(tests.size() == 2);
@@ -51,7 +51,7 @@ final class DexMonitorPrefix {
 
         // 第二次求值可以重写死槽, 但汇合后仍活跃的定义必须在两条边上完全一致.
         slots.retain(branch);
-        ssa.loopInputs().get(join).stream().forEach(slots::descriptor);
+        ssa.liveness().snapshot(join).stream().forEach(slots::descriptor);
         prefix.append(method.segment(join, end, "V", slots, false), 0);
         return new DexFrontend.Preview(prefix.source.toString(), prefix.lines, prefix.structural, List.of());
     }

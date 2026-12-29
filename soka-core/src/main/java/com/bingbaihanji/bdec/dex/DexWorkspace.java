@@ -587,7 +587,7 @@ final class DexWorkspace {
         if (owner.contains("$") && definition(owner).isPresent()) {
             var member = definition(owner).flatMap(d -> d.memberClass(owner))
                     .orElseThrow(IllegalArgumentException::new);
-            require((member.accessFlags() & AccessFlags.ACC_ENUM) != 0);
+            require(Modifier.isStatic(member.accessFlags()));
             verifyMemberQualifier(declarations, owner, caller, member);
             return;
         }
@@ -683,7 +683,7 @@ final class DexWorkspace {
         }
     }
 
-    // 成员枚举常量和静态方法共用限定名检查, 不允许中间段被同名字段遮蔽.
+    // 静态成员类型的字段和方法共用限定名检查, 不允许中间段被同名字段遮蔽.
     private void verifyMemberQualifier(DexHierarchy declarations, String owner, String caller, DexMemberClass member) {
         String source = type("L" + owner + ";", caller);
         verifyQualifierScopes(declarations, owner, caller, source);

@@ -57,8 +57,7 @@ record DexConstructorArgument(int init, int slot, int callPc, List<Integer> arit
             previous = dest;
         }
         require(previous >= 0 && pc + 3 <= end && ((words[pc] & 255) == 0x70 || (words[pc] & 255) == 0x76));
-        var live = ssa.loopInputs().get(pc + 3);
-        require(live != null && !live.get(previous));
+        require(!ssa.liveness().isLive(pc + 3, previous));
         return new DexConstructorArgument(pc, previous, callPc, List.copyOf(arithmetic));
     }
 

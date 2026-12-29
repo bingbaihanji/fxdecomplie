@@ -4,7 +4,6 @@ import com.bingbaihanji.bdec.dex.DexTypeConstraints.Use;
 
 import java.lang.constant.MethodTypeDesc;
 import java.lang.reflect.Modifier;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.HashMap;
@@ -20,7 +19,6 @@ final class DexTypedSsa {
     private final DexExceptionGraph graph;
     private final DexWorkspace workspace;
     private final String owner;
-    private int joinBudget = 65_536;
     private final Map<Integer, DexTypedCall> calls = new HashMap<>();
     private final Map<Integer, Integer> writes = new HashMap<>();
     private final Set<Integer> wideWrites = new HashSet<>();
@@ -36,10 +34,10 @@ final class DexTypedSsa {
     private final DexExceptionSsa reaching;
     private final Map<Integer, String> sourceTypes;
     // 循环 PHI 和死定义判定共用一个含异常边的活跃解, 不为每个直线片段重新求解.
-    private final Map<Integer, BitSet> inputs;
+    private final DexLiveness liveness;
+    private final DexJoinSources joins;
     // 记录非顺序入口, 证明局部求值区间不被其他路径切入.
     private final BitSet entries = new BitSet();
-    private final BitSet unused = new BitSet();
     private final List<Use> uses = new ArrayList<>();
 
     // 输入使用负编号, 与到达定义表一致. 未使用的常量不猜测引用或浮点类型.
@@ -121,21 +119,10 @@ final class DexTypedSsa {
             progress.stage = DexDiagnostic.Reason.REGISTER_TYPES;
         }
         reaching = DexExceptionSsa.analyzeWide(graph, code.registers(), code.inputs(), writes, wideWrites, wideInputs);
+        joins = new DexJoinSources(reaching, moves, constants);
         constraints = new DexTypeConstraints(reaching, moves, wideWrites, constants, types)
-                .resolve(graph, words, arrays, uses, workspace, owner);
-        inputs = solveLiveness(words, code.registers());
-        for (var node : graph.nodes()) {
-            int pc = node.pc();
-            Integer dest = writes.get(pc);
-            if (dest == null || node.next().size() != 1 || !DexEffects.of(words[pc] & 255).discardable()) {
-                continue;
-            }
-            // 只消除没有任何后继读取的定义, 包括后续抛出点的异常前值.
-            var live = inputs.get(node.next().getFirst());
-            if (!live.get(dest) && (!wideWrites.contains(pc) || !live.get(dest + 1))) {
-                unused.set(pc);
-            }
-        }
+                .resolve(graph, words, arrays, uses, joins.orderedSources(graph, words, code.registers()), workspace, owner);
+        liveness = new DexLiveness(graph, words, code.registers(), moves, writes, wideWrites, uses);
         progress.stage = DexDiagnostic.Reason.GENERIC_FLOW;
         sourceTypes = iterator >= 0 ? Map.of(iterator, signature.result())
                 : signature == null || genericConstructor ? Map.of() : DexGenericFlow.resolve(signature, graph, reaching, words,
@@ -309,8 +296,8 @@ final class DexTypedSsa {
             for (var arg : call.arguments()) {
                 uses.add(new Use(pc, arg.slot(), arg.type()));
             }
-        } else if (DexFloatCompare.supports(op)) {
-            var compare = DexFloatCompare.read(words, pc, code.registers());
+        } else if (DexCompare.supports(op)) {
+            var compare = DexCompare.read(words, pc, code.registers());
             define(pc, compare.dest(), "I");
             uses.add(new Use(pc, compare.left(), compare.input()));
             uses.add(new Use(pc, compare.right(), compare.input()));
@@ -324,70 +311,12 @@ final class DexTypedSsa {
         }
     }
 
-    // 已验证的纯定义才有资格删除. 指令位置与寄存器写入仍要保留.
-    boolean unusedPureDefinition(int pc) {
-        return unused.get(pc);
+    DexLiveness liveness() {
+        return liveness;
     }
 
-    // 返回请求内只读视图, 调用方不能改变各指令的活跃集合.
-    Map<Integer, BitSet> loopInputs() {
-        return inputs;
-    }
-
-    // 每条指令入口按值的首槽记录活跃集. move, throw 和条件的读取不在类型约束表中.
-    private Map<Integer, BitSet> solveLiveness(short[] words, int registers) {
-        var live = new HashMap<Integer, BitSet>();
-        for (var node : graph.nodes()) {
-            int pc = node.pc();
-            int op = words[pc] & 255;
-            var reads = new BitSet(registers);
-            live.put(pc, reads);
-            if (moves.containsKey(pc)) {
-                reads.set(moves.get(pc));
-            }
-            if (op == 0x27) {
-                reads.set(Short.toUnsignedInt(words[pc]) >>> 8);
-            } else if (DexCondition.supports(op)) {
-                var test = DexCondition.readSigned(words, pc, registers).orElseThrow(IllegalArgumentException::new);
-                reads.set(test.left());
-                if (test.right() >= 0) {
-                    reads.set(test.right());
-                }
-            }
-        }
-        for (var use : uses) {
-            live.get(use.pc()).set(use.slot());
-        }
-        // 从指令自身的读取集单调扩张, 处理器回边也参与不动点计算.
-        int budget = 65536;
-        boolean changed;
-        do {
-            changed = false;
-            for (var node : graph.nodes().reversed()) {
-                budget -= 1 + node.handlers().size();
-                require(budget >= 0);
-                int pc = node.pc();
-                var next = new BitSet(registers);
-                for (int target : node.next()) {
-                    next.or(live.get(target));
-                }
-                // 只有正常完成才覆盖目的槽. 异常边看到写入前的值, 包括宽写入覆盖的第二槽.
-                Integer dest = writes.get(pc);
-                if (dest != null) {
-                    next.clear(dest, dest + (wideWrites.contains(pc) ? 2 : 1));
-                }
-                for (var handler : node.handlers()) {
-                    next.or(live.get(handler.target()));
-                }
-                var current = live.get(pc);
-                next.andNot(current);
-                if (!next.isEmpty()) {
-                    current.or(next);
-                    changed = true;
-                }
-            }
-        } while (changed);
-        return Map.copyOf(live);
+    DexJoinSources joins() {
+        return joins;
     }
 
     // 区间内有可能被写入的寄存器字, 含宽写入的尾槽.
@@ -401,21 +330,10 @@ final class DexTypedSsa {
         return changed;
     }
 
-    // 仅为真正跨轮的算术更新切换到区域发射器, 不把任意同槽常量重定义当作归纳变量.
-    boolean hasCarriedValue(int header, int slot) {
-        var sources = reaching.sources(header, slot);
-        return sources.stream().anyMatch(pc -> pc >= header && !constants.contains(pc));
-    }
-
-    // 前向有名块内可能有独立返回路径, 这些路径上的覆盖不能污染块出口.
-    boolean definedSince(int pc, int slot, int start) {
-        return reaching.sources(pc, slot).stream().anyMatch(source -> source >= start);
-    }
-
     // 合流需要布尔来源或使用点证据. 共享整数在每条边上再按布尔值域复核.
     boolean booleanMerge(int pc, int slot) {
         boolean found = false;
-        for (int source : joinSources(pc, slot)) {
+        for (int source : joins.origins(pc, slot)) {
             if ("Z".equals(types.get(source))) {
                 found = true;
             } else if (!sharedInteger(source)) {
@@ -425,38 +343,10 @@ final class DexTypedSsa {
         return found || DexTypeConstraints.hasBooleanUse(graph, writes, uses, pc, slot);
     }
 
-    // 入口上缺失定义或存在宽度冲突时, 不能生成 Java 局部变量.
-    void verifyLive(int pc, int slot) {
-        require(!reaching.sources(pc, slot).isEmpty());
-    }
-
-    // 跨复制链统一提取合流来源, 不以第一条边推断布尔或引用类型.
-    private Set<Integer> joinSources(int pc, int slot) {
-        var pending = new ArrayDeque<>(reaching.sources(pc, slot));
-        var seen = new HashSet<Integer>();
-        var origins = new HashSet<Integer>();
-        while (!pending.isEmpty()) {
-            require(--joinBudget >= 0);
-            int definition = pending.removeFirst();
-            if (!seen.add(definition)) {
-                continue;
-            }
-            if (moves.containsKey(definition)) {
-                var sources = reaching.sources(definition, moves.get(definition));
-                require(sources.size() <= joinBudget - pending.size());
-                pending.addAll(sources);
-            } else {
-                origins.add(definition);
-            }
-        }
-        require(!origins.isEmpty());
-        return origins;
-    }
-
     // 普通循环局部变量无法携带共享空值证据, 不把占位 Object 当成真实的 PHI 类型.
     String loopReference(int pc, int slot) {
         var descriptors = new HashSet<String>();
-        for (int definition : joinSources(pc, slot)) {
+        for (int definition : joins.origins(pc, slot)) {
             String type = types.get(definition);
             require(!sharedNull(definition));
             require(type != null && (type.startsWith("L") || type.startsWith("[")));
