@@ -24,11 +24,12 @@ final class DexConstructorBridge {
         String owner = target.owner();
         int split = owner.indexOf('$');
         require(split > 0 && split > owner.lastIndexOf('/'));
-        String marker = owner.substring(0, split) + "-IA";
         var proto = MethodTypeDesc.ofDescriptor(target.descriptor());
-        require(proto.parameterCount() > 0 && proto.parameterType(proto.parameterCount() - 1)
-                .descriptorString().equals("L" + marker + ";"));
-        return marker;
+        require(proto.parameterCount() > 0 && DexTypes.validOwner(owner));
+        // 不同版本的 D8 分别以成员自身或最外层声明命名. 不能借用兄弟类的空标记.
+        String descriptor = proto.parameterType(proto.parameterCount() - 1).descriptorString();
+        require(descriptor.equals("L" + owner + "-IA;") || descriptor.equals("L" + owner.substring(0, split) + "-IA;"));
+        return descriptor.substring(1, descriptor.length() - 1);
     }
 
     // 直接调用与区间调用都要逐字校验, 不能只按参数个数推测委托.

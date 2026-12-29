@@ -117,7 +117,8 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
                 verifyConstructorBridge(owner, workspace, method);
                 continue;
             }
-            if (DexCovariantBridge.bridge(method.flags)) {
+            boolean accessor = DexNestAccessor.matches(method.key.substring(0, method.key.indexOf('(')));
+            if (!accessor && DexCovariantBridge.bridge(method.flags)) {
                 // 父类验证已逐条核对转发体, 地址在目标方法的声明行统一登记.
                 continue;
             }
@@ -134,6 +135,9 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
             }
             var decoded = analysis.body(method);
             var code = decoded.code;
+            if (accessor) {
+                workspace.verifyAccessorDeclaration(owner, method, code);
+            }
             if (header.capturesOuter() && method.key.startsWith("<init>")) {
                 DexChecks.require((code.units()[0] & 255) == 0x5b);
             }

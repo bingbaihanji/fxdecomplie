@@ -5,6 +5,7 @@ import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.reflect.Modifier;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -37,6 +38,9 @@ final class DexWorkspace {
     private final Map<String, DexClassAnalysis> analyses = new HashMap<>();
     private final DexCaptureScope captures;
     private final DexHierarchy hierarchy = new DexHierarchy(this::node);
+
+    // SSA 和发射会多次查询同一分配. 仅记住当前工作区核准的唯一匿名声明, 不复用创建点或捕获绑定.
+    private final Set<String> verifiedCallbacks = new HashSet<>();
 
     // 嵌套回调共享只读输入, 不共享方法级解析状态.
     DexWorkspace(DexWorkspace parent, Map<DexCode.FieldRef, String> bindings) {
@@ -152,6 +156,19 @@ final class DexWorkspace {
         var def = definition(owner).orElseThrow(IllegalArgumentException::new);
         var metadata = localTypes.metadata(owner);
         return DexEnumDeclaration.render(owner, member, metadata.node(), def.reader().enumBodies(def.entry(), metadata));
+    }
+
+    // 整类保留访问器的可编译别名与原始行表. 即使没有已知调用点, 也必须验证声明与真实转发目标.
+    void verifyAccessorDeclaration(String owner, DexClassLayout.Method method, DexCode code) {
+        var def = definition(owner).orElseThrow(IllegalArgumentException::new);
+        String name = method.key().substring(0, method.key().indexOf('('));
+        var target = new DexCode.Method(owner, name, method.proto().descriptorString(), method.flags());
+        require(!libraries.contains(owner) && method.annotations().equals(DexAnnotationReader.Annotations.EMPTY));
+        if (DexNestAccessor.staticMethod(name)) {
+            verifyStaticQualifier(new DexHierarchy(this::staticNode), owner, owner);
+        }
+        DexNestAccessor.verifyBody(code, target);
+        DexNestAccessor.verifyMember(code, def, localTypes.metadata(owner));
     }
 
     // 先核准桥接体, 再按真实声明检查私有性与异常. 不能只根据访问器名称拼接源码.
@@ -616,7 +633,7 @@ final class DexWorkspace {
     }
 
     // 发射时可能为读取结果声明局部变量, 数组也必须核准引用元素类型.
-    private void verifyStaticFieldType(String descriptor, String caller) {
+    private void verifyStaticValueType(String descriptor, String caller) {
         int start = descriptor.lastIndexOf('[') + 1;
         if (descriptor.charAt(start) != 'L') {
             return;
@@ -652,7 +669,7 @@ final class DexWorkspace {
             require((flags & ~Modifier.fieldModifiers()) == 0);
             require(!Modifier.isInterface(declaring) || flags == (Modifier.PUBLIC | Modifier.STATIC | Modifier.FINAL));
         }
-        verifyStaticFieldType(descriptor, caller);
+        verifyStaticValueType(descriptor, caller);
         boolean isFinal = Modifier.isFinal(flags);
         require(!isFinal || member.owner().equals(caller) || member.runtimeValue()
                 || descriptor.length() > 1 && !descriptor.equals("Ljava/lang/String;"));
@@ -696,6 +713,25 @@ final class DexWorkspace {
             }
             member = definition(enclosing).flatMap(d -> d.memberClass(enclosing)).orElseThrow(IllegalArgumentException::new);
         }
+    }
+
+    // 只接受外部索引中直接声明的无参静态工厂. 限定名不得被成员类或任一外围作用域遮蔽.
+    void verifyReferenceFactory(DexCode.Method target, String caller) {
+        String owner = target.owner();
+        require(!owner.contains("$") && libraries.contains(owner) && definition(owner).isEmpty());
+        var declarations = new DexHierarchy(this::staticNode);
+        var resolved = declarations.method(owner, target.name(), target.descriptor(), caller, true)
+                .orElseThrow(IllegalArgumentException::new);
+        require(owner.equals(resolved.owner()) && Modifier.isPublic(resolved.accessFlags())
+                && target.descriptor().startsWith("()L")
+                && !libraries.genericFactory(owner, target.name() + target.descriptor()));
+        // 源码显式转换为返回类型, 方法可见并不代表该类型也可见.
+        String result = target.descriptor().substring(2);
+        String type = result.substring(1, result.length() - 1);
+        require(!type.contains("$") && definition(type).isEmpty());
+        verifyStaticValueType(result, caller);
+        verifyPackageRoot(type, caller);
+        verifyQualifierScopes(declarations, owner, caller, DexTypes.sourceName(owner));
     }
 
     // 已有声明时必须核对分派, 不允许把缺失或私有方法当成外部 API.
@@ -836,8 +872,12 @@ final class DexWorkspace {
         require((type.flags() & ~Modifier.FINAL) == 0 && "java/lang/Object".equals(type.parent())
                 && type.interfaces().size() == 1 && definition(owner).isPresent() && !libraries.contains(owner));
         String contract = type.interfaces().getFirst();
-        require(definition(contract).isEmpty());
-        if (contract.equals("java/util/Iterator")) {
+        if (definition(contract).isPresent()) {
+            if (!verifiedCallbacks.contains(owner)) {
+                DexLocalCallback.verify(this, localTypes, caller, contract, type);
+                verifiedCallbacks.add(owner);
+            }
+        } else if (contract.equals("java/util/Iterator")) {
             require(type.methods().size() == 4);
         } else {
             require(type.methods().size() == 2);

@@ -4,6 +4,7 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
@@ -80,7 +81,8 @@ record DexAnonymous(List<String> declarations, String expression) {
             }
             bindings.put(new DexCode.FieldRef(owner, field, type), name);
         }
-        var child = new DexWorkspace(workspace, bindings);
+        // 同一匿名对象的初始化块与回调共享捕获值, 不共享解析额度或外围字段缓存.
+        var captures = Map.copyOf(bindings);
         String signature = def.reader().classSignature(def.entry());
         var bodies = new StringBuilder();
         String sourceType;
@@ -96,10 +98,10 @@ record DexAnonymous(List<String> declarations, String expression) {
             var bridge = def.read(owner, "next()Ljava/lang/Object;").orElseThrow(IllegalArgumentException::new);
             DexCaptureLayout.verifyBridge(bridge, owner, target);
             if (stateful) {
-                bodies.append(DexAnonymousState.render(owner, init, node, child));
+                bodies.append(DexAnonymousState.render(owner, init, node, new DexWorkspace(workspace, captures)));
             }
-            bodies.append(body(child, def, owner, "hasNext()Z"));
-            bodies.append(body(child, def, owner, "next" + target));
+            bodies.append(body(new DexWorkspace(workspace, captures), def, owner, "hasNext()Z"));
+            bodies.append(body(new DexWorkspace(workspace, captures), def, owner, "next" + target));
         } else {
             require(signature.isEmpty() && inferred == null);
             sourceType = workspace.type(contract, caller);
@@ -108,7 +110,7 @@ record DexAnonymous(List<String> declarations, String expression) {
             if (contract.equals("Ljava/lang/Runnable;")) {
                 require(method.name().equals("run") && method.descriptor().equals("()V"));
             }
-            bodies.append(body(child, def, owner, method.name() + method.descriptor()));
+            bodies.append(body(new DexWorkspace(workspace, captures), def, owner, method.name() + method.descriptor()));
         }
         return new DexAnonymous(List.copyOf(declarations), "new " + sourceType + "() {\n" + bodies + "    }");
     }
@@ -117,7 +119,6 @@ record DexAnonymous(List<String> declarations, String expression) {
     private static String body(DexWorkspace child, DexCodeReader.Definition def, String owner, String key) {
         var code = def.read(owner, key).orElseThrow(IllegalArgumentException::new);
         require(code.accessFlags() == Modifier.PUBLIC && code.exceptions().isEmpty() && code.signature().isEmpty());
-        require(code.parameterNames().stream().noneMatch(n -> n.matches("capture[0-9]+_[0-9]+")));
         return DexFrontend.decodeMethod(code, owner, key, child).orElseThrow(IllegalArgumentException::new)
                 .source().indent(8);
     }

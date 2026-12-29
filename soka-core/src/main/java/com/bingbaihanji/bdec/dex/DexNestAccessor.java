@@ -137,11 +137,14 @@ final class DexNestAccessor {
         }
     }
 
+    // 部分 D8 版本额外标记桥接位. 不能借此接纳普通静态方法或其他合成声明.
+    static boolean validFlags(int flags) {
+        return (flags & ~AccessFlags.ACC_BRIDGE) == (AccessFlags.ACC_STATIC | AccessFlags.ACC_SYNTHETIC);
+    }
+
     // 单独展示访问器时保留调用边界, 拒绝已有的同名方法.
     static String alias(String owner, String name, String descriptor, int flags, List<DexCode.Method> methods) {
-        // D8 也会把静态访问器标为桥接方法, 这不改变其分派方式.
-        require(matches(name) && (flags & ~AccessFlags.ACC_BRIDGE)
-                == (AccessFlags.ACC_STATIC | AccessFlags.ACC_SYNTHETIC));
+        require(matches(name) && validFlags(flags));
         String alias = "access$" + name.substring(PREFIX.length());
         var target = new DexCode.Method(owner, name, descriptor, flags);
         require(methods.stream().filter(target::equals).count() == 1
@@ -152,10 +155,23 @@ final class DexNestAccessor {
 
     // 调用方核准访问器标志, 外围关系和字段私有性(DexCode.Field 不携带可见性).
     static String expand(DexCode accessor, DexCode.Method target, String receiver, List<String> arguments) {
-        require(accessor != null && target != null && DexTypes.validOwner(target.owner())
-                && target.name() != null && matches(target.name()) && target.descriptor() != null);
         require(receiver != null && !receiver.isBlank() && arguments != null
                 && arguments.stream().allMatch(arg -> arg != null && !arg.isBlank()));
+        String member = verifyBody(accessor, target);
+        boolean stat = staticMethod(target.name());
+        int count = MethodTypeDesc.ofDescriptor(target.descriptor()).parameterCount();
+        require(arguments.size() == count - (stat ? 0 : 1));
+        String access = receiver + "." + member;
+        if (accessor.units().length == 3) {
+            return fieldRead(target.name()) ? access : access + " = " + arguments.getFirst();
+        }
+        return access + "(" + String.join(", ", arguments) + ")";
+    }
+
+    // 调用点展开和整类声明共用指令证明. 不为没有调用点的访问器伪造接收者或实参.
+    static String verifyBody(DexCode accessor, DexCode.Method target) {
+        require(accessor != null && target != null && DexTypes.validOwner(target.owner())
+                && target.name() != null && matches(target.name()) && target.descriptor() != null);
         require(accessor.handlers().isEmpty() && accessor.exceptions().isEmpty() && accessor.signature().isEmpty());
         require(accessor.inputs() >= 0 && accessor.inputs() <= 255 && accessor.registers() >= accessor.inputs()
                 && accessor.registers() <= 0xffff);
@@ -163,15 +179,14 @@ final class DexNestAccessor {
         String name = target.name().substring(PREFIX.length());
         boolean stat = name.startsWith("sm");
         if (stat || name.startsWith("m")) {
-            return invoke(accessor, target, words, stat, receiver, arguments);
+            return invoke(accessor, target, words, stat);
         }
         require(name.startsWith("fget") || name.startsWith("fput"));
-        return field(accessor, target, words, name.startsWith("fput"), receiver, arguments);
+        return field(accessor, target, words, name.startsWith("fput"));
     }
 
     // 35c 和 3rc 都逐字透传全部输入. 只有实例桥的首槽是接收者.
-    private static String invoke(DexCode code, DexCode.Method target, short[] words, boolean stat,
-                                 String receiver, List<String> arguments) {
+    private static String invoke(DexCode code, DexCode.Method target, short[] words, boolean stat) {
         require(words.length == 4 || words.length == 5);
         int op = words[0] & 255;
         require(stat ? op == 0x71 || op == 0x77 : op == 0x70 || op == 0x76);
@@ -191,7 +206,7 @@ final class DexNestAccessor {
             slot++;
             proto = proto.dropParameterTypes(0, 1);
         }
-        require(proto.descriptorString().equals(method.descriptor()) && arguments.size() == call.arguments().size());
+        require(proto.descriptorString().equals(method.descriptor()));
         for (var arg : call.arguments()) {
             require(arg.slot() == slot);
             slot += DexTypedRegisters.width(arg.type());
@@ -203,13 +218,12 @@ final class DexNestAccessor {
             require(words.length == 5 && (words[3] & 255) == 0xa + kind(call.result()));
             checkReturn(code, call.result(), Short.toUnsignedInt(words[3]) >>> 8, words[4]);
         }
-        return receiver + "." + method.name() + "(" + String.join(", ", arguments) + ")";
+        return method.name();
     }
 
     // 只认本类声明表里的实例字段, 不从未解析的 FieldRef 猜测继承关系.
-    private static String field(DexCode code, DexCode.Method target, short[] words, boolean put,
-                                String receiver, List<String> arguments) {
-        require(words.length == 3 && arguments.size() == (put ? 1 : 0));
+    private static String field(DexCode code, DexCode.Method target, short[] words, boolean put) {
+        require(words.length == 3);
         int index = Short.toUnsignedInt(words[1]);
         var field = code.fields().get(index);
         require(field != null && !field.isStatic() && DexTypes.validName(field.name()));
@@ -231,13 +245,12 @@ final class DexNestAccessor {
             default -> kind(type);
         };
         require((word & 255) == (put ? 0x59 : 0x52) + offset);
-        String access = receiver + "." + field.name();
         if (put) {
             require(!field.isFinal() && slot == base + 1 && words[2] == 0xe);
-            return access + " = " + arguments.getFirst();
+        } else {
+            checkReturn(code, type, slot, words[2]);
         }
-        checkReturn(code, type, slot, words[2]);
-        return access;
+        return field.name();
     }
 
     // 返回指令必须读取刚定义的完整值, 包括宽值的高半槽.

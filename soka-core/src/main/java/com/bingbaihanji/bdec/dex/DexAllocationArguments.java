@@ -21,13 +21,22 @@ record DexAllocationArguments(DexCode code, short[] words, DexTypedSsa ssa, DexW
         }
     }
 
-    // 常量前缀之后的三类表达式互斥, 各自在撤销临时槽之前完成实参读取和定位.
+    // 常量前缀之后的各类表达式互斥, 各自在撤销临时槽之前完成实参读取和定位.
     Plan read(int pc, int start, int end, int receiver, String target, boolean constructor, IntUnaryOperator constant) {
         int at = constants(start, end, receiver, constant);
         require(at < end);
         int op = words[at] & 255;
         Plan plan;
-        if (DexNumeric.width(op) != 0 || DexEffects.of(op) == DexEffects.INVOKE_STATIC) {
+        int field = DexPackedArguments.referenceAfterNumbers(words, at, end);
+        if (field >= 0) {
+            require(!constructor && !workspace.inCallback() && code.handlers().isEmpty()
+                    && !DexWorkspace.anonymousCandidate(target, owner));
+            var packed = DexPackedArguments.read(code, ssa, slots, at, field, end, receiver, constant);
+            var call = init(pc, packed.init(), end, receiver, target);
+            packed.locate(call, lines, structural, line);
+            plan = arguments(packed.init(), call, false, true, packed.access().slot());
+            packed.written().stream().forEach(slots::invalidate);
+        } else if (DexNumeric.width(op) != 0 || DexEffects.of(op) == DexEffects.INVOKE_STATIC) {
             require(!DexWorkspace.anonymousCandidate(target, owner));
             var chain = DexConstructorArgument.read(code, ssa, workspace, owner, slots, at, end, receiver);
             var call = init(pc, chain.init(), end, receiver, target);

@@ -17,6 +17,11 @@ final class DexCaptureScope {
     // 每进入一个已验证创建点递增一次, 不用捕获字段数量推测嵌套深度.
     private final int callbackDepth;
 
+    // 同一命名空间用于创建点快照与跨层透传, 不允许用普通形参伪装已绑定的捕获值.
+    static boolean reserved(String name) {
+        return name.matches("capture[0-9]+_[0-9]+");
+    }
+
     // 顶层作用域不继承任何匿名方法的名称.
     DexCaptureScope(DexWorkspace workspace) {
         this.workspace = workspace;
@@ -41,7 +46,7 @@ final class DexCaptureScope {
 
     // 跨层透传仅允许已经绑定且不可变的同型局部变量.
     boolean capturedLocal(String value, String type) {
-        return value.startsWith("capture") && bound.entrySet().stream()
+        return reserved(value) && bound.entrySet().stream()
                 .anyMatch(e -> e.getKey().descriptor().equals(type) && e.getValue().equals(value));
     }
 

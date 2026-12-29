@@ -392,7 +392,12 @@ final class DexCodeReader {
             }
             String name = tables.memberText(dex.getInt(method + 4), MAX_MEMBER_NAME);
             String descriptor = declaredDescriptor(method, name, access);
-            if (name.equals("<init>")) {
+            boolean accessor = DexNestAccessor.matches(name);
+            if (accessor) {
+                // 访问器不是实例协变桥. 保留原始方法键和代码项, 组装时还须核验私有目标及整个转发体.
+                require(!iface && parent.equals("java/lang/Object") && contracts.isEmpty()
+                        && header.signature().isEmpty() && DexNestAccessor.validFlags(access));
+            } else if (name.equals("<init>")) {
                 require(DexConstructorPairs.validFlags(access) && descriptor.endsWith(")V"));
                 constructor = true;
             } else if (name.equals("<clinit>")) {
@@ -405,7 +410,7 @@ final class DexCodeReader {
             if (iface && code != 0) {
                 DexClassLayout.Method.inheritedKey(key);
             }
-            if (DexCovariantBridge.bridge(access)) {
+            if (!accessor && DexCovariantBridge.bridge(access)) {
                 require(!iface && !parent.equals("java/lang/Object") && bridges.add(key));
             } else {
                 require(signatures.add(key));

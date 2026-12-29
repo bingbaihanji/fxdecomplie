@@ -5,7 +5,7 @@ import java.util.List;
 
 import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
-/** 分配和初始化之间单次消费的数值表达式. 只改变当前直线段的槽快照, 不提前执行调用. */
+/** 分配和初始化之间单次消费的数值表达式或无参引用工厂. 只改变当前直线段的槽快照, 不提前执行调用. */
 record DexConstructorArgument(int init, int slot, int callPc, List<Integer> arithmetic) {
     // 同一个槽在参数表重复出现也会重复求值.
     boolean consumedOnceBy(DexTypedCall call) {
@@ -40,8 +40,16 @@ record DexConstructorArgument(int init, int slot, int callPc, List<Integer> arit
                 var call = ssa.call(pc);
                 type = call.result();
                 int result = Short.toUnsignedInt(words[pc + 3]);
-                require("IJFD".contains(type));
-                require((result & 255) == (DexTypedRegisters.width(type) == 2 ? 0x0b : 0x0a));
+                if (type.startsWith("L")) {
+                    // 引用工厂必须独占整个实参表达式, 原型与唯一形参精确相同, 不推断泛型或重载.
+                    require(previous < 0 && call.arguments().isEmpty() && pc + 7 <= end && (result & 255) == 0x0c);
+                    var init = ssa.call(pc + 4);
+                    require(init.method().descriptor().equals("(" + type + ")V"));
+                    workspace.verifyReferenceFactory(call.method(), owner);
+                } else {
+                    require("IJFD".contains(type));
+                    require((result & 255) == (DexTypedRegisters.width(type) == 2 ? 0x0b : 0x0a));
+                }
                 dest = result >>> 8;
                 expression = argumentCall(code, ssa, workspace, owner, slots, pc, op, call, previous);
                 callPc = pc;
@@ -61,14 +69,14 @@ record DexConstructorArgument(int init, int slot, int callPc, List<Integer> arit
         return new DexConstructorArgument(pc, previous, callPc, List.copyOf(arithmetic));
     }
 
-    // 只接受原型明确的静态数值调用, 不展开访问器也不推断调用无副作用.
+    // 只接受原型明确的静态调用, 不展开访问器也不推断调用无副作用.
     private static String argumentCall(DexCode code, DexTypedSsa ssa, DexWorkspace workspace, String owner,
                                        DexTypedRegisters slots, int pc, int op, DexTypedCall call, int previous) {
         var method = call.method();
         require(DexInvokeDecoder.validTarget(method, owner, true, false)
                 && !DexNestAccessor.matches(method.name()) && ssa.sourceType(pc) == null);
         String root = method.owner().split("/", 2)[0];
-        require(!root.matches("(?:p|value)[0-9]+") && !owner.contains("$")
+        require(!root.matches("(?:p|value)[0-9]+") && (!owner.contains("$") || call.result().startsWith("L"))
                 && code.fields().values().stream().noneMatch(field -> root.equals(field.name())));
         workspace.verifyPackageRoot(method.owner(), owner);
         workspace.verifyCall(method, owner, op, code, pc);
@@ -82,7 +90,9 @@ record DexConstructorArgument(int init, int slot, int callPc, List<Integer> arit
             args.add(workspace.argument(slots, arg.slot(), arg.type(), owner));
         }
         require(previous < 0 || reads == 1);
-        return workspace.type("L" + method.owner() + ";", owner) + "." + method.name()
+        String callSource = workspace.type("L" + method.owner() + ";", owner) + "." + method.name()
                 + "(" + String.join(", ", args) + ")";
+        return call.result().startsWith("L") ? "((" + workspace.type(call.result(), owner) + ") " + callSource + ")"
+                : callSource;
     }
 }

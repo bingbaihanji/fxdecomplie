@@ -6,6 +6,7 @@ import java.lang.reflect.Modifier;
 import java.nio.BufferUnderflowException;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -43,8 +44,16 @@ final class DexClassContracts {
     // 只把未被覆盖的父类方法与子类自己的声明合并, 抽象子类也不能忽略已有实现与契约的冲突.
     static void verify(String owner, DexWorkspace workspace, DexClassLayout layout,
                        Map<String, DexClassLayout.Method> inherited) {
+        verifyContracts(owner, workspace, layout, inherited, List.of());
+    }
+
+    // 具体成员子类还须兑现外围父类延后的接口义务. 重新按子类可见性核验整张接口图.
+    static void verifyContracts(String owner, DexWorkspace workspace, DexClassLayout layout,
+                                Map<String, DexClassLayout.Method> inherited, List<String> parentContracts) {
         require(DexTypes.validOwner(owner) && workspace != null && layout != null);
-        if (layout.contracts().isEmpty()) {
+        require(parentContracts.isEmpty() || layout.contracts().isEmpty());
+        var contracts = parentContracts.isEmpty() ? layout.contracts() : parentContracts;
+        if (contracts.isEmpty()) {
             return;
         }
         require(layout.header().signature().isEmpty());
@@ -53,7 +62,7 @@ final class DexClassContracts {
         try {
             // 同一父列表不能重复声明接口, 不同分支可以共享祖先.
             var direct = new HashSet<String>();
-            for (String contract : layout.contracts()) {
+            for (String contract : contracts) {
                 require(direct.add(contract));
                 graph.visit(owner, contract, 1);
             }

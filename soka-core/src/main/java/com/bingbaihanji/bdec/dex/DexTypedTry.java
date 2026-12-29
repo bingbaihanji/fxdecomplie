@@ -102,6 +102,10 @@ final class DexTypedTry {
             if (handlers.size() == 2) {
                 return splitMonitor(slots, region);
             }
+            if (result.equals("V") && region.target() > region.end() && op(region.end()) >= 0x28
+                    && op(region.end()) <= 0x2a) {
+                return new DexGuardedCleanup(code, ssa, method, nodes).emit(slots, source.toString(), protections());
+            }
             return region.target() > region.end() ? finallyReturn(slots, region) : synchronizedReturn(slots, region);
         }
         if (handlers.size() == 1 && result.equals("V") && words[words.length - 1] == 0x0e
@@ -624,9 +628,13 @@ final class DexTypedTry {
     // 原表逐项转换为指令序号, 即使区间相邻也不合并.
     private DexFrontend.Preview finish() {
         require(nodes.keySet().equals(lines.keySet()));
-        var protections = handlers.stream().map(h -> new DexFrontend.Protection(indexes.get(h.start()),
+        return new DexFrontend.Preview(source.append("}\n").toString(), lines, structural, protections());
+    }
+
+    // 保护范围对应原图中的指令序号, 与源码中保留几份清理代码无关.
+    private List<DexFrontend.Protection> protections() {
+        return handlers.stream().map(h -> new DexFrontend.Protection(indexes.get(h.start()),
                 indexes.get(h.end()), indexes.get(h.target()), h.type())).toList();
-        return new DexFrontend.Preview(source.append("}\n").toString(), lines, structural, protections);
     }
 
     // 处理器可以丢弃异常, 也可以通过 move-exception 显式定义一个仅在本臂可见的槽.

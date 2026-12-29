@@ -121,9 +121,15 @@ final class DexThrowTail {
             var call = ssa.call(pc);
             require(call.arguments().size() == 1);
             var input = call.arguments().getFirst();
-            require(input.type().equals("I") || input.type().equals("F"));
             require(!overwritten.contains(input.slot()));
-            append(source, builder, input.slot(), input.type(), slots.read(input.slot(), input.type()));
+            String value = slots.read(input.slot(), input.type());
+            // 共享出口只能使用各前驱已经求值的同一消息. 显式定型避免 null 重新选择 append 重载.
+            if (input.type().equals("Ljava/lang/String;")) {
+                value = "((java.lang.String) " + value + ")";
+            } else {
+                require(input.type().equals("I") || input.type().equals("F"));
+            }
+            append(source, builder, input.slot(), input.type(), value);
             if (op() != 0x1a) {
                 break;
             }

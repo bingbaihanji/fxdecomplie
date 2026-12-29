@@ -55,8 +55,14 @@ record DexTypedHeader(String source, String result, DexGenericSignature signatur
             roots.add("caught");
         }
         // 匿名体的静态限定名不在外围方法的引用表中. 内联时避免调试形参名遮蔽其包名.
-        boolean anonymous = !debug.isEmpty() && code.types().values().stream()
-                .anyMatch(t -> DexWorkspace.anonymousCandidate(t, owner));
+        boolean anonymous = code.types().values().stream().anyMatch(t -> DexWorkspace.anonymousCandidate(t, owner));
+        if (anonymous || workspace.inCallback()) {
+            // 外围局部变量在回调内部仍然可见. 不能让生成的捕获名遮蔽静态访问的包名首段.
+            require(roots.stream().noneMatch(DexCaptureScope::reserved));
+        }
+        if (workspace.inCallback()) {
+            require(debug.stream().noneMatch(DexCaptureScope::reserved));
+        }
         boolean named = !anonymous && debug.size() == proto.parameterCount() && debug.stream()
                 .noneMatch(n -> n.matches("value[0-9]+") || roots.contains(n));
         boolean capturesOuter = init && (words[0] & 255) == 0x5b;

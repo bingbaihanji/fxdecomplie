@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
+import java.lang.reflect.Modifier;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -15,6 +16,8 @@ final class DexDefinitionIndex {
     private final boolean indexed;
     private final Map<String, Optional<DexCodeReader.Definition>> definitions = new HashMap<>();
     private final Map<String, DexCodeReader.Metadata> metadata = new HashMap<>();
+    // 普通声明按两份额度计费, 仍然至多保留 32 份完整成员表. 小接口不与大型类等价计费.
+    private int metadataBudget = 64;
 
     // 匿名方法只继承输入源, 不共享父方法的解析状态和额度.
     DexDefinitionIndex(DexDefinitionIndex parent) {
@@ -68,10 +71,27 @@ final class DexDefinitionIndex {
     // 仅按需解析成员表. 每个本地定义最多读一次声明, 不重复扫描方法体.
     DexCodeReader.Metadata metadata(String owner) {
         return metadata.computeIfAbsent(owner, name -> {
-            require(metadata.size() < 32);
+            require(metadataBudget > 0);
             var def = definition(name).orElseThrow(IllegalArgumentException::new);
-            return def.reader().metadata(def.entry());
+            var result = def.reader().metadata(def.entry());
+            int cost = compactInterface(result.node()) ? 1 : 2;
+            require(metadataBudget >= cost);
+            metadataBudget -= cost;
+            return result;
         });
+    }
+
+    // 检查的是完整解码后的声明. 不剪掉父接口, 不截断重载列表, 也不跳过层级图的独立预算.
+    private static boolean compactInterface(DexHierarchy.Node node) {
+        if (!Modifier.isInterface(node.flags()) || !node.fields().isEmpty()
+                || node.interfaces().size() > 4 || node.methods().size() > 16) {
+            return false;
+        }
+        int length = 0;
+        for (var method : node.methods()) {
+            length += method.name().length() + method.descriptor().length();
+        }
+        return length <= 4096;
     }
 
     // 标记名不是合法的 Java 类型名, 必须独立核验空类结构, 不加入普通定义表.

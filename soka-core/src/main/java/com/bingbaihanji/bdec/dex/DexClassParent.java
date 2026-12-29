@@ -47,11 +47,21 @@ final class DexClassParent {
             // 参数化父类必须由子类的实际继承签名证明, 不能把缺失签名当作原样转发.
             var projection = layout.header().signature().isEmpty() ? null
                     : DexClassProjection.superclass(owner, workspace, layout);
-            require((base.flags() & ~Modifier.PUBLIC) == 0 && DexHierarchy.visibleType(parent, owner, base.flags())
-                    && "java/lang/Object".equals(base.parent()) && base.contracts().isEmpty()
-                    && (projection != null || DexClassHeader.EMPTY.equals(base.header())));
+            require(DexHierarchy.visibleType(parent, owner, base.flags()) && "java/lang/Object".equals(base.parent()));
+            var member = layout.header().member();
+            boolean enclosing = member != null && parent.equals(member.enclosing());
+            if (enclosing) {
+                verifyEnclosing(owner, layout, base);
+            } else {
+                require((base.flags() & ~Modifier.PUBLIC) == 0 && base.contracts().isEmpty()
+                        && (projection != null || DexClassHeader.EMPTY.equals(base.header())));
+            }
             var bridges = DexCovariantBridge.verify(owner, workspace, layout);
             var inherited = verifyMembers(owner, layout, base, projection, bridges);
+            if (enclosing) {
+                require(bridges.isEmpty() && inherited.values().stream().noneMatch(m -> Modifier.isAbstract(m.flags())));
+                DexClassContracts.verifyContracts(owner, workspace, layout, inherited, base.contracts());
+            }
             // 父类即使有匹配的构造器声明, 也不能缺少通向 Object 的初始化调用.
             verifyConstructors(parent, workspace, base);
             verifyConstructors(owner, workspace, layout);
@@ -59,6 +69,15 @@ final class DexClassParent {
         } catch (IndexOutOfBoundsException | BufferUnderflowException invalid) {
             throw new IllegalArgumentException(invalid);
         }
+    }
+
+    // 只接受同一棵声明树中双向登记的静态具体成员. 外围类与成员必须一起通过整类验证.
+    private static void verifyEnclosing(String owner, DexClassLayout layout, DexClassLayout base) {
+        require(Modifier.isStatic(layout.header().member().accessFlags()) && !Modifier.isAbstract(layout.flags())
+                && layout.header().signature().isEmpty() && layout.contracts().isEmpty());
+        require((base.flags() & ~(Modifier.PUBLIC | Modifier.ABSTRACT)) == 0
+                && base.header().member() == null && base.header().signature().isEmpty()
+                && base.header().members().contains(owner));
     }
 
     // 只允许平台声明完整的非泛型异常链. 不从内置的可赋值父边推测构造器和继承成员.
@@ -163,6 +182,13 @@ final class DexClassParent {
         boolean found = false;
         for (var method : layout.methods()) {
             if (!method.key().startsWith("<init>(")) {
+                continue;
+            }
+            // 合成桥委托给本类真实构造器, 由整类组装逐条核验, 本身不能充当父构造调用证据.
+            if (DexConstructorBridge.hasMarker(method.key())) {
+                var member = layout.header().member();
+                require(member != null && layout.parent().equals(member.enclosing())
+                        && Modifier.isStatic(member.accessFlags()));
                 continue;
             }
             // 父类不会经过当前整类的发射循环, 必须另行证明接收者是 this, 参数字数和赋值顺序正确.
