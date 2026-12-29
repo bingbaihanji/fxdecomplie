@@ -1,67 +1,135 @@
 # Soka
 
-**Soka**（读音与日语「そうか」相同，意为“原来如此”）是一个基于 JDK 25 / JavaFX 25 的 Java 字节码反编译桌面工具。支持打开 JAR、ZIP、APK、DEX、目录和单个 class 文件，提供多引擎反编译、字节码视图、全局搜索、用法查找、继承分析、代码导出与 MCP 服务等能力。
+**Soka**（そうか，意为“原来如此”）是基于 JDK 25 和 JavaFX 的桌面反编译工具。可打开 JAR、ZIP、APK、DEX、目录和单个 `.class`，在 Java 源码、JVM 字节码或 Smali 之间查看和定位代码。
 
-## 功能
+**bdec 是唯一内置引擎，也是首次启动的默认引擎。** 打开 APK 不会自动切换到 JADX。默认查看整类 Java 源码时，Soka 按需用 dex2jar 把 DEX 转为 JVM 字节码，再交给 bdec。选择 JADX 插件后则优先直接读取 DEX。bdec 的原生 DEX 方法预览用于控制流图，不替换整类源码。
 
-- **唯一内置引擎 bdec** — 自研 `bdec` 反编译引擎直接内置于 `soka-core`，开箱即用
-- **插件化反编译引擎** — Vineflower / CFR / Procyon / JD-Core / JADX 以插件形式提供，按需加载；菜单与设置页中的可用引擎随插件动态变化
-- **JADX 插件基于 Maven 依赖** — 使用 `io.github.skylot:jadx-core`、`jadx-java-input` 与 `jadx-dex-input`（1.5.6），不再在仓库内维护 JADX 内核源码；反编译引擎源码仅保留 `bdec`
-- **APK/DEX 支持** — 打开 APK 或独立 DEX，自动展开 MultiDex 类、浏览 res/assets/lib/META-INF，并提供 APK 信息标签页；可直接查看原始 DEX 的 Smali，二进制清单和 res XML 解码由 JADX 插件提供
-- **插件框架（Sunsen）** — `soka-plugin` 内嵌 Sunsen 插件框架，负责 `plugins/` 目录扫描、类加载隔离、扩展发现与生命周期管理
-- **MCP 插件** — MCP 服务重构为独立插件（Jetty + MCP Java SDK），通过插件设置扩展向设置对话框提供 MCP 配置页
-- **工作区管理** — 打开 JAR、ZIP、APK、DEX、目录、class 文件，按包树浏览，多工作区标签页
-- **代码编辑器** — 语法高亮（VS Code 主题）、行号、代码折叠、Ctrl+Click / Ctrl+B 转到声明，Ctrl+Alt+B 查看实现
-- **字节码视图** — javap 风格字节码/汇编展示，与源码视图并列
-- **类信息面板** — 访问标志、常量池统计、方法/字段列表
-- **全局搜索** — 类名、成员、方法签名、源码全文、注释、资源文件、字节码文本，7 种搜索模式
-- **Find Usages** — 基于 ASM 的类、方法和字段引用分析，支持 JVM 描述符区分重载
-- **继承引用** — 父类、接口、注解、实现类、子类及方法重写关系的树状展示，双击跳转
-- **结构大纲** — 字段/方法/内部类实时列表，点击跳转
-- **导出** — 反编译源码导出为目录或 ZIP，支持冲突策略（覆盖/跳过/重命名）
-- **多窗口** — 代码标签页可拖拽到独立窗口，跨窗口拖回
-- **配置持久化** — 窗口状态、引擎偏好、主题、最近文件自动保存
-- **三级缓存** — L2 内存缓存 + L3 磁盘持久化缓存 + 实际反编译流水线，避免重复反编译
-- **国际化** — 简体中文 / English 动态切换
-- **暗色主题** — 内置 VS Code 暗色主题，支持外部主题 JSON
-
-## 环境要求
-
-- **JDK 25**；JavaFX 25.0.1 由 Maven 依赖提供
-- Maven 3.9+（或使用项目内置 `mvnw`）
-- 操作系统：Windows / Linux / macOS
+[快速开始](#快速开始) · [APK 反编译流程](#apk-反编译流程) · [源码导航](#源码导航) · [MCP 服务插件](#mcp-服务插件) · [项目结构](#项目结构) · [配置与数据](#配置与数据)
 
 ## 快速开始
 
-```bash
-# 编译并打包
-./mvnw clean package -DskipTests
+安装 **JDK 25**，在仓库根目录使用 Maven Wrapper 构建。JavaFX 25.0.1 由 Maven 引入，无需单独安装 JavaFX SDK。以下为 Windows PowerShell 命令；Linux / macOS 将 `.\mvnw.cmd` 换成 `./mvnw`。
 
-# 运行（Windows PowerShell 使用 .\mvnw.cmd）
+```powershell
+# 打包宿主及插件
+.\mvnw.cmd clean package -DskipTests
+
+# 启动，或在启动时打开指定文件（二选一）
 java -jar bin/soka.jar
-
-# 启动时自动打开指定文件
-java -jar bin/soka.jar --open /path/to/app.jar
-
-# 运行测试
-./mvnw test
+java -jar bin/soka.jar --open "D:\samples\app.apk"
 ```
 
-打包成功后在仓库根目录的 `bin/` 下生成：
+根目录的 [父 POM](pom.xml) 聚合宿主和插件。完整打包后目录如下：
 
-```
+```text
 bin/
-├── soka.jar                 # 可执行 fat JAR（soka-core + soka-api + soka-plugin + soka-ui 及依赖）
-└── plugins/
+├── soka.jar                    # 可独立运行，内置 bdec
+└── plugins/                    # 以下均为可选插件
     ├── soka-plugin-vineflower.jar
     ├── soka-plugin-cfr.jar
     ├── soka-plugin-procyon.jar
     ├── soka-plugin-jd.jar
-    ├── soka-plugin-jadx.jar
-    └── soka-plugin-mcp.jar
+    ├── soka-plugin-jadx.jar    # 另提供二进制清单与资源 XML 解码
+    └── soka-plugin-mcp.jar     # MCP 服务与设置页
 ```
 
-> 插件 JAR 是独立产物，可在不重建 `soka.jar` 的情况下增删；删除某个引擎插件后，对应引擎会从菜单和设置页中消失，普通浏览自动回退内置 `bdec`，严格引擎对比不回退。MCP 设置页仅在插件加载后提供。
+只使用 bdec 时可单独部署 `soka.jar`。需要插件时，将对应 JAR 放入插件目录并重启。**安装插件和选择反编译引擎是两件事**：例如，安装 JADX 后可用它解码清单，同时继续用 bdec 查看源码。
+
+## 常用操作
+
+| 目标 | 操作 |
+|---|---|
+| 切换引擎 | 在「引擎」菜单选择已加载的引擎；设置页可调整默认引擎和各引擎选项 |
+| 阅读代码 | 使用包树、结构大纲、类信息、折叠和语法高亮；可将代码标签拖到独立窗口，或拖回主窗口 |
+| 定位符号 | `Ctrl+点击` / `Ctrl+B` 转到声明，`Ctrl+Alt+B` 查看实现，`Alt+←` / `Alt+→` 在当前窗口后退或前进 |
+| 搜索与分析 | 按类名、成员、方法签名、源码、注释、资源或字节码搜索，也可查找用法、查看继承关系和 UML 类图 |
+| 核对实现 | JVM 类查看 JVM 指令，Android 类查看 Smali；在方法内右键选择「查看控制流图 (CFG)」 |
+| 导出源码 | 选择引擎、目录或 ZIP 以及覆盖、跳过或重命名策略。未单独配置导出引擎时，导出对话框跟随当前引擎 |
+
+## APK 反编译流程
+
+### 打开工作区
+
+1. [ApkWorkspaceLoader](soka-core/src/main/java/com/bingbaihanji/soka/service/android/ApkWorkspaceLoader.java) 枚举 APK 根目录中的 `classes.dex`、`classes2.dex` 等文件，按编号排序。独立 `.dex` 使用 [DexWorkspaceLoader](soka-core/src/main/java/com/bingbaihanji/soka/service/android/DexWorkspaceLoader.java)，不需要 APK 清单。
+2. [DexClassProvider](soka-core/src/main/java/com/bingbaihanji/soka/service/android/DexClassProvider.java) 读取各份 DEX 的类和成员声明，记录类所在的 DEX。同名类保留先遇到的定义，并记录重复项。树中的 `com/example/Foo.class` 是工作区路径，不代表 APK 中已有该 class 文件。
+3. Soka 建立类树、资源树和 APK 摘要，尝试解码清单。此时**不批量生成 Java 源码，也不把整个 APK 转成 class**。可单独浏览 `res/`、`assets/`、`lib/`、`META-INF/` 和原始 DEX 条目。
+
+若包树中缺少预期的类，先检查 APK 信息页中的 DEX 列表和警告。当前加载器最多收集 64 份 DEX，单份大小上限为 256 MiB；超出单份上限或解析失败的 DEX 会被跳过。
+
+### 查看整类源码
+
+浏览时按当前引擎选择输入，源码搜索、导出和 MCP 源码请求按各自选择的引擎分流。下图展示正常路径，省略缓存命中和失败回退。
+
+```mermaid
+flowchart TD
+    APK["APK 中的 classes*.dex 或独立 DEX"] --> IDX[类与成员索引]
+    IDX --> SEL{整类源码请求}
+    SEL -->|bdec 默认或其他 class 引擎| JVM[dex2jar 转换目标类所在的 DEX]
+    JVM --> CLS[读取目标 JVM class]
+    CLS --> ENG[bdec 或所选 class 插件]
+    ENG --> JAVA[Java 源码]
+    SEL -->|JADX 插件| DIRECT[直接读取原始 DEX]
+    DIRECT --> JAVA
+    IDX --> RAW[原始 DEX 指令]
+    RAW --> SMALI[Smali 与 Android CFG]
+    RAW --> PREVIEW[bdec 验证通过后显示 CFG 方法片段]
+```
+
+| 所选引擎 | 整类反编译的输入 | 说明 |
+|---|---|---|
+| **bdec（默认）** | JVM class | [BdecDecompiler](soka-core/src/main/java/com/bingbaihanji/soka/decompiler/BdecDecompiler.java) 调用 `BdecEngine`，不以原生 DEX 整类候选替代结果 |
+| Vineflower、CFR、Procyon、JD-Core | JVM class | 与 bdec 共用 DEX 转换产物，无需插件自行解析 DEX |
+| **JADX 插件** | 优先原始 DEX | [JadxDecompiler](plugin-soka/plugin-jadx/src/main/java/com/bingbaihanji/soka/plugins/jadx/JadxDecompiler.java) 实现可选接口 `DexDecompiler`，按需读取目标类族和同一 DEX 内的有限依赖，只用软引用复用最近一份 DEX 的索引，不等同于完整的跨 DEX 分析 |
+
+**dex2jar 按整份 DEX 转换，Java 源码按请求生成。** 例如 `Foo` 位于 `classes2.dex`，第一次用 bdec 打开它时，[DexConversionService](soka-core/src/main/java/com/bingbaihanji/soka/service/android/DexConversionService.java) 先查转换缓存；未命中才把整份 `classes2.dex` 转成包含 class 的 ZIP，再读取 `Foo.class`。同一 DEX 中其他类可以复用这份产物。解析依赖或执行全局分析时，可能再触发其他 DEX 的转换。
+
+### 缓存、失败与回退
+
+- [ClassSourceService](soka-core/src/main/java/com/bingbaihanji/soka/service/decompile/ClassSourceService.java) 根据 Android 工作区和引擎是否支持 `DexDecompiler` 选择输入。普通浏览取得 class 字节或 DEX 标识后，再查对应的源码缓存。**转换缓存和源码缓存相互独立**，切换引擎不必重复转换同一份 DEX。
+- [DecompilerRunner](soka-core/src/main/java/com/bingbaihanji/soka/service/decompile/DecompilerRunner.java) 在普通请求中允许回退。原始 DEX 反编译失败时，若不是取消、中断或暂时性失败且能取得 class，可先用同一引擎处理 class，再尝试其他可用引擎。普通 class 引擎失败时尝试的是其他引擎的 **class 入口**，不会因此自动改走原生 DEX。
+- DEX 只转换成功一部分时，产物仅在当前工作区临时复用。出现方法转换错误的类不作为完整 class 提供。打开 Android 类时若读取 class 抛出转换异常，编辑器保留错误说明并切到 Smali；也可手动改用 JADX 直接读取 DEX。
+- MCP `start_engine_comparison` 使用严格模式，绕过源码缓存，不换引擎或输入。普通 `get_class_source` 和 `resolve_symbol` 返回 `requestedEngine`、实际 `engine`、`inputFormat`（`class` 或 `dex`）和 `fallback`。即使引擎名相同，输入也可能从 DEX 降级为 class。
+
+### Smali、控制流图与源码定位
+
+在 Java 源码或 Smali 的方法内右键选择 **查看控制流图 (CFG)**。[EngineController.showDexCfg](soka-ui/src/main/java/com/bingbaihanji/soka/controller/EngineController.java) 从原始 DEX 的跳转指令、switch 表和异常表构图。Smali 和构图本身不依赖 dex2jar 转换成功。源码中不能唯一确定重载时，可从 Smali 中的完整签名打开。
+
+- **正向定位**：点击基本块，可在 Java / Smali 之间选择跳转目标。没有可靠 Java 行时使用 Smali。图中数字是方法内从 0 开始的指令序号，不是字节偏移。
+- **反向定位**：保持 CFG 打开，单击来源编辑器中的 Java 语句或 Smali 指令可高亮对应基本块。同一行可以对应多个块；刷新源码后需重新打开 CFG。
+- **精确映射**：JADX 可直接提供 DEX 位置。bdec 按需重放目标方法的 DEX 转换，核对实际 JVM 指令、操作数、跳转目标、异常表及局部变量来源，再将指令关联到当前 Java 源码。只有通过校验的位置才标为精确，不直接把调试行当作反编译行。
+- **结构推断**：纯 `nop` / `goto` 块可沿唯一正常后继定位，空构造器或隐式返回可定位到声明或方法结束行。界面分别统计精确与推断的块，不能证明的对应关系不标为精确。
+
+<details>
+<summary>表达式、同步块与异常处理的定位规则</summary>
+
+表达式级定位保留合并构造调用、循环头、折叠条件及 `catch` / `finally` 入口的来源。对内联参数，结合优化前的 DEX 定义和 JVM 栈来源核对。遇到重复调用签名、来源不唯一或超出分析预算时，不补猜测位置。
+
+对已验证的同步块，`monitor-enter`、正常释放、异常释放和隐式重抛可定位到同一条 `synchronized` 语句。多个 DEX 异常入口被转换器合并时，只有异常类型、汇合指令和异常对象寄存器一致，且能唯一匹配 JVM 处理器与源码行，才共享 `catch` 或 `finally` 的位置。
+
+</details>
+
+### bdec 原生 DEX 前端
+
+**CFG 方法片段与主编辑器的整类 Java 源码独立。** 当前类使用 bdec 时，打开 Android CFG 会调用 `BdecDecompiler.previewWorkspace`。单份 DEX 使用 `DexFrontend.decompileWorkspace`，MultiDex 使用 `decompileIndexed` 按类型加载依赖，额外解压预算为 64 MiB。只有通过校验才显示「bdec 原生 DEX · Java 方法片段」。片段行号只在片段内有效；无法验证、类定义重复或依赖超出预算时，仍可查看 CFG 和 Smali。
+
+原生预览可用本机 `android.jar` 和外部库核对类型、成员与受检异常。以下配置**不改变整类引擎**，也不是打开 APK 的前提：
+
+- SDK 依次查找 `-Dbdec.android.sdk`、`ANDROID_HOME`、`ANDROID_SDK_ROOT` 和常规安装目录。优先匹配清单的 `compileSdk`，缺失时用 `targetSdk`；两者都缺失才选择最新稳定平台。无匹配平台时仍可使用已有的 DEX 分析。
+- `-Dbdec.dex.libraries` 接受本机 JAR / AAR 的绝对路径，Windows 用 `;` 分隔，其他平台用 `:`。AAR 只索引根目录的 `classes.jar`。指定库损坏时不生成原生片段。
+
+```powershell
+java "-Dbdec.android.sdk=D:\Android\Sdk" "-Dbdec.dex.libraries=D:\libs\api.jar;D:\libs\ui.aar" -jar bin/soka.jar
+```
+
+**独立整类验证**：[DexFrontend.assessClass](soka-core/src/main/java/com/bingbaihanji/bdec/dex/DexFrontend.java) 用于评估原生整类候选，不是 Soka 浏览或导出的默认入口。原生前端可核验部分多路分支、共享标签、查找循环、成员构造和嵌套回调。枚举分派需要完整的映射表引用证据；按需加载的索引不能证明数组未被其他方法修改时，不折叠该分派。
+
+2026-12-29 使用 diting 的 Debug 和 Release APK 单独验收该接口。按应用源码目录中的 52 个顶级声明逐一对照，两版各 **52/52** 个候选通过整批复编。验证时从类路径移除了候选类及其内部类的原始字节码，并用 JVM 桩对照关键路径的返回值、调用顺序和异常。结果不含第三方库，不单独计内部类和合成类。**这个比例仅适用于该样本的原生整类候选**，不能作为 Soka 默认链路或其他 APK 的复编率，也不能证明 Android 真机上的行为等价。
+
+### 清单、资源与类信息
+
+- `ApkManifestDecoder` 由可选 JADX 插件提供。缺少解码器或解码失败时可查看原始二进制。支持解码清单和部分 `res/` XML，不等于完整解析 `resources.arsc` 或支持全部资源引用跳转。
+- APK 信息页可打开 Application、主 Activity 和组件。解码后的清单、布局和导航图中，可用 `Ctrl+点击` 或 `Ctrl+B` 跳转到组件、Fragment 和自定义 View；`activity-alias` 跳到 `targetActivity`。
+- 源码导航可直接使用 DEX 的类、方法、字段签名解析声明。供 javac 分析的声明头不是可导出的 class。ASM 指令分析、桥接委托和 class Hex 等仍需要 JVM 字节码。
 
 ## 技术栈
 
@@ -69,7 +137,7 @@ bin/
 |------|------|
 | 语言 / 运行时 | Java 25 + JavaFX 25.0.1 |
 | 界面 | jfx.incubator.richtext CodeArea（位于 `soka-ui`） |
-| 默认反编译引擎 | bdec 1.0.0（内置于 `soka-core`） |
+| 默认反编译引擎 | bdec 1.0.0（内置于 `soka-core`，具体构建标识见 `DecompilerTypeEnum.BDEC`） |
 | 插件反编译引擎 | Vineflower 1.12.0 / CFR 0.152 / Procyon 0.6.0 / JD-Core 1.1.3 / JADX 1.5.6（Maven 依赖） |
 | 插件框架 | Sunsen（内嵌于 `soka-plugin`） |
 | DEX 转换 | dex2jar 2.4.28（`dex-translator`、`d2j-smali`） |
@@ -85,130 +153,69 @@ bin/
 
 ## 项目结构
 
-```
-.
-├── pom.xml                       # Soka 父 POM：版本、依赖管理、模块聚合
-├── soka-api/                     # 插件契约 API（无 JavaFX、无业务实现）
-│   └── com/bingbaihanji/soka/api/
-│       ├── decompiler/           # Decompiler / DecompilerContext / DecompilerTypeEnum
-│       │                         # DecompilerExtension / ApkManifestDecoder / DecompilerParameter
-│       └── util/                 # ClassNameUtil
-├── soka-plugin/                  # 基于 Sunsen 的插件框架与插件宿主运行时
-│   └── com/bingbaihanji/
-│       ├── sunsen/               # 内嵌 Sunsen 插件框架：core / api / server 与注解处理器
-│       └── soka/plugin/          # SokaPlugins / SokaPluginPaths：plugins 目录解析、插件启停、扩展查询
-├── soka-core/                    # 非 UI 核心业务模块（不依赖 JavaFX）
-│   ├── com/bingbaihanji/soka/
-│   │   ├── app/                  # ApplicationServices：缓存与任务服务装配
-│   │   ├── bytecode/             # 字节码签名/元数据解析
-│   │   ├── config/               # AppConfig、DecompilerOptions、配置迁移/校验
-│   │   ├── constants/            # 应用目录、启动路径与环境变量
-│   │   ├── context/              # AppContext 全局生命周期
-│   │   ├── decompiler/           # bdec 内置引擎、DecompilerFactory、EngineParameters
-│   │   ├── model/                # 数据模型（workspace/comment/search/export/decompiler/reference/android）
-│   │   ├── rename/               # 项目级重命名门面与存储/匹配/源码应用/映射编解码
-│   │   ├── service/              # 业务服务：android/archive/cache/classscan/comment/decompile/
-│   │   │                         # discovery/export/index/navigation/reference/search/task/workspace
-│   │   └── util/                 # 国际化、集合、IO、JVM/文本、LruCache 等
-│   └── com/bingbaihanji/         # vendored：bdec 内核、ClassGraph、utils(JSONUtils)
-├── soka-ui/                      # JavaFX 界面模块 + Application 实现 + 启动器
-│   ├── com/bingbaihanji/soka/
-│   │   ├── ui/                   # SokaApplication / SokaLauncher、编辑器、树、对话框、设置页等
-│   │   ├── controller/           # MainWindow、工作区/搜索/引擎/设置/导出控制器
-│   │   └── ui/plugin/            # SettingsExtension：插件设置页扩展点
-│   ├── com/bingbaihanji/windows/ # Windows 原生窗口外观（JNA）
-│   └── resources/                # 图标、字体、内置主题 CSS/JSON
-├── plugin-soka/                  # 插件实现聚合模块（子模块均为薄 JAR，第三方依赖打入各自插件 JAR）
-│   ├── plugin-vineflower/        # Vineflower 引擎插件
-│   ├── plugin-cfr/               # CFR 引擎插件
-│   ├── plugin-procyon/           # Procyon 引擎插件
-│   ├── plugin-jd/                # JD-Core 引擎插件
-│   ├── plugin-jadx/              # JADX 引擎插件（Maven jadx-core / jadx-java-input / jadx-dex-input）+ APK 清单解码扩展
-│   └── plugin-mcp/               # MCP 服务插件（Jetty + MCP SDK + 独立配置 + 设置页扩展）
-└── bin/                          # 打包输出（gitignored）：soka.jar 与 plugins/
-```
-
-### 模块依赖方向
-
-```
-soka-plugin  ←  soka-api  ←  soka-core  ←  soka-ui
-                    ↑              ↑            ↑
-                    └──── plugin-soka/*（编译期 provided，运行期由宿主 ClassLoader 提供宿主类）─┘
-```
-
-- `soka-core` 不依赖 JavaFX；所有界面组件、控制器和 `Application` 实现均在 `soka-ui`。
-- `plugin-soka/*` 仅以 `provided` 依赖宿主模块（`soka-api` / `soka-core` / `soka-ui`），运行期宿主类由父 ClassLoader 提供；第三方引擎依赖由 Shade 打入各自插件 JAR，并在 `plugin.json#packagePrefixes` 中声明隔离范围。
-- 插件之间的类加载隔离使同一引擎依赖的不同版本互不干扰；宿主 API 与 JavaFX 由父 ClassLoader 统一提供。
-
-## 架构亮点
-
-### 插件机制与内置引擎
-
-`DecompilerTypeEnum` 是轻量引擎元数据（`name` + `version`），其中 `name` 统一作为引擎标识、界面显示名称与配置持久化名称；API 中默认仅内置 `bdec`，其余引擎的类型对象由各自的 `Decompiler` 实现类自行构建并暴露（例如 Vineflower 插件中的 `VineflowerDecompiler.TYPE`），新增引擎插件无需修改 `DecompilerTypeEnum`。修改插件 `TYPE` 的 `name` 后，菜单、状态栏、设置页与配置解析会同步使用新名称。
-
-`DecompilerFactory` 始终注册内置 `bdec`；其余引擎由插件中的 `@Extension` 实现 `DecompilerExtension` 提供，启动时由 Sunsen 扫描并注册。`DecompilerFactory.availableTypes()` / `displayName()` / `EngineParameters.forType()` 统一驱动主菜单、设置页引擎下拉框、导出对话框、引擎对比和回退顺序。普通浏览时，缺失的引擎回退到 `bdec`。插件可通过 `DecompilerExtension.maxClassVersion()` 声明支持的最高 class 版本；旧插件无需实现该默认方法。JD-Core 遇到 Java 21 及以上字节码时优先选用可用的 Vineflower，否则使用 bdec。引擎运行失败后允许尝试其他可用引擎，界面显示实际引擎；MCP 严格对比只执行指定引擎，不使用缓存。
-
-### Android 支持范围
-
-- 选择 **JADX 插件** 时，浏览、刷新、源码搜索、工作区导出及 MCP 源码工具优先读取原始 DEX。可选接口 `DexDecompiler` 不改变旧引擎的 class 输入。插件只复用最近一份 DEX 的软引用索引，按需加载目标类族和同一 DEX 内的有限依赖，不等同于完整的跨 DEX 分析。
-- 普通请求在原生输入失败时可降级到转换后的 class，并标出回退；严格引擎对比不切换输入。`get_class_source` 和 `resolve_symbol` 返回 `inputFormat`（`dex` 或 `class`）及 `fallback`。`get_class_info(format="dex")` 可读取原始类和成员访问标志、描述符，不含注解或依赖分析；默认仍为 `class`。
-- bdec 和其他 class 引擎、ASM 分析、class Hex 按需触发 dex2jar，不再在打开工作区时转换整个 APK。部分转换仅在当前工作区临时复用，转换失败的方法所在类不作为完整 class 提供。`get_android_info` 的 `conversionWarnings` 只反映已触发的 JVM 转换，空列表不代表所有类均可转换。
-- 源码导航可以直接用 DEX 的类、方法、字段签名解析声明。仅供 javac 分析的声明头不作为 class 输出。调用指令分析、桥接委托等仍需转换后的字节码。
-- APK 信息页可打开 Application、主 Activity 和组件。解码后的清单、布局、导航图中，使用 Ctrl+点击或 Ctrl+B 跳转到组件、Fragment 和自定义 View；`activity-alias` 跳到 `targetActivity`。`get_android_info` 保留组件 `name`，另返回清单声明名 `declaredName` 和存在时的 `classPath`。
-- Android 标签的 **Smali** 直接从原始 DEX 按类反汇编，不由 JVM 指令模拟。普通 class 的同一标签为 **JVM 指令**。MCP 可用 `get_class_bytecode(format="smali")` 分页读取原始指令，不要求 class 转换成功；`method` 过滤仅支持 `asm`。
-- 在 Android 源码或 **Smali** 的方法内右键选择 **查看控制流图 (CFG)**。构图直接使用原始 DEX 的跳转指令、switch 表和异常表，不依赖 class 转换。点击基本块默认跳到打开图时使用的视图，可在图中切换 **Java / Smali**，查看已选块的源码行或指令范围。
-- bdec 的 **原生 DEX 方法预览** 可以用本机 `android.jar` 和外部库核对类型、成员和受检异常。SDK 搜索顺序为 JVM 参数 `-Dbdec.android.sdk`、`ANDROID_HOME`、`ANDROID_SDK_ROOT` 和常规安装目录。优先匹配清单的 `compileSdk`，缺失时用 `targetSdk`；两者均缺失时才选最新稳定平台。没有匹配平台时仍可使用原有 DEX 分析。
-- 可选参数 `-Dbdec.dex.libraries` 只接受本机 JAR / AAR 的绝对路径（Windows 用 `;` 分隔，其他平台用 `:`）。AAR 只索引根目录的 `classes.jar`。例如 `java "-Dbdec.android.sdk=D:\Android\Sdk" "-Dbdec.dex.libraries=D:\libs\api.jar;D:\libs\ui.aar" -jar bin/soka.jar`。指定的库损坏时不生成原生片段，仍可查看 CFG 和 Smali。该功能不改变整类反编译引擎或插件配置。
-- CFG 窗口打开时，单击来源编辑器的 Java 语句或 Smali 指令即可反查基本块，同一行对应多个块时会全部高亮。JADX 插件直接提供 DEX 位置；bdec 按需重放目标方法的 DEX 转换，将原始指令关联到最终 Java 行号，不依赖 DEX 调试行。
-- bdec 会核对实际 class 的指令、操作数、跳转目标和异常表。局部变量槽号不同时，还会检查每次读取是否来自相同的参数或写入指令。表达式级定位保留合并构造调用、循环头、折叠条件及 `catch` / `finally` 入口的来源。对于内联参数，结合优化前的 DEX 定义和 JVM 栈来源核对；重复调用签名、来源不唯一或超出分析预算时，不补猜测位置。
-- 对已验证的同步块，`monitor-enter`、正常释放、异常释放和隐式重抛定位到同一条 `synchronized` 语句。多个 DEX 异常入口被转换器合并时，只有异常类型、汇合指令和异常对象寄存器一致，且能唯一匹配 JVM 处理器与源码行时，才共享 `catch` 或 `finally` 的位置。
-- 只有引擎提供并通过源码校验的指令位置才标注“精确映射”。纯 `nop` / `goto` 块可沿唯一正常后继定位，空构造器和隐式返回可定位到声明或方法结束行，这些均标注“结构推断”。反查同一行时会分别显示两类块的数量。没有对应源码行时回退到 Smali，源码刷新后请重新打开 CFG。图中数字是方法内从 0 开始的指令序号，不是字节偏移。源码无法唯一匹配重载时，可直接在 Smali 中选择目标方法。
-- `ApkManifestDecoder` 由可选 JADX 插件提供。默认方法 `decodeXml` 允许扩展解码 `res/**/*.xml`；不支持时可查看原始二进制。MCP 的 `get_resource` 可传 `decodeXml: true`。这不等于完整解析 `resources.arsc` 或支持全部资源引用跳转。
-
-#### 原生 DEX 前端的验证范围
-
-Soka 使用原生方法预览辅助 CFG 定位。bdec 的整类浏览和导出仍按需走 dex2jar 与 class 反编译链路，不会用实验性候选替换默认输出。原生前端可以核验部分多路分支、共享标签、查找循环、成员构造和嵌套回调。枚举映射表需要完整的 DEX 引用证据；按需加载的 MultiDex 索引无法证明数组未被其他方法修改时，不折叠该分派。
-
-2026-12-29 使用 diting 的 Debug 和 Release APK 单独验收 `DexFrontend.assessClass`：按应用源码目录中的 52 个顶级声明逐一对照，两版各 **52/52** 个候选通过整批复编。验证时从类路径移除了候选类及其内部类的原始字节码，并用 JVM 桩对照关键路径的返回值、调用顺序和异常。该比例不包含第三方库，也不把内部类和合成类单独计数；它不代表任意 APK 的成功率或 Android 真机行为等价。
-
-### 线程模型
-
-耗时操作按任务类型分流，而不是共用单一线程池：文件发现、索引、搜索、缓存写入等通过 `BackgroundTasks` 的 INTERACTIVE / IO / INDEX / EXPORT 池执行；反编译由 `DecompilerRunner` 的独立固定线程池（`max(2, min(核数/2, 8))`）执行；导出流水线另建有序有界线程池；索引构建使用独立的单线程 INDEX 池，并以虚拟线程并行处理节点。UI 更新通过 `Platform.runLater()` 回到 JavaFX Application Thread。切换类文件时先取消当前反编译任务再提交新任务，避免过期结果覆盖。
-
-### 三级缓存
-
-反编译结果走 `L2 内存缓存 → L3 磁盘缓存 → 实际反编译` 三级流水线。缓存键由 workspaceId（绝对路径 + 内容戳）、输入指纹（class 与原生 DEX 分开计算）、内部名、引擎及其版本、选项 hash 和 key version 组成。L3 写入为异步、尽力而为；超时、失败、取消、bdec / JADX 不完整源码和运行时回退结果不会写入请求引擎的缓存。class 字节码按需从文件树或归档懒加载，不在打开 JAR 时全量预加载；工作区索引另有独立的 GZIP 持久化缓存（`cache/index/v1`，200 MB 配额）。
-
-### 懒加载与内存控制
-
-- 打开工作区时不自动预热工作区索引；全局搜索、Find Usages、继承引用、反混淆、大纲中显式展开方法实现等真正需要索引的操作才按需触发一次构建
-- 文件树 `TreeItem` 按可见层级懒加载，打开大型 JAR 时不再一次性创建数万个 JavaFX 节点
-- 底部工具窗口只刷新当前选中的面板（大纲/继承/注释）；继承引用面板仅在切到继承标签或打开它时才构建继承索引
-- 继承引用索引仅扫描类级元数据（`CLASS_LEVEL_ONLY`），跳过字段/方法收集；全量扫描读取 class 字节时不写入节点缓存，避免把大量字节码留在内存中
-- 工作区索引并行任务上限为 8 个工作线程；全文本搜索快照缓存默认预算 128 MB
-
-### 搜索系统
-
-`SearchService` 聚合 7 个独立 `SearchProvider`，支持 200ms 防抖输入、组合框过滤、大小写/正则/全词匹配选项、排除路径模式、结果上限配置。
-
-### MCP 服务插件
-
-MCP 服务作为 `soka-plugin-mcp.jar` 插件提供。插件启用后，设置对话框会增加由 `SettingsExtension` 扩展点创建并注入的「MCP 服务」标签页：支持开关、监听地址/端口、Streamable HTTP（`/mcp`）与旧版 HTTP+SSE（`/sse`+`/message`）、导出开关、客户端配置 JSON 和健康检查；不启用 Token 鉴权，启用服务后即可直接连接使用（默认仅绑定 `127.0.0.1`）。插件配置独立保存于 `plugins/com.bingbaihanji.soka.plugin.mcp/config.json`（不再写入宿主 `config/config.json`）。工具覆盖工作区、包/资源列表、类信息/方法级源码/字节码/资源、APK 信息、继承、用法、搜索、重命名映射读取，以及 GUI 类标签页、异步引擎对比、反混淆建议和导出；MCP 打开/切换工作区通过 `WorkspaceSessionRegistry` 同步到 GUI 标签页。插件 JAR 未安装时对应设置页不会出现；Jetty / MCP SDK 依赖只存在于 `soka-plugin-mcp.jar` 内，不会进入 `soka.jar`。
-
-插件定义 29 个工具。用于代码导航和调用分析的入口：
-
-| 工具 | 用法 |
+| Maven 模块 | 职责与主要入口 |
 |---|---|
-| `resolve_symbol` | 使用与 `get_class_source` 一致的引擎和重命名设置；行号从 1 开始，UTF-16 列从 0 开始 |
-| `find_usages` | 查询类、方法或字段，例如 `com/example/Target#call(I)V`、`com/example/Target#value:I` |
-| `find_implementations` | 从工作区索引查询子类型或方法实现 |
-| `get_method_calls` | 查看指定方法的出站调用和动态调用句柄 |
+| [soka-plugin](soka-plugin/) | 内嵌 Sunsen 插件框架。`SokaPluginPaths` 定位插件目录，`SokaPlugins` 管理加载、启停和扩展发现 |
+| [soka-api](soka-api/) | [反编译契约](soka-api/src/main/java/com/bingbaihanji/soka/api/decompiler/)及上下文、参数、引擎元数据和可选 Android 能力，不依赖 JavaFX |
+| [soka-core](soka-core/) | 宿主业务与内置 bdec、ClassGraph。`ApplicationServices` 装配服务；`service/` 负责工作区、Android、反编译、索引、搜索、导航、引用和导出 |
+| [soka-ui](soka-ui/) | JavaFX 启动器 `SokaLauncher`、`SokaApplication`、`MainWindow`、代码编辑器、图形与设置页扩展点 `SettingsExtension`，以及 Windows 窗口适配 |
+| [plugin-soka](plugin-soka/) | 聚合五个外部反编译引擎和 MCP 服务。每个子模块单独打包，第三方依赖随对应插件分发 |
 
-`get_class_source` 与 `get_class_bytecode` 的文本分页优先返回完整行。收到 `hasMore: true` 时用 `nextStartLine` 和 `nextStartColumn` 续读；超长单行按 UTF-16 列分页。方法源码切片的行号为文件绝对行号，第一行的列相对于切片起点。
+宿主的主要依赖方向是 `soka-ui → soka-core → soka-api → soka-plugin`。核心业务不依赖 JavaFX 或具体插件实现。插件按需以 `provided` 引用宿主模块，宿主 API 和 JavaFX 由父类加载器提供；插件私有依赖由 Shade 打入各自的 JAR，通过 `plugin.json` 的 `packagePrefixes` 声明隔离范围。
 
-方法级源码查询建议指定完整签名。同名重载无法唯一确定时返回歧义，不按参数个数猜测。`get_class_source` 返回 `requestedEngine`、实际 `engine` 和 `fallback`。
+### 引擎注册与兼容性
 
-### 源码导航
+- [DecompilerFactory](soka-core/src/main/java/com/bingbaihanji/soka/decompiler/DecompilerFactory.java) 始终提供 bdec，启动时再发现插件的 `@Extension` / `DecompilerExtension`。菜单、设置和导出列表以实际加载的引擎为准。普通浏览中，已保存的引擎不可用时使用 bdec。
+- `DecompilerTypeEnum` 是引擎名称和版本组成的元数据，不是所有引擎的固定清单。名称用于配置识别，版本用于区分缓存。新增引擎无需修改内置列表；只实现 `Decompiler` 的插件继续接收 class 字节。
+- 插件可通过 `DecompilerExtension.maxClassVersion()` 声明可处理的最高 class 版本。普通浏览中，JD-Core 遇到 Java 21 及以上字节码时优先使用兼容的 Vineflower，否则使用 bdec。
+
+### 并发与缓存
+
+JavaFX 线程负责界面更新。文件发现、索引、搜索和缓存写入由 `BackgroundTasks` 分池执行；`DecompilerRunner` 使用独立的固定线程池，并发数为 `max(2, min(核数/2, 8))`。导出另用有序、有界的流水线。切换类时取消过期请求，防止旧结果覆盖新标签。
+
+| 缓存 | 默认预算 | 复用范围 |
+|---|---:|---|
+| L2 内存源码 / L3 磁盘源码 | 50 / 500 MiB | 按工作区、输入指纹、内部名、引擎及版本、选项和缓存键版本区分，class 与原始 DEX 分开 |
+| DEX 转换 | 512 MiB | 按转换器版本、工作区和 DEX 哈希区分，持久化完整的转换产物 |
+| 工作区索引 | 200 MiB | 持久化压缩索引，与反编译源码分开 |
+| 全文搜索快照 | 128 MiB | 复用搜索用的源码快照 |
+
+普通源码请求依次查询 L2、L3，未命中才调用引擎。磁盘写入异步执行；超时、失败、取消、不完整的 bdec / JADX 源码及运行时回退结果不会写入请求引擎的源码缓存。刷新会绕过对应源码缓存，无需删除 DEX 转换产物。
+
+### 索引与搜索
+
+- 包树按可见层级创建 JavaFX 节点。打开 JAR 不会把全部 class 读入内存。Android 打开时读取的 DEX 声明与后续搜索、引用分析使用的工作区索引是两层数据。
+- 工作区索引按需构建，JVM 节点扫描最多并行执行 8 个任务。继承面板按需建立类级索引；全量扫描时不将所有 class 字节留在树节点上。
+- `SearchService` 聚合七种搜索方式，支持大小写、正则、全词、排除路径和结果上限。查符号可先用类名、成员或签名搜索；源码全文搜索可能触发大量反编译。
+
+## MCP 服务插件
+
+安装 `soka-plugin-mcp.jar` 并重启，在设置的「MCP 服务」页启用服务、复制客户端配置或执行健康检查。插件与宿主共享工作区，`open_workspace` / `select_workspace` 通过 `WorkspaceSessionRegistry` 同步 GUI 标签页。未安装插件时不会出现该设置页，Jetty 与 MCP SDK 也不打入宿主 JAR。
+
+**服务默认关闭，导出写文件需单独允许。** 启用后默认使用 Streamable HTTP（`http://127.0.0.1:8765/mcp`）。旧版 HTTP+SSE 需另外启用，端点为 `/sse` 和 `/message`。服务不使用 Token 鉴权，建议保持本机监听，不要直接暴露给不可信网络。
+
+当前插件注册 29 个工具。先用 `get_server_info` 确认可用引擎，再选择工作区；读取源码前可先查询声明，避免不必要的反编译。
+
+| 场景 | 工具 |
+|---|---|
+| 服务与工作区 | `get_server_info`、`list_workspaces`、`open_workspace`、`select_workspace`、`get_workspace_summary`、`set_engine` |
+| 浏览与资源 | `list_packages`、`list_classes`、`list_resources`、`get_resource`、`get_android_info`、`open_class_view` |
+| 类与源码 | `get_class_info`、`get_class_source`、`get_class_bytecode`、`get_rename_mapping` |
+| 符号与调用关系 | `search_symbols`、`resolve_symbol`、`find_usages`、`find_implementations`、`get_inheritance`、`get_method_calls` |
+| 启动长任务 | `start_full_text_search`、`start_engine_comparison`、`start_deobfuscation_scan`、`start_export` |
+| 查询与取消 | `get_job`、`get_job_result`、`cancel_job` |
+
+**Android 请求参数**
+
+- `get_class_info` 默认使用 `format: "class"`。指定 `format: "dex"` 可直接查询原始类与成员的访问标志和描述符，不包含注解或依赖分析。
+- `get_class_bytecode` 指定 `format: "smali"` 可直接读取原始指令，无需转换成功。`method` 过滤仅支持 `format: "asm"`。
+- `get_resource` 可传 `decodeXml: true` 请求解码资源 XML。`get_android_info` 返回组件名 `name`、声明名 `declaredName` 和可用时的 `classPath`。`conversionWarnings` 只反映已触发的转换，空列表不代表全部类都能转换。
+
+**分页与定位**
+
+`get_class_source` 与 `get_class_bytecode` 优先返回完整行。若 `hasMore: true`，使用 `nextStartLine` 和 `nextStartColumn` 续读。行号从 1 开始，UTF-16 列从 0 开始。方法切片保留文件绝对行号，首行列相对切片起点。查询重载方法时建议给出完整 JVM 签名，例如 `com/example/Target#call(I)V`；字段用 `com/example/Target#value:I`。`resolve_symbol` 应与读取源码时使用相同的引擎、选项和重命名设置。
+
+## 源码导航
 
 - 主编辑器与独立代码窗口的 **Ctrl+Click / Ctrl+B** 和右键转到声明共用位置解析。支持类、字段、构造器、重载方法、局部变量和参数。在成员或类声明处触发可查找用法；**Ctrl+Alt+B** 查看实现。多个候选交由用户选择。
 - 后台使用 JDK 25 编译器分析当前显示的源码，禁用注解处理，按需从工作区索引提供类签名。跨类跳转等待目标源码就绪后再按所属类、名称和 JVM 描述符定位。没有显式无参构造器时可定位到类声明。
@@ -222,7 +229,7 @@ MCP 服务作为 `soka-plugin-mcp.jar` 插件提供。插件启用后，设置�
 
 ## 配置与数据
 
-fat JAR 运行时应用根目录为 `soka.jar` 所在目录（即 `bin/`）；开发期若 classpath 位于某模块 `target/classes/`，会回退到仓库根目录。应用根目录可通过 `-Dsoka.appDir=<dir>` 影响日志配置（`BootstrapPaths` / logback），其余路径由根目录派生：
+`-Dsoka.appDir=<dir>` 可指定宿主数据根目录。未指定时，运行 JAR 使用 `soka.jar` 所在目录，开发期从模块 `target/classes/` 启动则使用仓库根目录。两种启动方式可能读取不同的 `config/config.json`，因此默认引擎和最近文件也可能不同。以下为打包运行时的默认布局：
 
 ```
 <appDir>/
@@ -244,28 +251,24 @@ fat JAR 运行时应用根目录为 `soka.jar` 所在目录（即 `bin/`）；�
     └── com.bingbaihanji.soka.plugin.mcp/config.json   # MCP 插件独立配置
 ```
 
-插件目录解析优先级：系统属性 `-Dsoka.plugins.dir=<dir>` > fat JAR 同目录 `plugins/` > 开发模式仓库根 `bin/plugins/`。
+插件目录独立解析：优先使用 `-Dsoka.plugins.dir=<dir>`，否则在打包模式下使用 JAR 同级的 `plugins/`，在开发模式下使用仓库的 `bin/plugins/`。修改 `soka.appDir` 不会自动迁移插件及其配置。
 
-> 运行时插件从 `bin/plugins/*.jar` 加载，而不是直接读取源码。修改插件源码（例如 `XxxDecompiler.TYPE` 的 `name`/`version`）后，需要重新执行 `./mvnw package -DskipTests`（或构建对应插件模块）更新插件 JAR，重启应用后菜单、状态栏、设置页中的引擎名称才会同步变化。
+支持简体中文与英文动态切换。语言文件优先从 JAR 同级的 `language/` 读取，未找到时使用 [内置语言包](soka-core/src/main/resources/language/)。主题可使用内置暗色主题或 `themes/` 中的外部主题 JSON。
 
-## 国际化
+## 开发与维护
 
-支持简体中文和英文动态切换。语言文件优先级：
+```powershell
+# 运行 Maven 测试
+.\mvnw.cmd test
 
-1. JAR 同级目录 `language/` 文件夹（外部文件，方便用户自定义）
-2. classpath `resources/language/`（`soka-core` 内置默认）
+# 构建指定插件及其依赖，以 JADX 为例
+.\mvnw.cmd -pl plugin-soka/plugin-jadx -am package -DskipTests
+```
 
-当前中英文语言包各 639 个 key，覆盖全部 UI 文本。
-
-## 维护约定
-
-- JavaFX 线程只做 UI 更新，耗时操作一律放入 `BackgroundTasks`
-- `soka-core` 禁止引入 JavaFX / UI 依赖；界面与控制器只能放在 `soka-ui`
-- 新增插件能力通过 `soka-api` 契约 + `@Extension` 实现，插件仅以 `provided` 依赖宿主模块，第三方依赖打入插件 JAR 并声明 `packagePrefixes`
-- 反编译引擎源码仅保留 `bdec`；其他引擎以 Maven 依赖 + 插件适配器形式接入
-- class 字节懒加载，避免打开大型 JAR 时一次性占用大量内存
-- 新增 UI 文本需同步更新 `language_zh_CN.properties` 和 `language_en.properties`
-- `bin/`、`target/`、运行日志和构建副产物不应提交到仓库
+- 宿主加载编译后的插件 JAR，不直接加载插件源码。更新插件后确认实际插件目录中的文件已替换，再重启应用。
+- 修改 bdec 时，先在独立仓库实现和验证，再同步到 `soka-core`，同步更新 `DecompilerTypeEnum.BDEC` 的构建标识，以免复用旧版源码缓存。区分原生前端独立验证与 Soka 默认链路验收。
+- 耗时工作放到后台，界面更新回到 JavaFX 线程。`soka-core` 不依赖 UI；新增插件能力优先扩展可选契约，保留既有 class 插件的输入和行为。
+- 新增界面文本同步维护 `language_zh_CN.properties` 和 `language_en.properties`。不要提交 `bin/`、`target/`、缓存、运行日志或本地配置。
 
 ## License
 
