@@ -9,7 +9,7 @@ import java.util.HashSet;
 import java.util.List;
 
 /** 按代码单元地址排列的逐指令控制流图, 正常后继和异常分派相互独立. */
-record DexExceptionGraph(List<Node> nodes) {
+record DexExceptionGraph(List<Node> nodes, DexSwitchPayload table) {
     // 最宽的 const-wide 占五个代码单元, 分配地址表前先限制总长度.
     private static final int MAX_UNITS = 5 * DexIntGraph.MAX_INSTRUCTIONS;
     // 与异常表读取器的展开上限一致.
@@ -18,6 +18,11 @@ record DexExceptionGraph(List<Node> nodes) {
     private static final int MAX_TYPE_LENGTH = 512;
     // 即使共享列表, 后续遍历也需要逐条访问异常边.
     private static final int MAX_EXCEPTION_EDGES = 65_536;
+
+    // 不带分派表的直线或二路子图.
+    DexExceptionGraph(List<Node> nodes) {
+        this(nodes, null);
+    }
 
     // 固定指令顺序.
     DexExceptionGraph {
@@ -35,16 +40,6 @@ record DexExceptionGraph(List<Node> nodes) {
 
     /** 先顺序解码所有指令, 再按真实边界连接两类边. 不支持或损坏的代码统一拒绝. */
     static DexExceptionGraph read(DexCode code) {
-        return read(code, false);
-    }
-
-    // 整数路径的单个末尾分支表只开放给发布校验. 二路结构化器不能把多路跳转当成条件分支.
-    static DexExceptionGraph readForPreview(DexCode code) {
-        return read(code, true);
-    }
-
-    // 切除载荷后再按剩余指令建立边, 不允许分支或异常处理器指向填充单元.
-    private static DexExceptionGraph read(DexCode code, boolean allowSwitch) {
         require(code != null && code.registers() >= 0 && code.registers() <= 512);
         require(code.inputs() >= 0 && code.inputs() <= code.registers() && code.outputs() >= 0
                 && code.outputs() <= 0xffff && code.handlers().size() <= MAX_HANDLERS);
@@ -65,14 +60,13 @@ record DexExceptionGraph(List<Node> nodes) {
             count++;
             int op = words[pc] & 0xff;
             int width;
-            if (allowSwitch && (op == 0x2b || op == 0x2c)) {
+            if (op == 0x2b || op == 0x2c) {
                 require(table == null && fills.isEmpty() && code.handlers().isEmpty());
                 table = DexSwitchPayload.read(words, pc, code.registers()).orElseThrow(IllegalArgumentException::new);
                 int end = table.payload();
                 if (words[end - 1] == 0) {
                     end--;
                 }
-                require((words[end - 1] & 255) == 0x0f);
                 words = java.util.Arrays.copyOf(words, end);
                 width = 3;
             } else {
@@ -90,6 +84,8 @@ record DexExceptionGraph(List<Node> nodes) {
             previous = op;
         }
 
+        // 按最后一条真实指令判断终止, 不能把操作数低字节当成返回指令.
+        require(table == null || previous >= 0x0e && previous <= 0x11 || previous == 0x27);
         require(fills.isEmpty() || words.length < widths.length);
         var entries = new BitSet(words.length);
         var coverage = indexHandlers(code.handlers(), words, widths, entries);
@@ -114,7 +110,7 @@ record DexExceptionGraph(List<Node> nodes) {
             require(edges <= MAX_EXCEPTION_EDGES);
             nodes.add(new Node(pc, widths[pc], next, handlers));
         }
-        return new DexExceptionGraph(nodes);
+        return new DexExceptionGraph(nodes, table);
     }
 
     // 同区间的分支只分组一次. 不同区间有序且不相交, 填表总量不超过代码长度.

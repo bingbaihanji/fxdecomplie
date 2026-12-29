@@ -108,6 +108,11 @@ final class DexWorkspace {
         return localTypes.definition(owner);
     }
 
+    // 使用当前请求的完整输入检查跨文件访问, 不以按名查询的命中集合代替工作区.
+    List<byte[]> completeFiles(String owner) {
+        return localTypes.completeFiles(owner);
+    }
+
     // 父类验证复用工作区已索引的只读库声明, 不重新扫描外部归档.
     DexClassPath libraries() {
         return libraries;
@@ -441,6 +446,25 @@ final class DexWorkspace {
         calls.verifyConstructor(target, caller);
     }
 
+    // 直接构造必须唯一且可访问, 首参确实写入合成外围字段. 不以相同的参数类型推断捕获.
+    void verifyMemberConstructor(DexCode.Method target, String caller) {
+        String owner = target.owner();
+        verifyConstructor(target, caller);
+        var type = node(owner).orElseThrow(IllegalArgumentException::new);
+        var constructors = type.methods().stream().filter(m -> m.name().equals("<init>")).toList();
+        require(constructors.size() == 1 && constructors.getFirst().descriptor().equals(target.descriptor())
+                && !"java/lang/Thread".equals(type.parent()));
+        var def = definition(owner).orElseThrow(IllegalArgumentException::new);
+        var init = def.read(owner, "<init>" + target.descriptor()).orElseThrow(IllegalArgumentException::new);
+        require(init.accessFlags() == constructors.getFirst().accessFlags() && init.signature().isEmpty()
+                && init.exceptions().isEmpty());
+        verifyOuterCapture(owner, init, "L" + caller + ";");
+        // 显式参数只能依序转交直接父构造器, 或在 Object 构造后写入各自的字段.
+        DexNestAccessor.verifyCapture(init, target.descriptor(), true);
+        DexConstructorPairs.checkPadding(init.units(), 2);
+        verifySuperConstructor(DexTypedCall.read(init, init.units(), 2).method(), owner, init, 2);
+    }
+
     // 编号只用于筛选候选, 不提供任何类型或捕获证明.
     static boolean anonymousCandidate(String owner, String caller) {
         return owner.startsWith(caller + "$") && owner.substring(caller.length() + 1).matches("[1-9][0-9]*");
@@ -456,7 +480,7 @@ final class DexWorkspace {
             int flags = member.get().accessFlags();
             require((flags & (Modifier.ABSTRACT | Modifier.INTERFACE | AccessFlags.ACC_ENUM)) == 0);
             if (!Modifier.isStatic(flags)) {
-                visibility.verifyMemberThread(owner, caller, member.get());
+                visibility.verifyMemberAllocation(owner, caller, member.get());
             }
             String descriptor = "L" + owner + ";";
             type(descriptor, caller);

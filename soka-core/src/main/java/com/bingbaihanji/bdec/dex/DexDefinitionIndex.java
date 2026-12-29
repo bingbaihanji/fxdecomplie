@@ -18,8 +18,9 @@ final class DexDefinitionIndex {
     private final boolean indexed;
     private final Map<String, Optional<DexCodeReader.Definition>> definitions = new HashMap<>();
     private final Map<String, DexCodeReader.Metadata> metadata = new HashMap<>();
-    // 普通声明按两份额度计费, 仍然至多保留 32 份完整成员表. 紧凑接口和小型回调各占一份.
-    private int metadataBudget = 64;
+    // 每个请求最多 64 张表, 大型声明最多 32 张. 紧凑接口按实际大小计费, 而非按继承深度截断.
+    private static final int MAX_TABLES = 64;
+    private int metadataBudget = MAX_TABLES * 2;
 
     // 匿名方法只继承输入源, 不共享父方法的解析状态和额度.
     DexDefinitionIndex(DexDefinitionIndex parent) {
@@ -51,6 +52,12 @@ final class DexDefinitionIndex {
         indexed = true;
     }
 
+    // 仅完整文件列表可作为全局引用核查的证据. 按名索引不能证明其他文件中没有引用.
+    List<byte[]> completeFiles(String owner) {
+        require(linked && !indexed);
+        return candidates.apply(owner);
+    }
+
     // 不能从重复类中任选一份, 包括仅作为继承链中间节点的类.
     Optional<DexCodeReader.Definition> definition(String owner) {
         return definitions.computeIfAbsent(owner, name -> {
@@ -73,10 +80,10 @@ final class DexDefinitionIndex {
     // 仅按需解析成员表. 每个本地定义最多读一次声明, 不重复扫描方法体.
     DexCodeReader.Metadata metadata(String owner) {
         return metadata.computeIfAbsent(owner, name -> {
-            require(metadataBudget > 0);
+            require(metadata.size() < MAX_TABLES && metadataBudget > 0);
             var def = definition(name).orElseThrow(IllegalArgumentException::new);
             var result = def.reader().metadata(def.entry());
-            int cost = compactInterface(result.node()) || compactCallback(result.node()) ? 1 : 2;
+            int cost = metadataCost(result.node());
             require(metadataBudget >= cost);
             metadataBudget -= cost;
             return result;
@@ -84,16 +91,21 @@ final class DexDefinitionIndex {
     }
 
     // 检查的是完整解码后的声明. 不剪掉父接口, 不截断重载列表, 也不跳过层级图的独立预算.
-    private static boolean compactInterface(DexHierarchy.Node node) {
-        if (!Modifier.isInterface(node.flags()) || !node.fields().isEmpty()
-                || node.interfaces().size() > 4 || node.methods().size() > 16) {
-            return false;
+    static int metadataCost(DexHierarchy.Node node) {
+        if (!Modifier.isInterface(node.flags())) {
+            return compactCallback(node) ? 2 : 4;
         }
-        int length = 0;
+        if (!node.fields().isEmpty() || node.interfaces().size() > 4 || node.methods().size() > 16) {
+            return 4;
+        }
+        int length = node.interfaces().stream().mapToInt(String::length).sum();
         for (var method : node.methods()) {
             length += method.name().length() + method.descriptor().length();
         }
-        return length <= 4096;
+        if (node.interfaces().size() <= 1 && node.methods().size() <= 4 && length <= 1024) {
+            return 1;
+        }
+        return length <= 4096 ? 2 : 4;
     }
 
     // 无状态或少量捕获的单方法回调按实际成员表大小计费. 此处不代替创建点和捕获语义校验.

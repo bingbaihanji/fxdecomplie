@@ -49,9 +49,15 @@ final class DexArgumentExpressions {
 
     // 不跨越保护区边界, 不接受异常出口可见的中间值. 限制单次折叠规模以约束嵌套字符串的开销.
     int read(int start, int pc, int end, IntUnaryOperator constant) {
-        if (pc < end && DexInvokeDecoder.isSuper(words[pc] & 255)) {
+        require(pc < end);
+        int first = words[pc] & 255;
+        if (first == 0x1c || first == 0x71 || first == 0x77) {
+            var value = DexReferenceArgument.read(code, words, pc, end, ssa, workspace, owner, slots);
+            reference(pc, value.dest(), value.type(), value.source());
+            pc += value.width();
+        } else if (DexInvokeDecoder.isSuper(first)) {
             pc = superResult(pc, end);
-        } else if (pc < end && (words[pc] & 255) == 0x62) {
+        } else if (first == 0x62) {
             pc = references(pc, end);
         }
         while (pc < end) {
@@ -255,7 +261,7 @@ final class DexArgumentExpressions {
         for (int pc : result.rows) {
             lines.put(pc, ++line);
             int op = words[pc] & 255;
-            if (op == 0x6e || op == 0x74 || DexInvokeDecoder.isSuper(op)) {
+            if (DexEffects.of(op).invocation()) {
                 lines.put(pc + 3, line);
             }
         }

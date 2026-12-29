@@ -17,6 +17,8 @@ import static com.bingbaihanji.bdec.dex.DexChecks.require;
 /** 按定义而非槽号求解类型. 正常边和异常边共享同一张指令图, PHI 的每个来源都必须满足使用点. */
 final class DexTypedSsa {
     private final DexExceptionGraph graph;
+    // 仅已核准的枚举分派可以绕过合成映射字段的普通源码访问.
+    private final DexSwitchDispatch dispatch;
     private final DexWorkspace workspace;
     private final String owner;
     private final Map<Integer, DexTypedCall> calls = new HashMap<>();
@@ -58,7 +60,9 @@ final class DexTypedSsa {
         this.owner = owner;
         progress.stage = DexDiagnostic.Reason.INSTRUCTION_GRAPH;
         graph = analysis.graph();
+        boolean multiway = false;
         for (var node : graph.nodes()) {
+            multiway |= node.next().size() > 2;
             for (int next : node.next()) {
                 if (next != node.pc() + node.width()) {
                     entries.set(next);
@@ -94,6 +98,8 @@ final class DexTypedSsa {
         }
         require(slot == code.registers());
         short[] words = code.units();
+        dispatch = DexSwitchDispatch.read(code, graph, words, owner, workspace);
+        require(dispatch == null || signature == null && (code.accessFlags() & DexMemberFlags.ACC_CONSTRUCTOR) == 0);
         boolean genericConstructor = signature != null && (code.accessFlags() & DexMemberFlags.ACC_CONSTRUCTOR) != 0;
         int iterator = signature == null ? -1 : DexAnonymous.iteratorResult(code, graph, signature, owner);
         for (var node : graph.nodes()) {
@@ -118,7 +124,14 @@ final class DexTypedSsa {
             DexGenericFlow.verifyConstructor(code, graph, writes);
             progress.stage = DexDiagnostic.Reason.REGISTER_TYPES;
         }
-        reaching = DexExceptionSsa.analyzeWide(graph, code.registers(), code.inputs(), writes, wideWrites, wideInputs);
+        // 多路入口复用整数流的多后继索引. 该入口没有宽槽掩码, 不得丢弃宽度证据.
+        if (multiway) {
+            require(dispatch != null && wideWrites.isEmpty() && wideInputs.isEmpty());
+            reaching = DexExceptionSsa.analyzeFlow(graph, code.registers(), code.inputs(), writes);
+        } else {
+            reaching = DexExceptionSsa.analyzeWide(graph, code.registers(), code.inputs(),
+                    writes, wideWrites, wideInputs);
+        }
         joins = new DexJoinSources(reaching, moves, constants, words);
         constraints = new DexTypeConstraints(reaching, moves, wideWrites, constants, types)
                 .resolve(graph, words, arrays, joins, uses,
@@ -138,6 +151,11 @@ final class DexTypedSsa {
     // 只在返回上下文使用更具体的公共类型, 调用实参仍需按声明类型固定重载.
     String returnType(int pc, String fallback) {
         return constraints.joinedReturns().getOrDefault(pc, fallback);
+    }
+
+    // 发射器沿用建图时验证的分派, 不按后继数量猜测指令种类.
+    DexSwitchDispatch dispatch() {
+        return dispatch;
     }
 
     DexExceptionGraph graph() {
@@ -251,6 +269,12 @@ final class DexTypedSsa {
             write(pc, op == 0x12 ? a & 15 : a, op >= 0x16);
         } else if (op == 0x1a) {
             define(pc, a, "Ljava/lang/String;");
+        } else if (op == 0x1c) {
+            String target = code.types().get(Short.toUnsignedInt(words[pc + 1]));
+            require(target != null && DexTypes.validOwner(target));
+            define(pc, a, "Ljava/lang/Class;");
+        } else if (op == 0x2b || op == 0x2c) {
+            uses.add(new Use(pc, a, "I"));
         } else if (op == 0x1f || op == 0x20) {
             var reference = DexReferenceOp.read(code, words, pc, workspace, owner);
             references.put(pc, reference);
@@ -283,6 +307,9 @@ final class DexTypedSsa {
             }
         } else if (op == 0x26) {
             uses.add(new Use(pc, a, types.get(pc - 2)));
+        } else if (pc == 0 && dispatch != null && dispatch.mapping() != null) {
+            // 真实数组参与 aget 和活跃性求解, 但不为隐藏字段构造可发射的访问.
+            define(pc, a, "[I");
         } else if (op >= 0x60 && op <= 0x6d) {
             var access = DexStaticAccess.read(code, words, pc, owner, workspace);
             statics.put(pc, access);

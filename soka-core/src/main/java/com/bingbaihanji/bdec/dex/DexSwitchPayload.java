@@ -6,7 +6,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /** 保存 DEX switch 的寄存器和表地址. targets 按键升序映射到绝对代码单元地址, 不含 default. */
-record DexSwitchPayload(int register, int payload, Map<Integer, Integer> targets) {
+record DexSwitchPayload(int pc, int register, int payload, Map<Integer, Integer> targets) {
     // 保留解码顺序并隔离调用方对原始映射的修改.
     DexSwitchPayload {
         targets = Collections.unmodifiableMap(new LinkedHashMap<>(targets));
@@ -61,7 +61,7 @@ record DexSwitchPayload(int register, int payload, Map<Integer, Integer> targets
             targets.put(key, pc + branch);
             previousKey = key;
         }
-        return Optional.of(new DexSwitchPayload(register, payload, targets));
+        return Optional.of(new DexSwitchPayload(pc, register, payload, targets));
     }
 
     // 按低位在前的顺序合并两个代码单元, 保留高位的符号.

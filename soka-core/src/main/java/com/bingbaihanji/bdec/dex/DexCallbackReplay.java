@@ -32,9 +32,13 @@ final class DexCallbackReplay {
                 return true;
             }
         }
-        // 中间层可能只负责把外围接收者交给下一层, 实际读取发生在更深的回调中.
+        // 首层也可能只把匿名 this 交给下一层. 缺少创建点绑定时不能为它生成具名的 Outer.this.
+        if (code.types().values().stream().noneMatch(t -> DexWorkspace.anonymousCandidate(t, owner))) {
+            return false;
+        }
         return numbered(owner.substring(0, owner.lastIndexOf('$')))
-                && code.types().values().stream().anyMatch(t -> DexWorkspace.anonymousCandidate(t, owner));
+                || code.methods().values().stream().anyMatch(m -> "<init>".equals(m.name())
+                && DexWorkspace.anonymousCandidate(m.owner(), owner) && m.descriptor().startsWith("(L" + owner + ";"));
     }
 
     private static boolean numbered(String owner) {

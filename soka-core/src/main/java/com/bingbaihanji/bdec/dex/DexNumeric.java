@@ -104,15 +104,25 @@ record DexNumeric(int dest, String result, int left, String input, int right, St
         };
     }
 
-    // 布尔值的零一编码只在显式 int-to-byte 指令上成立, 不参与普通数值提升.
+    // 数值指令只在显式 int-to-byte 时接受布尔值, 不参与普通数值提升.
     static boolean acceptsConversion(int op, String actual, String expected) {
         return (op == 0x8d && "Z".equals(actual) && "I".equals(expected))
                 || acceptsShortPromotion(op, actual, expected);
     }
 
-    // 显式转换固定目标类型, 并且只读取一次原始布尔表达式.
+    // 只在元素访问处还原布尔索引, 其他索引仍要求精确的 int 定义.
+    static String arrayIndex(DexTypedRegisters slots, int slot) {
+        return "Z".equals(slots.descriptor(slot)) ? booleanAsInt(slots.read(slot, "Z")) : slots.read(slot, "I");
+    }
+
+    // 按 DEX 的零一编码投影, 不改变布尔定义或重复求值.
+    private static String booleanAsInt(String value) {
+        return "(" + value + " ? 1 : 0)";
+    }
+
+    // 显式转换固定目标类型, 防止重载分派变化.
     static String booleanAsByte(String value) {
-        return "((byte) (" + value + " ? 1 : 0))";
+        return "((byte) " + booleanAsInt(value) + ")";
     }
 
     // 保留 SSA 入口名. 只允许整数运算的 int 输入提升, long 移位只有距离满足该条件.

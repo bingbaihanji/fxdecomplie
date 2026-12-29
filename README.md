@@ -165,6 +165,12 @@ soka-plugin  ←  soka-api  ←  soka-core  ←  soka-ui
 - 只有引擎提供并通过源码校验的指令位置才标注“精确映射”。纯 `nop` / `goto` 块可沿唯一正常后继定位，空构造器和隐式返回可定位到声明或方法结束行，这些均标注“结构推断”。反查同一行时会分别显示两类块的数量。没有对应源码行时回退到 Smali，源码刷新后请重新打开 CFG。图中数字是方法内从 0 开始的指令序号，不是字节偏移。源码无法唯一匹配重载时，可直接在 Smali 中选择目标方法。
 - `ApkManifestDecoder` 由可选 JADX 插件提供。默认方法 `decodeXml` 允许扩展解码 `res/**/*.xml`；不支持时可查看原始二进制。MCP 的 `get_resource` 可传 `decodeXml: true`。这不等于完整解析 `resources.arsc` 或支持全部资源引用跳转。
 
+#### 原生 DEX 前端的验证范围
+
+Soka 使用原生方法预览辅助 CFG 定位。bdec 的整类浏览和导出仍按需走 dex2jar 与 class 反编译链路，不会用实验性候选替换默认输出。原生前端可以核验部分多路分支、共享标签、查找循环、成员构造和嵌套回调。枚举映射表需要完整的 DEX 引用证据；按需加载的 MultiDex 索引无法证明数组未被其他方法修改时，不折叠该分派。
+
+2026-12-29 使用 diting 的 Debug 和 Release APK 单独验收 `DexFrontend.assessClass`：按应用源码目录中的 52 个顶级声明逐一对照，两版各 **52/52** 个候选通过整批复编。验证时从类路径移除了候选类及其内部类的原始字节码，并用 JVM 桩对照关键路径的返回值、调用顺序和异常。该比例不包含第三方库，也不把内部类和合成类单独计数；它不代表任意 APK 的成功率或 Android 真机行为等价。
+
 ### 线程模型
 
 耗时操作按任务类型分流，而不是共用单一线程池：文件发现、索引、搜索、缓存写入等通过 `BackgroundTasks` 的 INTERACTIVE / IO / INDEX / EXPORT 池执行；反编译由 `DecompilerRunner` 的独立固定线程池（`max(2, min(核数/2, 8))`）执行；导出流水线另建有序有界线程池；索引构建使用独立的单线程 INDEX 池，并以虚拟线程并行处理节点。UI 更新通过 `Platform.runLater()` 回到 JavaFX Application Thread。切换类文件时先取消当前反编译任务再提交新任务，避免过期结果覆盖。

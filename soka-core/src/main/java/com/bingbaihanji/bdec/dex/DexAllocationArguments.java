@@ -26,6 +26,7 @@ record DexAllocationArguments(DexCode code, short[] words, DexTypedSsa ssa, DexW
         int at = constants(start, end, receiver, constant);
         require(at < end);
         int op = words[at] & 255;
+        boolean factory = DexReferenceArgument.factoryWithField(words, at, end);
         Plan plan;
         int field = DexPackedArguments.referenceAfterNumbers(words, at, end);
         if (field >= 0 && (field != at || code.handlers().isEmpty())) {
@@ -36,7 +37,7 @@ record DexAllocationArguments(DexCode code, short[] words, DexTypedSsa ssa, DexW
             packed.locate(call, lines, structural, line);
             plan = arguments(packed.init(), call, false, true, packed.access().slot());
             packed.written().stream().forEach(slots::invalidate);
-        } else if (DexNumeric.width(op) != 0 || DexEffects.of(op) == DexEffects.INVOKE_STATIC) {
+        } else if (DexNumeric.width(op) != 0 || DexEffects.of(op) == DexEffects.INVOKE_STATIC && !factory) {
             require(!DexWorkspace.anonymousCandidate(target, owner));
             var chain = DexConstructorArgument.read(code, ssa, workspace, owner, slots, at, end, receiver);
             var call = init(pc, chain.init(), end, receiver, target);
@@ -45,7 +46,16 @@ record DexAllocationArguments(DexCode code, short[] words, DexTypedSsa ssa, DexW
             int split = chain.callPc() < 0 ? -1 : chain.slot();
             plan = arguments(chain.init(), call, false, false, split);
             slots.invalidate(chain.slot());
-        } else if (op == 0x6e || op == 0x74 || DexInvokeDecoder.isSuper(op)
+        } else if (workspace.inCallback() && op == 0x54) {
+            require(!constructor && !DexWorkspace.anonymousCandidate(target, owner) && at == start);
+            var captured = new DexCapturedArguments(code, words, ssa, workspace, owner, slots, receiver);
+            int invoke = captured.read(at, end, constant, lines, line);
+            var call = init(pc, invoke, end, receiver, target);
+            require(!DexConstructorBridge.hasMarker(call.method().descriptor()));
+            plan = arguments(invoke, call, false, true, -1);
+            call.arguments().forEach(arg -> slots.invalidate(arg.slot()));
+        } else if (op == 0x1c || factory
+                || op == 0x6e || op == 0x74 || DexInvokeDecoder.isSuper(op)
                 || op == 0x52 || op == 0x54 || op == 0x62) {
             require(!workspace.inCallback() && !DexWorkspace.anonymousCandidate(target, owner));
             if (constructor) {

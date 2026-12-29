@@ -16,7 +16,7 @@ final class DexPreviewVerifier {
 
     // 地址集合必须与可执行指令一一对应, 排除操作数, 对齐填充和数组载荷.
     static void verify(DexMethodAnalysis analysis, DexFrontend.Preview preview) {
-        var nodes = analysis.publicationGraph().nodes();
+        var nodes = analysis.graph().nodes();
         var code = analysis.code;
         require(!Thread.currentThread().isInterrupted() && !nodes.isEmpty() && nodes.size() == preview.lines().size());
         require(preview.source().length() <= 1_048_576 && !preview.source().isBlank());

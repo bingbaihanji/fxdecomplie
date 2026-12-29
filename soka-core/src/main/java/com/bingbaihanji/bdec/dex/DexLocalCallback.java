@@ -103,7 +103,7 @@ final class DexLocalCallback {
     private static void verifyCalls(DexWorkspace workspace, DexDefinitionIndex definitions, String owner, DexCode body) {
         var hierarchy = new DexHierarchy(workspace::node);
         short[] words = body.units();
-        for (var node : DexExceptionGraph.readForPreview(body).nodes()) {
+        for (var node : DexExceptionGraph.read(body).nodes()) {
             int op = words[node.pc()] & 255;
             if (DexInvokeDecoder.typedWidth(op) == 0) {
                 continue;

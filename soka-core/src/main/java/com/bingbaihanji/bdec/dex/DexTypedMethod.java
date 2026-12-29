@@ -258,7 +258,7 @@ final class DexTypedMethod {
             return;
         }
         String element = op.component(type);
-        String access = target + "[" + slots.read(op.index(), "I") + "]";
+        String access = target + "[" + DexNumeric.arrayIndex(slots, op.index()) + "]";
         if (op.store()) {
             statement(access + " = " + workspace.argument(slots, op.value(), element));
         } else {
@@ -468,12 +468,21 @@ final class DexTypedMethod {
             var inner = workspace.innerMember(target);
             if (inner.isPresent()) {
                 // 不能将同型参数或已覆盖的输入槽误写成隐式外围 this.
-                require(plan.bridge() && args.size() == 1 && args.getFirst().equals("this"));
+                require(!args.isEmpty() && args.getFirst().equals("this"));
                 var outer = call.arguments().getFirst();
                 int self = code.registers() - code.inputs();
                 require(outer.type().equals("L" + owner + ";")
                         && ssa.joins().origins(invoke, outer.slot()).equals(Set.of(-1 - self)));
-                bind(pc, slot, descriptor, "new " + inner.get().simpleName() + "()");
+                if (plan.bridge()) {
+                    require(args.size() == 1);
+                } else {
+                    // 只隐藏首个外围实例, 同槽传入的显式参数仍保留原型所需的转换.
+                    require(invoke == pc + 2 && !workspace.inCallback() && code.signature().isEmpty());
+                    DexConstructorPairs.checkPadding(words, invoke);
+                    workspace.verifyMemberConstructor(method, owner);
+                }
+                String explicit = String.join(", ", args.subList(1, args.size()));
+                bind(pc, slot, descriptor, "new " + inner.get().simpleName() + "(" + explicit + ")");
             } else {
                 if (!plan.bridge()) {
                     workspace.verifyConstructor(method, owner);

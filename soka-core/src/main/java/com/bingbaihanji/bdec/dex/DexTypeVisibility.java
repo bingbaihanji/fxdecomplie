@@ -76,10 +76,9 @@ final class DexTypeVisibility {
         return localMemberName(owner, owner, true, capturesOuter);
     }
 
-    // 只有直接外围类能隐式提供 this. 双向核对成员目录和外围注解, Thread 必须来自实际类路径.
-    void verifyMemberThread(String owner, String caller, DexMemberClass member) {
-        require(!caller.contains("$") && caller.equals(member.enclosing()) && Modifier.isPrivate(member.accessFlags())
-                && !Modifier.isStatic(member.accessFlags())
+    // 只有直接外围类能隐式提供 this. 双向核对成员目录和外围注解, 不从名称推断捕获关系.
+    void verifyMemberAllocation(String owner, String caller, DexMemberClass member) {
+        require(caller.equals(member.enclosing()) && !Modifier.isStatic(member.accessFlags())
                 && !libraries.contains(owner) && !libraries.contains(caller));
         var outer = definition(caller).orElseThrow(IllegalArgumentException::new);
         var inner = definition(owner).orElseThrow(IllegalArgumentException::new);
@@ -87,9 +86,19 @@ final class DexTypeVisibility {
         require(member.matches(owner, type.flags()) && outer.declaresMember(owner)
                 && outer.reader().classSignature(outer.entry()).isEmpty()
                 && inner.reader().classSignature(inner.entry()).isEmpty());
-        require("java/lang/Thread".equals(type.parent()) && type.interfaces().isEmpty()
-                && definition(type.parent()).isEmpty() && libraries.node(type.parent()).isPresent()
-                && !libraries.genericMethod(type.parent(), "<init>()V"));
+        require(type.interfaces().isEmpty());
+        if ("java/lang/Thread".equals(type.parent())) {
+            // 私有线程仍须由真实库声明和空标记桥共同证明.
+            require(!caller.contains("$") && Modifier.isPrivate(member.accessFlags())
+                    && definition(type.parent()).isEmpty() && libraries.node(type.parent()).isPresent()
+                    && !libraries.genericMethod(type.parent(), "<init>()V"));
+        } else {
+            require(!Modifier.isPrivate(member.accessFlags()) && type.parent() != null);
+            if (!"java/lang/Object".equals(type.parent())) {
+                var parent = definition(type.parent()).orElseThrow(IllegalArgumentException::new);
+                require(!libraries.contains(type.parent()) && parent.reader().classSignature(parent.entry()).isEmpty());
+            }
+        }
     }
 
     // 构造器只声明自身简单名. 私有成员只能在已核准的同一外围声明内引用.

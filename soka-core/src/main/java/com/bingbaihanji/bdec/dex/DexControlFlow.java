@@ -28,6 +28,7 @@ record DexControlFlow(DexCode code, DexTypedSsa ssa, DexTypedHeader header, DexT
 
     // 构造调用由发射器单独消费. 从正文入口起复用区域规则, 不能回退到普通方法入口.
     Preview constructor(DexTypedRegisters slots, int start, Preview prelude) {
+        require(ssa.dispatch() == null);
         if (!code.handlers().isEmpty()) {
             return new DexTypedTry(code, header.result(), method, prelude.source(), ssa)
                     .emitConstructor(slots, start, prelude);
@@ -41,6 +42,11 @@ record DexControlFlow(DexCode code, DexTypedSsa ssa, DexTypedHeader header, DexT
 
     // 初始化器由专门的赋值验证器把关, 不得绕过构造调用或进入普通方法的回退链.
     Preview emit(DexTypedRegisters slots, DexWorkspace workspace, DexDiagnostic.Progress progress) {
+        // 一个显式 case 也可能只有两个后继, 不能交给普通条件或循环结构化器.
+        if (ssa.dispatch() != null) {
+            progress.stage = Reason.BRANCH;
+            return new DexSwitchRegion(code, ssa, method, header).emit(slots);
+        }
         var shape = Shape.inspect(ssa.graph());
         if (!code.handlers().isEmpty()) {
             progress.stage = Reason.EXCEPTION_FLOW;

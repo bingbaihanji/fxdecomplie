@@ -142,13 +142,14 @@ final class DexNestAccessor {
         }
     }
 
-    // 带访问器的派生类只接受能由平台成员声明完整核验的直接契约. 别名冲突由接口合并阶段核对.
+    // 顶级派生类也可实现本地成员接口. 双向成员登记, 方法义务与别名冲突由接口合并阶段逐一核对.
     static boolean validHost(String parent, DexClassHeader header, List<String> contracts) {
         if (!header.signature().isEmpty()) {
             return false;
         }
         if (DexAndroidParent.supports(parent)) {
-            return contracts.stream().allMatch(c -> c.startsWith("android/") && c.contains("$"));
+            return contracts.stream().allMatch(c -> c.contains("$")
+                    && (header.member() == null || c.startsWith("android/")));
         }
         return contracts.isEmpty() && (parent.equals("java/lang/Object")
                 || header.member() != null && parent.equals(header.member().enclosing()));

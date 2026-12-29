@@ -58,14 +58,18 @@ final class DexClassParent {
             boolean enclosing = member != null && parent.equals(member.enclosing());
             if (enclosing) {
                 verifyEnclosing(owner, layout, base);
+            } else if (layout.header().capturesOuter()) {
+                verifyMemberBase(owner, workspace, layout, base);
             } else {
                 require((base.flags() & ~Modifier.PUBLIC) == 0 && base.contracts().isEmpty()
                         && (projection != null || DexClassHeader.EMPTY.equals(base.header())));
             }
             var bridges = DexCovariantBridge.verify(owner, workspace, layout);
             var inherited = verifyMembers(owner, layout, base, projection, bridges);
-            if (enclosing) {
+            if (enclosing || layout.header().capturesOuter()) {
                 require(bridges.isEmpty() && inherited.values().stream().noneMatch(m -> Modifier.isAbstract(m.flags())));
+            }
+            if (enclosing) {
                 if (DexIterableContract.matches(base)) {
                     DexIterableContract.verifyChild(parent, workspace, base, layout);
                 } else {
@@ -78,6 +82,27 @@ final class DexClassParent {
             return new Verified(inherited, projection, bridges);
         } catch (IndexOutOfBoundsException | BufferUnderflowException invalid) {
             throw new IllegalArgumentException(invalid);
+        }
+    }
+
+    // 具体非静态成员可以实现另一顶级抽象类的契约. 父类的合成访问器必须逐条核验, 不能视作实例实现.
+    private static void verifyMemberBase(String owner, DexWorkspace workspace, DexClassLayout layout,
+                                         DexClassLayout base) {
+        var member = layout.header().member();
+        require(member.matches(owner, layout.flags()) && !Modifier.isAbstract(layout.flags())
+                && workspace.definition(member.enclosing()).orElseThrow(IllegalArgumentException::new)
+                        .declaresMember(owner)
+                && layout.header().signature().isEmpty() && layout.contracts().isEmpty()
+                && base.flags() == (Modifier.PUBLIC | Modifier.ABSTRACT) && base.header().member() == null
+                && base.header().signature().isEmpty() && base.contracts().isEmpty());
+        for (var method : base.methods()) {
+            String name = method.key().substring(0, method.key().indexOf('('));
+            if (DexNestAccessor.matches(name)) {
+                var alias = workspace.accessorName(layout.parent(), name,
+                        method.proto().descriptorString(), method.flags());
+                require(layout.methods().stream().noneMatch(m -> m.key().startsWith(alias + "(")));
+                workspace.verifyAccessorDeclaration(layout.parent(), method, base.reader().apply(method));
+            }
         }
     }
 
@@ -131,7 +156,9 @@ final class DexClassParent {
             DexClassLayout base, DexClassProjection projection, Map<String, String> bridges) {
         var fields = new HashSet<String>();
         for (var field : base.fields()) {
-            require(field.sourceType().isEmpty());
+            // 私有静态字段不参与子类实例参数化, 仍然在下方检查同名冲突.
+            require(field.sourceType().isEmpty() || layout.header().capturesOuter()
+                    && Modifier.isPrivate(field.flags()) && Modifier.isStatic(field.flags()));
             fields.add(field.name());
         }
         for (var field : layout.fields()) {
@@ -140,6 +167,10 @@ final class DexClassParent {
         var inherited = new HashMap<String, DexClassLayout.Method>();
         var constructors = new HashSet<Integer>();
         for (var method : base.methods()) {
+            if (layout.header().capturesOuter()
+                    && DexNestAccessor.matches(method.key().substring(0, method.key().indexOf('(')))) {
+                continue;
+            }
             require((method.flags() & UNSUPPORTED) == 0);
             if (!method.annotations().signature().isEmpty()) {
                 require(projection != null && !method.key().startsWith("<") && !Modifier.isStatic(method.flags()));

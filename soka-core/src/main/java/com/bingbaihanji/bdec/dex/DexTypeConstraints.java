@@ -44,7 +44,7 @@ final class DexTypeConstraints {
                    List<Use> uses, Set<Integer> orderedSources, DexWorkspace workspace, String owner) {
         resolveArrays(words, arrays, joins, uses, workspace, owner);
         constrainBooleanChoices(graph, words, uses);
-        solve(uses, workspace, owner, words);
+        solve(uses, workspace, owner, words, arrays);
         // 先由实际布尔用途校验 0/1, 再补关系比较的整数约束. 普通布尔变量不参与转换.
         for (int source : orderedSources) {
             if (constants.contains(source) && "Z".equals(types.get(source))) {
@@ -190,8 +190,19 @@ final class DexTypeConstraints {
         return definitions.size() == 1 && "Z".equals(types.get(definitions.iterator().next()));
     }
 
+    // 用原始使用点核对索引槽, 不能将 move 的源槽或 new-array 的长度当作元素索引.
+    private static boolean booleanIndex(DexArrayOp array, Use root, String actual) {
+        if (array == null || array.array() < 0 || array.index() != root.slot()
+                || !"I".equals(root.type()) || !"Z".equals(actual)) {
+            return false;
+        }
+        // 同槽写入时只有 aput-boolean 的元素本身也允许布尔值, 不能放宽 int 数组的写入约束.
+        return !array.store() || array.value() != root.slot() || array.op() == 0x4e;
+    }
+
     // 各使用点分别穿透 move 链, 不让另一条路径的已访问标记截断 PHI. 所有遍历共享总预算.
-    private void solve(List<Use> uses, DexWorkspace workspace, String owner, short[] words) {
+    private void solve(List<Use> uses, DexWorkspace workspace, String owner, short[] words,
+                       Map<Integer, DexArrayOp> arrays) {
         int budget = 65_536;
         for (Use root : uses) {
             var pending = new ArrayDeque<Use>();
@@ -219,7 +230,8 @@ final class DexTypeConstraints {
                         String actual = types.get(source);
                         require(actual != null && (workspace.accepts(actual, use.type())
                                 || DexCallArguments.booleanByte(words[root.pc()] & 255, actual, use.type())
-                                || DexNumeric.acceptsConversion(words[root.pc()] & 255, actual, use.type())));
+                                || DexNumeric.acceptsConversion(words[root.pc()] & 255, actual, use.type())
+                                || booleanIndex(arrays.get(root.pc()), root, actual)));
                         if (actual.startsWith("L") || actual.startsWith("[")) {
                             references.add(actual);
                         }
