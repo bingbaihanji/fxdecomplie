@@ -68,8 +68,14 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
 
     // 字段仍只接受参数化类, 或已绑定的类变量及其一维数组.
     static String field(String signature, ClassDesc expected, DexClassVariables scope) {
-        var parser = new Parser(signature, owner -> -1, name -> {}, Context.FIELD);
-        if (expected == null || scope == null || !signature.startsWith("L")
+        return field(signature, expected, scope, owner -> -1);
+    }
+
+    // 只有字段实参可查询本地声明, 不改变字段最外层允许的类型.
+    static String field(String signature, ClassDesc expected, DexClassVariables scope,
+                        ToIntFunction<String> customArity) {
+        var parser = new Parser(signature, customArity, name -> {}, Context.FIELD);
+        if (expected == null || scope == null || customArity == null || !signature.startsWith("L")
                 && !signature.startsWith("T") && !signature.startsWith("[T")) {
             throw new IllegalArgumentException();
         }
@@ -389,7 +395,7 @@ record DexGenericSignature(String prefix, List<String> parameters, String result
         private Type classType(String owner, int depth) {
             String source = DexTypes.sourceName(owner);
             if (take('<')) {
-                int count = arity(owner);
+                int count = context == Context.FIELD && depth == 0 ? platformArity(owner) : arity(owner);
                 if (count == 0) {
                     throw new IllegalArgumentException();
                 }

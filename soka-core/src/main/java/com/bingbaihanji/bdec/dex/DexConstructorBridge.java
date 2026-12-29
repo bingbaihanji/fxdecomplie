@@ -49,13 +49,40 @@ final class DexConstructorBridge {
         require(init.accessFlags() == delegate.accessFlags() && init.inputs() == 2 && init.signature().isEmpty()
                 && init.handlers().isEmpty() && init.exceptions().isEmpty());
         workspace.verifyOuterCapture(owner, init, outer);
+        verifyThreadParent(workspace, owner, init);
+        require(DexFrontend.decodeMethod(init, owner, key, workspace).isPresent());
+    }
+
+    // 桥接调用和读取外围实例都要核准同一父调用, 捕获分析不能递归发射构造器.
+    static void verifyThreadParent(DexWorkspace workspace, String owner, DexCode init) {
+        require(init.units().length >= 6 && init.inputs() == 2);
         // 必须调用 Thread 的无参构造器, 后续字段初始化仍保留在私有构造器内.
         var words = init.units();
         require((words[2] & 255) == 0x70 || (words[2] & 255) == 0x76);
         var parent = DexTypedCall.read(init, words, 2);
         require(parent.method().equals(new DexCode.Method("java/lang/Thread", "<init>", "()V", -1))
                 && parent.receiver() == init.registers() - init.inputs());
-        require(DexFrontend.decodeMethod(init, owner, key, workspace).isPresent());
+        DexConstructorPairs.checkPadding(words, 2);
+        workspace.verifySuperConstructor(parent.method(), owner, init, 2);
+    }
+
+    // 即使没有调用点, 桥也必须精确委托本类真实的私有构造器.
+    static void verifyDeclaration(String owner, DexWorkspace workspace, DexClassLayout layout,
+                                  DexClassLayout.Method bridge) {
+        var member = layout.header().member();
+        require(member != null && !Modifier.isInterface(layout.flags())
+                && bridge.flags() == (DexMemberFlags.ACC_CONSTRUCTOR | AccessFlags.ACC_SYNTHETIC)
+                && bridge.annotations().equals(DexAnnotationReader.Annotations.EMPTY));
+        if (layout.header().capturesOuter()) {
+            // 父链验证已逐条核对唯一线程桥及其外围捕获.
+            require(layout.parent().equals("java/lang/Thread"));
+            return;
+        }
+        var definition = workspace.definition(owner).orElseThrow(IllegalArgumentException::new);
+        var target = new DexCode.Method(owner, "<init>", bridge.proto().descriptorString(), -1);
+        var delegate = workspace.bridgeDelegate(definition, target);
+        require(layout.methods().stream().anyMatch(m -> m.key().equals("<init>" + delegate.descriptor())
+                && m.flags() == delegate.accessFlags() && m.annotations().signature().isEmpty()));
     }
 
     // 直接调用与区间调用都要逐字校验, 不能只按参数个数推测委托.

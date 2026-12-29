@@ -29,8 +29,13 @@ record DexClassHeader(String signature, List<String> members, DexMemberClass mem
         boolean derived = !layout.parent().equals("java/lang/Object");
         var parent = derived ? DexClassParent.verify(owner, workspace, layout) : null;
         var edge = parent == null ? null : parent.projection();
+        Map<String, String> bridges = parent == null ? Map.of() : parent.bridges();
         if (!layout.contracts().isEmpty()) {
-            if (signature.isEmpty()) {
+            if (DexParcelableCreator.matches(layout.contracts(), this)) {
+                var creator = DexParcelableCreator.verify(workspace, owner, layout);
+                edge = new DexClassProjection(List.of(), creator.type());
+                bridges = creator.bridges();
+            } else if (signature.isEmpty()) {
                 DexClassContracts.verify(owner, workspace, layout, parent == null ? Map.of() : parent.inherited());
             } else {
                 edge = DexClassProjection.interfaces(owner, workspace, layout);
@@ -53,7 +58,7 @@ record DexClassHeader(String signature, List<String> members, DexMemberClass mem
         text.append(member == null ? owner.substring(split + 1) : member.simpleName());
         text.append(scope.prefix());
         if (derived) {
-            text.append(" extends ").append(edge == null ? DexTypes.sourceName(layout.parent()) : edge.source());
+            text.append(" extends ").append(edge == null ? workspace.type("L" + layout.parent() + ";", owner) : edge.source());
         }
         if (!layout.contracts().isEmpty()) {
             text.append(iface ? " extends " : " implements ");
@@ -61,7 +66,7 @@ record DexClassHeader(String signature, List<String> members, DexMemberClass mem
             text.append(edge == null ? String.join(", ", layout.contracts().stream()
                     .map(name -> workspace.type("L" + name + ";", owner)).toList()) : edge.source());
         }
-        return new Declaration(text.append(" {\n").toString(), scope, parent == null ? Map.of() : parent.bridges());
+        return new Declaration(text.append(" {\n").toString(), scope, bridges);
     }
 
     // 完整正文才包含静态访问, 字段和成员方法使用的全部限定名. 只作否决检查, 不猜测替代名称.

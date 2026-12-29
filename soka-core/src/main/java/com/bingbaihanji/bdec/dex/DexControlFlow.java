@@ -94,6 +94,10 @@ record DexControlFlow(DexCode code, DexTypedSsa ssa, DexTypedHeader header, DexT
         if (shape.lastBackTarget >= first.target()) {
             return regions().emitPrefix(slots, DexTryPrefix.analyze(code, ssa));
         }
+        if (DexRetryLoop.matches(code, ssa.graph(), shape.lastBackTarget)) {
+            var plan = DexRetryLoop.analyze(code, ssa.graph(), shape.lastBackTarget);
+            return regions().emitRetry(slots, plan);
+        }
         return regions().emitGuarded(slots, DexLoopCatch.analyze(code, ssa.graph()));
     }
 

@@ -173,8 +173,15 @@ final class DexCodeReader {
             return reader.annotationReader.classHeader(entry).members().contains(owner);
         }
 
+        // 无工作区的布局不能从单个文件推测跨 DEX 唯一性.
         DexClassLayout layout() {
-            return reader.layout(entry);
+            return reader.layout(entry, DexFieldSignature::parse);
+        }
+
+        // 只使用该声明所属工作区的元数和可见性证据.
+        DexClassLayout layout(DexWorkspace workspace, String owner) {
+            require(equals(workspace.definition(owner).orElseThrow(IllegalArgumentException::new)));
+            return reader.layout(entry, DexFieldSignature.forClass(workspace, owner));
         }
     }
 
@@ -346,7 +353,7 @@ final class DexCodeReader {
     }
 
     // 严格类模式: 依赖尚未完整表达的元数据时不构造残缺类壳. 只扫描一次声明表.
-    private DexClassLayout layout(int entry) {
+    private DexClassLayout layout(int entry, DexFieldSignature.Resolver resolver) {
         int flags = dex.getInt(entry + 4);
         require(DexMemberClass.validClassFlags(flags) || DexInterfaceDeclaration.annotation(flags));
         boolean iface = (flags & AccessFlags.ACC_INTERFACE) != 0;
@@ -367,7 +374,7 @@ final class DexCodeReader {
         require(statics <= 128 - instances && direct <= 128 - virtual);
         require(iface ? statics + instances == 0 && dex.getInt(entry + 28) == 0 : direct > 0);
         var annotations = annotationReader.declaredAnnotations(dex.getInt(entry + 20), direct + virtual, header);
-        var declared = fields(entry).read(cursor, statics, instances, true);
+        var declared = fields(entry).read(cursor, statics, instances, true, resolver);
         // 仅非静态成员允许隐藏一个合成外围字段. 随后每个构造器都必须证明它的真实保存指令.
         require(declared.byId().size() + (header.capturesOuter() ? 1 : 0) == statics + instances);
         var declarations = new HashMap<Integer, Integer>();
@@ -420,12 +427,16 @@ final class DexCodeReader {
                 DexClassLayout.Method.inheritedKey(key);
             }
             if (!accessor && DexCovariantBridge.bridge(access)) {
-                require(!iface && !parent.equals("java/lang/Object") && bridges.add(key));
+                require(!iface && (!parent.equals("java/lang/Object") || DexParcelableCreator.matches(contracts, header))
+                        && bridges.add(key));
             } else {
                 require(signatures.add(key));
             }
             var metadata = annotations.remove(index);
             require(metadata == null || !name.equals("<clinit>"));
+            if (metadata != null && metadata.bridgeParameter()) {
+                require(DexCovariantBridge.bridge(access) && DexParcelableCreator.matches(contracts, header));
+            }
             pending.add(new DexClassLayout.Method(name + descriptor, access, code,
                     MethodTypeDesc.ofDescriptor(descriptor), metadata == null ? Annotations.EMPTY : metadata));
         }
@@ -459,7 +470,7 @@ final class DexCodeReader {
         require(statics <= tables.fields.size() - instances && direct <= tables.methods.size() - virtual);
         require(2L * (statics + instances) + 3L * (direct + virtual) <= cursor.remaining());
         boolean isInterface = (dex.getInt(classEntry + 4) & AccessFlags.ACC_INTERFACE) != 0;
-        var declared = fields(classEntry).read(cursor, statics, instances, false).byId();
+        var declared = fields(classEntry).read(cursor, statics, instances, false, DexFieldSignature::parse).byId();
 
         // 两组方法各自从索引 0 开始累加差值, 不能沿用上一组的末尾索引.
         int index = 0;

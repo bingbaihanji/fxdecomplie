@@ -33,13 +33,14 @@ final class DexClassParent {
     static Verified verify(String owner, DexWorkspace workspace, DexClassLayout layout) {
         require(DexTypes.validOwner(owner) && workspace != null && layout != null);
         String parent = layout.parent();
-        require(DexTypes.validOwner(parent) && !parent.contains("$") && !parent.equals(owner)
+        require(DexTypes.validOwner(parent) && (!parent.contains("$") || parent.equals(DexSavedStateParent.BASE))
+                && !parent.equals(owner)
                 && !parent.equals("java/lang/Object") && !owner.equals("java/lang/Object")
                 && !Modifier.isInterface(layout.flags())
                 && !layout.contracts().contains(parent));
         try {
             workspace.verifyPackageRoot(parent, owner);
-            if (DexAndroidParent.supports(parent)) {
+            if (DexAndroidParent.supports(parent) || parent.equals("java/lang/Thread")) {
                 DexAndroidParent.verify(owner, workspace, layout);
                 verifyConstructors(owner, workspace, layout);
                 return new Verified(Map.of(), null, Map.of());
@@ -195,6 +196,15 @@ final class DexClassParent {
 
     // 逐个核对实际 super 调用, 不用某个可访问的无参构造器替代调用点证据.
     private static void verifyConstructors(String owner, DexWorkspace workspace, DexClassLayout layout) {
+        // 线程桥的专用校验同时证明唯一私有构造器, 外围捕获和 Thread 的无参父调用.
+        if (layout.parent().equals("java/lang/Thread")) {
+            var bridges = layout.methods().stream().filter(m -> DexConstructorBridge.hasMarker(m.key())).toList();
+            require(bridges.size() == 1);
+            var target = new DexCode.Method(owner, "<init>", bridges.getFirst().proto().descriptorString(), -1);
+            require(!workspace.libraryContains(DexConstructorBridge.marker(target)));
+            DexConstructorBridge.verifyThread(workspace, target, layout.header().member().enclosing());
+            return;
+        }
         boolean found = false;
         for (var method : layout.methods()) {
             if (!method.key().startsWith("<init>(")) {
@@ -203,8 +213,17 @@ final class DexClassParent {
             // 合成桥委托给本类真实构造器, 由整类组装逐条核验, 本身不能充当父构造调用证据.
             if (DexConstructorBridge.hasMarker(method.key())) {
                 var member = layout.header().member();
-                require(member != null && layout.parent().equals(member.enclosing())
-                        && Modifier.isStatic(member.accessFlags()));
+                require(member != null && Modifier.isStatic(member.accessFlags()));
+                if (layout.parent().equals(DexSavedStateParent.BASE)) {
+                    var target = new DexCode.Method(owner, "<init>", method.proto().descriptorString(), -1);
+                    require(method.proto().parameterCount() == 2
+                            && method.key().startsWith("<init>(Landroid/os/Parcel;")
+                            && member.matches(owner, layout.flags())
+                            && !workspace.libraryContains(DexConstructorBridge.marker(target)));
+                    DexConstructorBridge.verifyDeclaration(owner, workspace, layout, method);
+                } else {
+                    require(layout.parent().equals(member.enclosing()));
+                }
                 continue;
             }
             // 父类不会经过当前整类的发射循环, 必须另行证明接收者是 this, 参数字数和赋值顺序正确.

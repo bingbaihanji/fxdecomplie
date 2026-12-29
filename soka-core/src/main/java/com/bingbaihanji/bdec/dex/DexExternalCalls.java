@@ -151,6 +151,9 @@ final class DexExternalCalls {
         require(visibility.definition(caller).isPresent());
         var method = declared.superMethod(target, caller)
                 .orElseThrow(IllegalArgumentException::new);
+        if (DexSavedStateParent.BASE.equals(target.owner())) {
+            DexSavedStateParent.verifySdk(visibility.libraries, name -> visibility.definition(name).isPresent());
+        }
         String owner = method.owner();
         String key = method.name() + method.descriptor();
         var def = visibility.definition(owner);
@@ -159,7 +162,8 @@ final class DexExternalCalls {
             require(body.accessFlags() == method.accessFlags() && body.signature().isEmpty());
             return body.exceptions();
         }
-        require(visibility.libraries.contains(owner));
+        // super 的返回值可能内联为构造实参. 与本地声明一样, 不能让目标类型重新推断泛型并改变重载.
+        require(visibility.libraries.contains(owner) && !visibility.libraries.genericMethod(owner, key));
         return visibility.libraries.exceptions(owner, key);
     }
 
@@ -177,7 +181,8 @@ final class DexExternalCalls {
             require(target.descriptor().equals("()V"));
             return;
         }
-        require(!parent.contains("$"));
+        boolean savedState = parent.equals(DexSavedStateParent.BASE);
+        require(savedState || !parent.contains("$"));
         var type = visibility.declaredNode(parent).orElseThrow(IllegalArgumentException::new);
         require(!Modifier.isInterface(type.flags()) && !Modifier.isFinal(type.flags())
                 && DexHierarchy.visibleType(parent, caller, type.flags()));
@@ -185,6 +190,10 @@ final class DexExternalCalls {
                 && m.descriptor().equals(target.descriptor())).toList();
         require(matches.size() == 1);
         int flags = matches.getFirst().accessFlags();
+        if (savedState) {
+            DexSavedStateParent.verifySdk(visibility.libraries, name -> visibility.definition(name).isPresent());
+            DexSavedStateParent.verifyConstructor(target.descriptor(), flags);
+        }
         // 单方法验证没有调用方的层级信息, 只沿用公开无参构造器的受限入口.
         require(visibility.localTypes.linked || target.descriptor().equals("()V") && Modifier.isPublic(flags));
         require(DexConstructorPairs.validFlags(flags) && (flags & AccessFlags.ACC_SYNTHETIC) == 0

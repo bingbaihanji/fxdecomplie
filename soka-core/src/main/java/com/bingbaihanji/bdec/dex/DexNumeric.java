@@ -104,6 +104,17 @@ record DexNumeric(int dest, String result, int left, String input, int right, St
         };
     }
 
+    // 布尔值的零一编码只在显式 int-to-byte 指令上成立, 不参与普通数值提升.
+    static boolean acceptsConversion(int op, String actual, String expected) {
+        return (op == 0x8d && "Z".equals(actual) && "I".equals(expected))
+                || acceptsShortPromotion(op, actual, expected);
+    }
+
+    // 显式转换固定目标类型, 并且只读取一次原始布尔表达式.
+    static String booleanAsByte(String value) {
+        return "((byte) (" + value + " ? 1 : 0))";
+    }
+
     // 保留 SSA 入口名. 只允许整数运算的 int 输入提升, long 移位只有距离满足该条件.
     static boolean acceptsShortPromotion(int op, String actual, String expected) {
         if (!"I".equals(expected)) {
@@ -125,6 +136,9 @@ record DexNumeric(int dest, String result, int left, String input, int right, St
 
     // 从左到右读取旧定义, 不折叠同槽运算或改写浮点运算顺序.
     String expression(DexTypedRegisters slots) {
+        if (right == -1 && input.equals("I") && result.equals("B") && "Z".equals(slots.descriptor(left))) {
+            return booleanAsByte(slots.read(left, "Z"));
+        }
         String first = operand(slots, left, input);
         if (right == -1) {
             return operator.startsWith("(") ? operator + " " + first : operator + first;

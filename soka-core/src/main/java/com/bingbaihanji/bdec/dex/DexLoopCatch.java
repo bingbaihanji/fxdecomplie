@@ -119,7 +119,7 @@ record DexLoopCatch(DexNaturalLoops.Loop loop, int bodyEnd, int reset, List<Arm>
     }
 
     // 受检异常需要受保护的精确静态调用证据, 不能仅凭方法名放行.
-    private static void checkTypes(DexCode code, DexExceptionGraph graph) {
+    static void checkTypes(DexCode code, DexExceptionGraph graph) {
         var ordinary = new ArrayList<DexCode.Handler>();
         boolean interrupted = false;
         for (var handler : code.handlers()) {

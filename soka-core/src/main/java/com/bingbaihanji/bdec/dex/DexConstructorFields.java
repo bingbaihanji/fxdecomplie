@@ -12,9 +12,9 @@ record DexConstructorFields(int init, List<Read> fields, List<Integer> moves) {
     // 读出的临时值只能被当前构造调用消费一次.
     record Read(int pc, int slot, String type) {}
 
-    // 仅接受依次读取 this 的单槽数值字段, 以及随后为连续参数区准备的独立复制.
+    // 构造器内仅依次读取 this 的已初始化单槽字段, 以及随后为连续参数区准备的独立复制.
     static DexConstructorFields read(DexCode code, DexTypedSsa ssa, String owner, DexTypedRegisters slots,
-                                     int pc, int end, int receiver) {
+                                     int pc, int end, int receiver, Set<Integer> provenReads) {
         require(code.handlers().isEmpty());
         var words = code.units();
         var reads = new ArrayList<Read>();
@@ -22,13 +22,15 @@ record DexConstructorFields(int init, List<Read> fields, List<Integer> moves) {
         var occupied = new java.util.BitSet();
         occupied.set(receiver);
         slots.invalidate(receiver);
-        while (pc + 2 <= end && (words[pc] & 255) == 0x52) {
+        while (pc + 2 <= end && ((words[pc] & 255) == 0x52 || (words[pc] & 255) == 0x54)) {
             int word = Short.toUnsignedInt(words[pc]);
             int dest = word >>> 8 & 15;
             require(!occupied.get(dest) && slots.read(word >>> 12, "L" + owner + ";").equals("this"));
             var field = code.fields().get(Short.toUnsignedInt(words[pc + 1]));
+            // 使用已收敛的必写证明, 不能因为构造器正常返回时已写全就提前读取 final.
             require(field != null && !field.isStatic() && DexTypes.validName(field.name())
-                    && (field.descriptor().equals("I") || field.descriptor().equals("F")));
+                    && field.sourceType().isEmpty() && DexCaptureLayout.iget(field.descriptor()) == (word & 255)
+                    && (!field.isFinal() || provenReads.contains(pc)));
             slots.put(dest, field.descriptor(), "\n        this." + field.name());
             reads.add(new Read(pc, dest, field.descriptor()));
             occupied.set(dest);

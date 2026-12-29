@@ -23,7 +23,7 @@ record DexReferenceOp(int input, int output, String target, boolean test) {
     }
 
     // Java 不允许在互不相关的 final 类型间直接转换. 通过 Object 保留 DEX 的运行时检查位置.
-    String expression(DexTypedRegisters slots, DexWorkspace workspace, String inferred) {
+    String expression(DexTypedRegisters slots, DexWorkspace workspace, String owner, String inferred) {
         String actual = slots.descriptor(input);
         require(actual.startsWith("L") || actual.startsWith("["));
         String value = slots.read(input, actual);
@@ -34,7 +34,7 @@ record DexReferenceOp(int input, int output, String target, boolean test) {
         if (!actual.equals("Ljava/lang/Object;")) {
             value = "((java.lang.Object) " + value + ")";
         }
-        String type = workspace.type(target);
+        String type = workspace.type(target, owner);
         return test ? value + " instanceof " + type : "(" + type + ") " + value;
     }
 }

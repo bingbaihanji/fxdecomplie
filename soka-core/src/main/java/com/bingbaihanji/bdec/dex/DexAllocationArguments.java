@@ -11,7 +11,7 @@ import static com.bingbaihanji.bdec.dex.DexChecks.require;
 /** 在同一直线片段内规划构造实参, 共享当前寄存器和行表, 不发射前置语句. */
 record DexAllocationArguments(DexCode code, short[] words, DexTypedSsa ssa, DexWorkspace workspace,
                               String owner, DexTypedRegisters slots, Map<Integer, Integer> lines,
-                              Set<Integer> structural, int line) {
+                              Set<Integer> structural, int line, Set<Integer> provenReads) {
     /** 仅向发射器交付核准的构造调用和已脱离临时槽的源码实参. */
     record Plan(int invoke, DexTypedCall call, List<String> values, boolean bridge, boolean multiline) {
         // 只有有序表达式路径把换行放在每个子表达式之前, 其他路径保留原有空格.
@@ -45,20 +45,21 @@ record DexAllocationArguments(DexCode code, short[] words, DexTypedSsa ssa, DexW
             int split = chain.callPc() < 0 ? -1 : chain.slot();
             plan = arguments(chain.init(), call, false, false, split);
             slots.invalidate(chain.slot());
-        } else if (op == 0x6e || op == 0x74 || op == 0x52 || op == 0x62) {
-            require(!constructor && !workspace.inCallback() && !DexWorkspace.anonymousCandidate(target, owner));
-            if (op == 0x52 && code.handlers().isEmpty()) {
-                var reads = DexConstructorFields.read(code, ssa, owner, slots, at, end, receiver);
+        } else if (op == 0x6e || op == 0x74 || DexInvokeDecoder.isSuper(op)
+                || op == 0x52 || op == 0x54 || op == 0x62) {
+            require(!workspace.inCallback() && !DexWorkspace.anonymousCandidate(target, owner));
+            if (constructor) {
+                var reads = DexConstructorFields.read(code, ssa, owner, slots, at, end, receiver, provenReads);
                 var call = init(pc, reads.init(), end, receiver, target);
                 require(!DexConstructorBridge.hasMarker(call.method().descriptor()));
                 reads.locate(call, lines, structural, line);
-                plan = arguments(reads.init(), call, false, false, -1);
+                plan = arguments(reads.init(), call, false, true, -1);
                 reads.discard(slots);
             } else {
                 var expressions = new DexArgumentExpressions(code, words, ssa, workspace, owner, slots, receiver);
                 int invoke = expressions.read(pc, at, end, constant);
                 var call = init(pc, invoke, end, receiver, target);
-                plan = direct(invoke, call, true);
+                plan = direct(invoke, call, expressions.multiline());
                 require(!plan.bridge());
                 expressions.finish(invoke, call, lines, structural, line);
             }

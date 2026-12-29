@@ -20,13 +20,17 @@ final class DexImplicitParameters {
     }
 
     // 非静态成员构造器首参为外围实例. 枚举构造器有名称和序号, valueOf 有一个隐式名称.
-    static void verify(ByteBuffer dex, DexTables tables, ByteBuffer cursor, int id, DexMemberClass member, int size) {
+    static boolean verify(ByteBuffer dex, DexTables tables, ByteBuffer cursor, int id, DexMemberClass member, int size) {
         int method = tables.methods.at(id);
         boolean init = tables.stringMatches(dex.getInt(method + 4), "<init>");
         String descriptor = tables.referenceDescriptor(dex.getChar(method + 2));
         int count = MethodTypeDesc.ofDescriptor(descriptor).parameterCount();
         boolean enumeration = (member.accessFlags() & AccessFlags.ACC_ENUM) != 0;
-        if (enumeration) {
+        // 静态成员的单参数转发桥只记录匿名合成参数. 声明标志和实际转发体由类布局另行核准.
+        boolean bridge = !enumeration && !init && Modifier.isStatic(member.accessFlags());
+        if (bridge) {
+            require(size == 1 && count == 1);
+        } else if (enumeration) {
             if (init) {
                 // 用户形参由枚举声明层逐一对照字段和调用点. 此处只校验固定的隐式前缀.
                 require(descriptor.startsWith("(Ljava/lang/String;I") && descriptor.endsWith(")V"));
@@ -40,9 +44,11 @@ final class DexImplicitParameters {
         }
         require(uleb(cursor) == 2 && tables.stringMatches(uleb(cursor), "accessFlags"));
         require(cursor.get() == 0x1c && uleb(cursor) == count);
+        // 私有成员类的外围参数由编译器合成, 其他具名成员类的外围参数由语言规定.
+        int outer = Modifier.isPrivate(member.accessFlags()) ? AccessFlags.ACC_SYNTHETIC : MANDATED;
         for (int i = 0; i < count; i++) {
             var flag = DexEncodedValue.read(cursor, tables::stringLiteral, tables::typeText);
-            int expected = i == 0 ? MANDATED | Modifier.FINAL : 0;
+            int expected = bridge ? AccessFlags.ACC_SYNTHETIC : i == 0 ? outer | Modifier.FINAL : 0;
             if (enumeration) {
                 expected = !init ? MANDATED : i < 2 ? AccessFlags.ACC_SYNTHETIC : 0;
             }
@@ -52,5 +58,6 @@ final class DexImplicitParameters {
         for (int i = 0; i < count; i++) {
             require(cursor.get() == 0x1e);
         }
+        return bridge;
     }
 }

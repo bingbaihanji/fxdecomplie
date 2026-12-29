@@ -26,7 +26,11 @@ final class DexAnnotationReader {
     }
 
     /** 只解释可以完整还原到方法声明中的系统注解. */
-    record Annotations(List<String> exceptions, String signature) {
+    record Annotations(List<String> exceptions, String signature, boolean bridgeParameter) {
+        Annotations(List<String> exceptions, String signature) {
+            this(exceptions, signature, false);
+        }
+
         static final Annotations EMPTY = new Annotations(List.of(), "");
     }
 
@@ -291,6 +295,7 @@ final class DexAnnotationReader {
     // 只有严格类模式可验证并消除编译器声明的隐式形参, 不影响单方法宽松预览.
     private Annotations readAnnotations(int set, boolean strict, int method, DexMemberClass member) {
         boolean parameters = false;
+        boolean bridgeParameter = false;
         int size = dex.getInt(set);
         require(set % 4 == 0 && size >= 0 && size <= 256);
         tables.checkData(set + 4, size * 4);
@@ -309,7 +314,7 @@ final class DexAnnotationReader {
             }
             if (member != null && tables.typeMatches(type, "Ldalvik/annotation/MethodParameters;")) {
                 require(!parameters && visibility == 2);
-                DexImplicitParameters.verify(dex, tables, cursor, method, member, size);
+                bridgeParameter = DexImplicitParameters.verify(dex, tables, cursor, method, member, size);
                 parameters = true;
                 continue;
             }
@@ -320,7 +325,7 @@ final class DexAnnotationReader {
             require(names.isEmpty() && visibility == 2);
             names.addAll(annotationTypes(cursor));
         }
-        return new Annotations(List.copyOf(names), signature);
+        return new Annotations(List.copyOf(names), signature, bridgeParameter);
     }
 
     // Throws 和 MemberClasses 都是非空且元素唯一的类型数组.

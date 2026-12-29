@@ -85,11 +85,17 @@ final class DexBranchTree {
                     pc = start;
                     continue;
                 }
-                line(depth, "if (" + DexPureChoice.predicate(slots, test, true) + ") {");
-                if (tail != null && target == tail.target()) {
-                    // 跳转臂直接到达外层尾部. 先保存该边的证据, 再解释可能改写槽的顺序臂.
+                // 落空臂若仅有一条直达共享尾部的 goto, 反转守卫而不是生成空 if 和 else.
+                boolean skip = tail != null && target < tail.target() && fall + nodes.get(fall).width() == target
+                        && jumpsTo(fall, tail.target());
+                line(depth, "if (" + DexPureChoice.predicate(slots, test, !skip) + ") {");
+                if (tail != null && (skip || target == tail.target())) {
+                    // 到达尾部的边必须在继续解释另一臂之前保存寄存器状态.
                     tail.inputs().retain(slots);
-                    path(fall, slots, depth + 1, tail);
+                    if (skip) {
+                        tail.jumps().add(fall);
+                    }
+                    path(skip ? target : fall, slots, depth + 1, tail);
                     line(depth, "}");
                     return;
                 }
@@ -129,10 +135,14 @@ final class DexBranchTree {
 
     // 顺序臂只有一条跳往末尾的 goto 时, 将跳转臂作为守卫正文, 不复制共享的无值返回.
     private boolean skipsToExit(int fall, int target) {
-        int op = words[fall] & 255;
         int exit = words.length - 1;
-        return op >= 0x28 && op <= 0x2a && nodes.get(fall).next().getFirst() == exit
-                && target < exit && words[exit] == 0x0e && lastPredecessor.get(exit) > fall;
+        return jumpsTo(fall, exit) && target < exit && words[exit] == 0x0e && lastPredecessor.get(exit) > fall;
+    }
+
+    // 只有真实的无条件跳转才能省略为空臂, 不把单后继的调用或写入当作跳板.
+    private boolean jumpsTo(int pc, int target) {
+        int op = words[pc] & 255;
+        return op >= 0x28 && op <= 0x2a && nodes.get(pc).next().getFirst() == target;
     }
 
     // 从未执行正文的路径保留入口定义, 在公共尾部再合并其他路径的寄存器状态.

@@ -49,7 +49,9 @@ final class DexArgumentExpressions {
 
     // 不跨越保护区边界, 不接受异常出口可见的中间值. 限制单次折叠规模以约束嵌套字符串的开销.
     int read(int start, int pc, int end, IntUnaryOperator constant) {
-        if (pc < end && (words[pc] & 255) == 0x62) {
+        if (pc < end && DexInvokeDecoder.isSuper(words[pc] & 255)) {
+            pc = superResult(pc, end);
+        } else if (pc < end && (words[pc] & 255) == 0x62) {
             pc = references(pc, end);
         }
         while (pc < end) {
@@ -70,18 +72,16 @@ final class DexArgumentExpressions {
                 require(pc + 4 <= end && (words[pc + 3] & 255) == 0x0a);
                 invoke(pc, op, Short.toUnsignedInt(words[pc + 3]) >>> 8);
                 pc += 4;
-            } else if (op == 0x52) {
+            } else if (op == 0x52 || op == 0x54) {
+                require(pc + 2 <= end);
                 field(pc, word);
                 pc += 2;
             } else if (op >= 0x12 && op <= 0x15) {
                 writable(op == 0x12 ? word >>> 8 & 15 : word >>> 8);
                 folded.add(pc);
                 pc += constant.applyAsInt(pc);
-            } else if (op == 0x02) {
-                writable(word >>> 8);
-                require(!pending.containsKey(Short.toUnsignedInt(words[pc + 1])));
-                folded.add(pc);
-                pc += slots.move(words, pc);
+            } else if (op == 1 || op == 2 || op == 7) {
+                pc += move(pc, word, end);
             } else {
                 require(op == 0xa8 || op == 0xc8);
                 var math = DexNumeric.read(words, pc, code.registers());
@@ -110,18 +110,69 @@ final class DexArgumentExpressions {
         }
     }
 
+    // 未消费的结果和未初始化的分配槽都不能被覆盖.
     private void writable(int slot) {
         require(slot != receiver && !pending.containsKey(slot));
     }
 
+    // D8 为 range 调用将单槽值搬到高寄存器. 延迟表达式只能转移, 不得保留可再次读取的副本.
+    private int move(int pc, int word, int end) {
+        boolean extended = (word & 255) == 2;
+        int width = extended ? 2 : 1;
+        require(pc + width <= end);
+        int dest = extended ? word >>> 8 : word >>> 8 & 15;
+        int source = extended ? Short.toUnsignedInt(words[pc + 1]) : word >>> 12;
+        writable(dest);
+        var trace = pending.remove(source);
+        if (trace != null) {
+            require(extended && !ssa.liveness().isLive(pc + width, source));
+        }
+        slots.move(words, pc);
+        if (trace != null) {
+            slots.invalidate(source);
+            pending.put(dest, trace);
+        }
+        folded.add(pc);
+        return width;
+    }
+
+    // 只接受经过父类分派核验的无参引用调用. 结果必须紧邻并直接用于本次构造.
+    private int superResult(int pc, int end) {
+        require(pc + 7 <= end && (words[pc + 3] & 255) == 0x0c);
+        int next = words[pc + 4] & 255;
+        require(next == 0x70 || next == 0x76);
+        DexConstructorPairs.checkPadding(words, pc);
+        var call = ssa.call(pc);
+        require(call.arguments().isEmpty() && DexTypedRegisters.kind(call.result()) == 2
+                && ssa.sourceType(pc) == null && slots.read(call.receiver(), "L" + owner + ";").equals("this"));
+        workspace.verifySuperCall(call.method(), owner);
+        int dest = Short.toUnsignedInt(words[pc + 3]) >>> 8;
+        record(pc, dest, call.result(), "super." + call.method().name() + "()", new Trace(), 0);
+        return pc + 4;
+    }
+
+    // 链式读取先求接收者. 已内联的每个接收者独占源码行, 同槽写回先消费旧版本.
+    private String target(int slot, String descriptor, Trace trace) {
+        require(slots.generic(slot).isEmpty());
+        String value = slots.read(slot, descriptor);
+        if (!pending.containsKey(slot)) {
+            return value + ".";
+        }
+        consume(trace, slot);
+        return value + "\n        .";
+    }
+
+    // 源码中方法名位于接收者之后和实参之前, 实际调用却在所有实参求值之后.
     private void invoke(int pc, int op, int dest) {
+        DexConstructorPairs.checkPadding(words, pc);
         var call = ssa.call(pc);
         var method = call.method();
         require(DexInvokeDecoder.validTarget(method, owner, false, false) && ssa.sourceType(pc) == null
-                && slots.generic(call.receiver()).isEmpty());
+                && (call.result().equals("I") || call.result().equals("F")));
         workspace.verifyCall(method, owner, op, code, pc);
-        String target = slots.read(call.receiver(), call.receiverType());
         var trace = new Trace();
+        String target = target(call.receiver(), call.receiverType(), trace);
+        int row = trace.rows.size();
         var args = new ArrayList<String>();
         for (var arg : call.arguments()) {
             require(arg.type().equals("I") || arg.type().equals("F"));
@@ -129,9 +180,10 @@ final class DexArgumentExpressions {
             args.add(argument.replace("\n", "\n    "));
             consume(trace, arg.slot());
         }
-        bind(pc, dest, call.result(), target + "." + method.name() + "(" + String.join(", ", args) + ")", trace);
+        record(pc, dest, call.result(), target + method.name() + "(" + String.join(", ", args) + ")", trace, row);
     }
 
+    // 字段引用按真实声明核验, 不能用对象读取指令读取整数或用擦除值替代泛型.
     private void field(int pc, int word) {
         int index = Short.toUnsignedInt(words[pc + 1]);
         var field = code.fields().get(index);
@@ -141,9 +193,11 @@ final class DexArgumentExpressions {
             field = workspace.field(ref, owner);
             declaring = ref.owner();
         }
-        require(!field.isStatic() && DexTypes.validName(field.name()));
-        String target = slots.read(word >>> 12, "L" + declaring + ";");
-        bind(pc, word >>> 8 & 15, field.descriptor(), target + "." + field.name(), new Trace());
+        require(!field.isStatic() && DexTypes.validName(field.name()) && field.sourceType().isEmpty()
+                && DexCaptureLayout.iget(field.descriptor()) == (word & 255));
+        var trace = new Trace();
+        String target = target(word >>> 12, "L" + declaring + ";", trace);
+        record(pc, word >>> 8 & 15, field.descriptor(), target + field.name(), trace, trace.rows.size());
     }
 
     // 只允许一条静态引用和可选的消息字面量, 不与数值链或工厂调用混合.
@@ -165,21 +219,22 @@ final class DexArgumentExpressions {
     // 静态引用读取可能触发类初始化. 与字符串一起按真实先后顺序各消费一次.
     private void reference(int pc, int dest, String type, String expression) {
         require(type.startsWith("L"));
-        record(pc, dest, type, expression, new Trace());
+        record(pc, dest, type, expression, new Trace(), 0);
     }
 
-    private void bind(int pc, int dest, String type, String expression, Trace trace) {
-        require(type.equals("I") || type.equals("F"));
-        record(pc, dest, type, expression, trace);
-    }
-
-    private void record(int pc, int dest, String type, String expression, Trace trace) {
+    // 每个可观察动作在求值序列和源码行序列中各出现一次.
+    private void record(int pc, int dest, String type, String expression, Trace trace, int row) {
         writable(dest);
         trace.order.add(pc);
-        trace.rows.addFirst(pc);
+        trace.rows.add(row, pc);
         pending.put(dest, trace);
         effects.add(pc);
-        slots.put(dest, type, "\n        " + expression);
+        slots.put(dest, type, row == 0 ? "\n        " + expression : expression);
+    }
+
+    // 无保护区的纯数值字段沿用原有逗号间距, 复合表达式在换行前不额外补空格.
+    boolean multiline() {
+        return !code.handlers().isEmpty() || effects.stream().anyMatch(pc -> (words[pc] & 255) != 0x52);
     }
 
     // 先保留末端表达式供构造器输出. 全部参数生成后才撤销临时槽.
@@ -199,7 +254,8 @@ final class DexArgumentExpressions {
         }
         for (int pc : result.rows) {
             lines.put(pc, ++line);
-            if ((words[pc] & 255) == 0x6e || (words[pc] & 255) == 0x74) {
+            int op = words[pc] & 255;
+            if (op == 0x6e || op == 0x74 || DexInvokeDecoder.isSuper(op)) {
                 lines.put(pc + 3, line);
             }
         }

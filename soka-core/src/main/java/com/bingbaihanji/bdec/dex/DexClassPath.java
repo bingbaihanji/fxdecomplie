@@ -127,6 +127,13 @@ public final class DexClassPath {
         return inner != null && inner.flags == (ACC_PUBLIC | ACC_STATIC | ACC_INTERFACE | ACC_ABSTRACT);
     }
 
+    // 静态父类不允许隐含外围实例. 两端必须记录同一条公开静态成员声明.
+    boolean publicStaticMemberClass(String owner) {
+        var declaration = lookup(owner);
+        var inner = declaration == null ? null : declaration.members.get(owner);
+        return inner != null && inner.flags == (ACC_PUBLIC | ACC_STATIC) && sourceName(owner).isPresent();
+    }
+
     // 沿公开成员链逐级核对 InnerClasses, 不对二进制名做全局替换.
     Optional<String> sourceName(String owner) {
         return sourceName(owner, (outer, name) -> true);

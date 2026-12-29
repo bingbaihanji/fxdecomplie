@@ -23,7 +23,7 @@ final class DexClassAnalysis {
     DexClassAnalysis(DexWorkspace workspace, String owner) {
         this.workspace = workspace;
         this.owner = owner;
-        layout = workspace.definition(owner).orElseThrow(IllegalArgumentException::new).layout();
+        layout = workspace.definition(owner).orElseThrow(IllegalArgumentException::new).layout(workspace, owner);
         declarations.addAll(layout.methods());
     }
 

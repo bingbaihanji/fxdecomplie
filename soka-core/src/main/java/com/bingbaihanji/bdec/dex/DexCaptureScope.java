@@ -97,7 +97,8 @@ final class DexCaptureScope {
         require(workspace.definition(outer).isPresent());
         var parent = workspace.node(outer).orElseThrow(IllegalArgumentException::new);
         require(DexMemberClass.validClassFlags(parent.flags()) && !workspace.libraryContains(outer));
-        var constructors = workspace.node(owner).orElseThrow(IllegalArgumentException::new).methods().stream()
+        var type = workspace.node(owner).orElseThrow(IllegalArgumentException::new);
+        var constructors = type.methods().stream()
                 .filter(m -> m.name().equals("<init>")).toList();
         var original = constructors.stream().filter(m -> !DexConstructorBridge.hasMarker(m.descriptor())).toList();
         require(original.size() == 1 && original.getFirst().descriptor().startsWith("(" + ref.descriptor()));
@@ -113,7 +114,14 @@ final class DexCaptureScope {
         require(ref.equals(captureField(owner, init, ref.descriptor())));
         boolean namedMember = def.memberClass(owner).filter(m -> !Modifier.isStatic(m.accessFlags())
                 && m.enclosing().equals(outer)).isPresent();
-        DexNestAccessor.verifyCapture(init, constructor.descriptor(), namedMember);
+        if (namedMember && "java/lang/Thread".equals(type.parent())) {
+            require(constructor.descriptor().equals("(" + ref.descriptor() + ")V"));
+            workspace.allocationType(owner, outer);
+            DexConstructorBridge.verifyThreadParent(workspace, owner, init);
+            DexNestAccessor.verifyCapture(init, constructor.descriptor(), true, type.parent());
+        } else {
+            DexNestAccessor.verifyCapture(init, constructor.descriptor(), namedMember);
+        }
         def.enclosingMethod(owner).ifPresent(method -> {
             DexNestAccessor.verifyEnclosingMethod(parent, method);
             var creation = workspace.definition(outer).orElseThrow(IllegalArgumentException::new)

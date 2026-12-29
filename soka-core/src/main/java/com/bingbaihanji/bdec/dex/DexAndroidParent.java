@@ -6,6 +6,7 @@ import java.lang.constant.MethodTypeDesc;
 import java.lang.reflect.Modifier;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -28,10 +29,19 @@ final class DexAndroidParent {
 
     // 普通具体子类不得隐藏字段或遗漏抽象义务. 直接新增的接口另由契约校验器核验.
     static void verify(String owner, DexWorkspace workspace, DexClassLayout layout) {
-        require(layout.header().signature().isEmpty() && !layout.header().capturesOuter()
+        boolean thread = layout.parent().equals("java/lang/Thread");
+        require(layout.header().signature().isEmpty() && layout.header().capturesOuter() == thread
                 && !Modifier.isAbstract(layout.flags()) && !workspace.libraryContains(owner));
         var graph = new DexHierarchy(workspace::node).ancestry(layout.parent());
         require(!graph.containsKey(owner) && graph.containsKey("java/lang/Object"));
+        if (thread) {
+            verifyThread(owner, workspace, layout, graph);
+        }
+        boolean savedState = layout.parent().equals(DexSavedStateParent.BASE);
+        if (savedState) {
+            DexSavedStateParent.verifySdk(workspace.libraries(), name -> workspace.definition(name).isPresent());
+        }
+        boolean creator = savedState && DexSavedStateParent.hasCreator(owner, workspace, layout);
         // 抽象直接父类仅接受可逐项读取声明和方法注解的本地依赖.
         require(!Modifier.isAbstract(graph.get(layout.parent()).flags())
                 || workspace.definition(layout.parent()).isPresent());
@@ -40,8 +50,15 @@ final class DexAndroidParent {
         for (var method : layout.methods()) {
             String key = method.key();
             if (key.startsWith("<")) {
-                require(key.startsWith("<init>(") && (method.flags() & SPECIAL) == 0
-                        && method.annotations().equals(DexAnnotationReader.Annotations.EMPTY));
+                require(method.annotations().equals(DexAnnotationReader.Annotations.EMPTY));
+                if (creator && key.equals("<clinit>()V")) {
+                    require(method.flags() == (DexMemberFlags.ACC_CONSTRUCTOR | Modifier.STATIC));
+                    continue;
+                }
+                boolean bridge = (thread || savedState) && DexConstructorBridge.hasMarker(key);
+                require(key.startsWith("<init>("));
+                require(bridge ? method.flags() == (DexMemberFlags.ACC_CONSTRUCTOR | AccessFlags.ACC_SYNTHETIC)
+                        : (method.flags() & SPECIAL) == 0);
                 continue;
             }
             String name = key.substring(0, key.indexOf('('));
@@ -69,21 +86,39 @@ final class DexAndroidParent {
             if (name.equals(DexComparableParent.CONTRACT)) {
                 continue;
             }
-            verifyNode(workspace, name, node);
+            verifyNode(workspace, name, node, thread);
             // 逐层检查同名声明, 近处的私有字段不能替更远的可见字段消除冲突.
             for (var field : node.fields()) {
-                if (fields.contains(field.name())) {
+                if (fields.contains(field.name()) && !(creator && DexSavedStateParent.hidesCreator(field))) {
                     require(!Modifier.isInterface(node.flags()) && privateField(field.flags()));
                 }
             }
             if (!Modifier.isInterface(node.flags())) {
-                require(!name.contains("$"));
+                require(!name.contains("$") || savedState && name.equals(layout.parent()));
             }
             verifyMethods(workspace, node, declared, arities, obligations);
         }
         // 已对照所有同原型父声明核对可见性和返回值, 由具体子类直接兑现的义务不再向上查找.
         declared.values().forEach(method -> obligations.remove(method.key()));
         verifyImplementations(graph, layout.parent(), obligations);
+    }
+
+    // 复用创建点的私有成员和双向外围声明证明, 不因没有调用点而省略校验.
+    private static void verifyThread(String owner, DexWorkspace workspace, DexClassLayout layout,
+                                     Map<String, DexHierarchy.Node> graph) {
+        var member = layout.header().member();
+        require(layout.contracts().isEmpty() && member.matches(owner, layout.flags())
+                && workspace.innerMember(owner).filter(member::equals).isPresent());
+        workspace.allocationType(owner, member.enclosing());
+        // 只核准实际库中的 Thread -> Object + Runnable, 不向其他 Android 父链开放 java.lang 类型.
+        var thread = graph.get(layout.parent());
+        require("java/lang/Object".equals(thread.parent()) && thread.interfaces().equals(List.of("java/lang/Runnable"))
+                && graph.get("java/lang/Object").interfaces().isEmpty());
+        var runnable = graph.get("java/lang/Runnable");
+        require("java/lang/Object".equals(runnable.parent()) && runnable.interfaces().isEmpty());
+        var contract = new DexCode.Method("java/lang/Runnable", "run", "()V", Modifier.PUBLIC | Modifier.ABSTRACT);
+        require(runnable.methods().contains(contract)
+                && thread.methods().contains(new DexCode.Method(layout.parent(), "run", "()V", Modifier.PUBLIC)));
     }
 
     // 只有合法的普通私有字段不参与继承. 实际指令仍按符号所有者解析, 不授予父字段访问权.
@@ -94,7 +129,7 @@ final class DexAndroidParent {
     }
 
     // 既不能以 APK 覆盖启动类路径, 也不能让回退的内置父边充当库声明.
-    private static void verifyNode(DexWorkspace workspace, String name, DexHierarchy.Node node) {
+    private static void verifyNode(DexWorkspace workspace, String name, DexHierarchy.Node node, boolean thread) {
         int flags = node.flags();
         require((flags & ~(Modifier.ABSTRACT | Modifier.INTERFACE | AccessFlags.ACC_SUPER)) == Modifier.PUBLIC
                 && (!Modifier.isInterface(flags) || Modifier.isAbstract(flags))
@@ -105,7 +140,9 @@ final class DexAndroidParent {
             require(!workspace.libraryContains(name) && (def.reader().classSignature(def.entry()).isEmpty()
                     || node.interfaces().contains(DexComparableParent.CONTRACT)));
         } else {
-            require((name.startsWith("android/") || name.equals("java/lang/Object")) && local.isEmpty()
+            boolean platform = thread ? name.equals("java/lang/Thread") || name.equals("java/lang/Runnable")
+                    : name.startsWith("android/");
+            require((platform || name.equals("java/lang/Object")) && local.isEmpty()
                     && workspace.libraries().plainType(name));
         }
     }

@@ -40,9 +40,9 @@ final class DexTypeConstraints {
     }
 
     // 数组和布尔比较补充的使用点也参与后续活跃分析, 不能提前复制使用点列表.
-    Result resolve(DexExceptionGraph graph, short[] words, Map<Integer, DexArrayOp> arrays, List<Use> uses,
-                   Set<Integer> orderedSources, DexWorkspace workspace, String owner) {
-        resolveArrays(words, arrays, uses, workspace, owner);
+    Result resolve(DexExceptionGraph graph, short[] words, Map<Integer, DexArrayOp> arrays, DexJoinSources joins,
+                   List<Use> uses, Set<Integer> orderedSources, DexWorkspace workspace, String owner) {
+        resolveArrays(words, arrays, joins, uses, workspace, owner);
         constrainBooleanChoices(graph, words, uses);
         solve(uses, workspace, owner, words);
         // 先由实际布尔用途校验 0/1, 再补关系比较的整数约束. 普通布尔变量不参与转换.
@@ -77,9 +77,8 @@ final class DexTypeConstraints {
     }
 
     // 读取和写入都使用执行前的数组定义. 没有唯一分量类型时不猜测 aget 是 int 还是 float.
-    private void resolveArrays(short[] words, Map<Integer, DexArrayOp> arrays, List<Use> uses,
-                               DexWorkspace workspace, String owner) {
-        int budget = 65536;
+    private void resolveArrays(short[] words, Map<Integer, DexArrayOp> arrays, DexJoinSources joins,
+                               List<Use> uses, DexWorkspace workspace, String owner) {
         for (var entry : arrays.entrySet()) {
             int pc = entry.getKey();
             var op = entry.getValue();
@@ -89,22 +88,15 @@ final class DexTypeConstraints {
                 }
                 continue;
             }
-            var pending = new ArrayDeque<>(reaching.sources(pc, op.array()));
-            var seen = new HashSet<Integer>();
             var descriptors = new HashSet<String>();
-            while (!pending.isEmpty()) {
-                require(--budget >= 0);
-                int definition = pending.removeFirst();
-                if (!seen.add(definition)) {
+            for (int definition : joins.referenceOrigins(pc, op.array())) {
+                // 常量不是数组锚点. 下方的 Use 仍覆盖全部来源, 由 solve 校验复制类别, 宽度和零位模式.
+                if (constants.contains(definition)) {
                     continue;
                 }
-                if (moves.containsKey(definition)) {
-                    pending.addAll(reaching.sources(definition, moves.get(definition)));
-                } else {
-                    String actual = types.get(definition);
-                    require(actual != null && actual.startsWith("["));
-                    descriptors.add(actual);
-                }
+                String actual = types.get(definition);
+                require(actual != null && actual.startsWith("["));
+                descriptors.add(actual);
             }
             require(!descriptors.isEmpty());
             String descriptor;
@@ -135,6 +127,9 @@ final class DexTypeConstraints {
             require(!reference || bits == 0);
             require(!expected.equals("Z") || bits == 0 || bits == 1);
             require(!expected.equals("C") || bits >= 0);
+        } else if (reference) {
+            // 宽常量已由槽宽排除. const 的高低两半和 const/high16 的有效位都必须为零.
+            require(words[source + 1] == 0 && ((words[source] & 255) != 0x14 || words[source + 2] == 0));
         } else if (expected.equals("Z")) {
             require(booleanBit(words, source));
         }
@@ -223,7 +218,8 @@ final class DexTypeConstraints {
                     } else {
                         String actual = types.get(source);
                         require(actual != null && (workspace.accepts(actual, use.type())
-                                || DexNumeric.acceptsShortPromotion(words[root.pc()] & 255, actual, use.type())));
+                                || DexCallArguments.booleanByte(words[root.pc()] & 255, actual, use.type())
+                                || DexNumeric.acceptsConversion(words[root.pc()] & 255, actual, use.type())));
                         if (actual.startsWith("L") || actual.startsWith("[")) {
                             references.add(actual);
                         }

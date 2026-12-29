@@ -27,7 +27,7 @@ final class DexLoopRegions {
     private final Map<Integer, DexNaturalLoops.Loop> headers = new HashMap<>();
     // 捕获臂只接收各抛出点执行前的活跃值, 绝不能读取失败指令的目标寄存器.
     private DexLoopCatch guard;
-    private List<Join> exceptional;
+    private DexExceptionSnapshots exceptional;
     // 仅在快速路径中允许分支落到共享的默认值入口.
     private DexTryPrefix prefix;
     private Join fastExit;
@@ -66,6 +66,16 @@ final class DexLoopRegions {
     DexFrontend.Preview emitGuarded(DexTypedRegisters slots, DexLoopCatch plan) {
         guard = plan;
         return emit(slots, List.of(plan.loop()));
+    }
+
+    // 循环内的单段保护区也复用前向条件和异常快照, 不改变普通循环的帧栈.
+    DexFrontend.Preview emitRetry(DexTypedRegisters slots, DexRetryLoop plan) {
+        normalEnd = words.length;
+        plan.emit(code, method, result, slots, output, joins, (state, snapshots) -> {
+            exceptional = DexExceptionSnapshots.forward(snapshots, ssa, plan.region());
+            return sequence(plan.region().start(), plan.region().end(), state, null);
+        });
+        return finish(plan.protections());
     }
 
     // 异常路径沿用保护区之前的定义, 仅在活跃值没有被覆盖时成立.
@@ -238,7 +248,7 @@ final class DexLoopRegions {
             while (pc < end && !headers.containsKey(pc)) {
                 var node = nodes.get(pc);
                 if (!node.handlers().isEmpty() && fastExit == null && !monitor) {
-                    if (guard != null && pc == from + 2 && (words[from] & 255) == 0x22
+                    if (exceptional != null && pc == from + 2 && (words[from] & 255) == 0x22
                             && ((words[pc] & 255) == 0x70 || (words[pc] & 255) == 0x76)) {
                         // 相邻 new 和构造调用共享快照, 未初始化的目标不得在任何异常入口活跃.
                         int slot = Short.toUnsignedInt(words[from]) >>> 8;
@@ -251,9 +261,7 @@ final class DexLoopRegions {
                         break;
                     }
                     require(exceptional != null);
-                    for (var snapshot : exceptional) {
-                        snapshot.transfer(state);
-                    }
+                    exceptional.before(pc, state);
                 }
                 int op = words[pc] & 255;
                 if (node.next().size() != 1 || op >= 0x28 && op <= 0x2a) {
@@ -380,6 +388,19 @@ final class DexLoopRegions {
             var fallthrough = nodes.get(pc + 2);
             boolean skipped = target <= end && isGoto(pc + 2) && pc + 2 + fallthrough.width() == target;
             int jump = skipped ? fallthrough.next().getFirst() : target;
+            // 落空边经紧邻的 goto 跳过独占抛出块. 抛出臂的寄存器覆盖不能进入正常合流.
+            if (skipped && jump > target && jump <= end && inlineThrowEnd(jump)) {
+                // 两臂必须由当前判断独占. 构造链内部的跨入边由 DexThrowTail 校验.
+                int guardPc = pc;
+                require(nodes.values().stream().noneMatch(n -> n.pc() != guardPc
+                        && (n.next().contains(fallthrough.pc()) || n.next().contains(test.target()))));
+                output.open("if (" + DexPureChoice.predicate(state, test, false) + ") {");
+                output.append(method.segment(target, jump, result, state, true));
+                output.close();
+                output.mark(pc + 2, true);
+                pc = jump;
+                continue;
+            }
             // 锁外保护条件可直接或经跳板进入清理臂之后的共享空返回.
             if (frame == null && !monitor && jump > end && jump == words.length - 1 && words[jump] == 0x0e
                     && code.handlers().size() == 1 && code.handlers().getFirst().type() == null
@@ -513,7 +534,9 @@ final class DexLoopRegions {
                 pc = merge;
                 continue;
             }
-            var join = joins.at(pc, merge, merge, state);
+            // 短路臂内的异常分配可以复用正常路径的参数槽. 仅合入实际到达出口的定义.
+            var join = !diamond && inlineThrowEnd(target) ? joins.forward(pc, target, state)
+                    : joins.at(pc, merge, merge, state);
             int thenStart = pc + 2;
             String predicate = DexPureChoice.predicate(state, test, true);
             if (diamond && skipped) {
@@ -668,14 +691,15 @@ final class DexLoopRegions {
                 loop.exits(), parent, label);
         entry.transfer(state);
         if (guard != null) {
-            exceptional = new ArrayList<>();
+            var snapshots = new ArrayList<Join>();
             for (var arm : guard.arms()) {
                 var handler = arm.handler();
                 var snapshot = joins.at(loop.header(), handler.end(), handler.target(), entry.state);
                 // Java 不分析异常发生前必经的赋值, 每臂必须有独立的入口定义.
                 snapshot.transfer(entry.state);
-                exceptional.add(snapshot);
+                snapshots.add(snapshot);
             }
+            exceptional = new DexExceptionSnapshots(snapshots, Map.of());
             output.open("try {");
         }
         output.open((label.isEmpty() ? "" : label + ": ") + "while (true) {");
@@ -731,7 +755,7 @@ final class DexLoopRegions {
             var arm = guard.arms().get(i);
             var handler = arm.handler();
             int pc = handler.target();
-            var saved = exceptional.get(i).state;
+            var saved = exceptional.arms().get(i).state;
             output.nextArm("catch (" + DexTypes.sourceName(handler.type()) + " caught)");
             if (pc < arm.end() && (words[pc] & 255) == 0x0d) {
                 saved.put(Short.toUnsignedInt(words[pc]) >>> 8, "L" + handler.type() + ";", "caught");
@@ -750,6 +774,12 @@ final class DexLoopRegions {
         }
         exceptional = null;
         output.close();
+    }
+
+    // 仅在无回边和异常表的普通前向方法中识别内联抛出, 不能将操作数字当作 throw.
+    private boolean inlineThrowEnd(int end) {
+        return entryPc == 0 && code.handlers().isEmpty() && layout != null && layout.ranges().isEmpty()
+                && previous.get(end).pc() == end - 1 && (words[end - 1] & 255) == 0x27;
     }
 
     // 拒绝把无条件跳转或返回误判为 if.

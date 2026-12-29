@@ -207,7 +207,7 @@ final class DexTypedMethod {
                 pc += 2;
             } else if (ssa.reference(pc) != null) {
                 var reference = ssa.reference(pc);
-                bind(pc, reference.output(), reference.result(), reference.expression(slots, workspace, ssa.sourceType(pc)));
+                bind(pc, reference.output(), reference.result(), reference.expression(slots, workspace, owner, ssa.sourceType(pc)));
                 pc += 2;
             } else if (op == 0x22) {
                 pc += allocate(pc, end);
@@ -353,15 +353,9 @@ final class DexTypedMethod {
         }
     }
 
-    // 两个参数化字段之间的直接赋值必须保留相同实参, 不能只比较擦除描述符.
+    // 字段的声明类型和写入值必须由同一套泛型约束校验.
     private String fieldValue(DexCode.Field field, int slot) {
-        String source = slots.generic(slot);
-        // 对变量字段不能把擦除类型的任意值写回 T, 即使上界恰为 Object.
-        if (!field.sourceType().isEmpty() && (constructor || !field.sourceType().contains("."))) {
-            require(field.sourceType().equals(source));
-        }
-        require(source.isEmpty() || field.sourceType().isEmpty() || field.sourceType().equals(source));
-        return workspace.argument(slots, slot, field.descriptor(), owner);
+        return DexFieldSignature.assignment(workspace, owner, field, slots, slot, constructor, classInitializer);
     }
 
     // 先解析字段的声明和接收者, 再对照读写宽度.
@@ -447,7 +441,8 @@ final class DexTypedMethod {
             }
         }
         int capturedEnd = invoke;
-        var planner = new DexAllocationArguments(code, words, ssa, workspace, owner, slots, lines, structural, line);
+        var planner = new DexAllocationArguments(code, words, ssa, workspace, owner, slots, lines, structural,
+                line, provenReads);
         var plan = planner.read(pc, capturedEnd, end, slot, target, constructor, at -> constant(at, words[at] & 255, true));
         invoke = plan.invoke();
         var call = plan.call();
@@ -547,17 +542,11 @@ final class DexTypedMethod {
                 typed = true;
             }
         }
-        var args = new ArrayList<String>();
-        for (var arg : decoded.arguments()) {
-            // 已核对的泛型调用没有同元数重载, 强制转 Object 会破坏 singletonList 的实参推断.
-            require(!typed || !slots.isSharedNull(arg.slot()));
-            args.add(!typed ? workspace.argument(slots, arg.slot(), arg.type(), owner)
-                    : slots.read(arg.slot(), slots.descriptor(arg.slot())));
-        }
+        String arguments = DexCallArguments.render(decoded, op, slots, workspace, owner, typed);
         if (!typed && !stat && generic.isEmpty()) {
             inferred = DexIterableContract.invocation(workspace, decoded, slots, op);
         }
-        String call = receiver + "." + method.name() + "(" + String.join(", ", args) + ")";
+        String call = receiver + "." + method.name() + "(" + arguments + ")";
         return finishInvocation(pc, decoded.result(), call, inferred);
     }
 

@@ -15,7 +15,12 @@ record DexRegionJoins(DexCode code, DexTypedSsa ssa, DexTypedMethod method, DexL
 
     // 前向块不含回边和处理器, 可以按目标处的实际到达定义剔除已退出路径的写入.
     Join forward(int start, int target, DexTypedRegisters before) {
-        return new Join(start, target, target, before, true);
+        return reaching(start, target, target, before);
+    }
+
+    // 只统计确实到达入口的写入. 直接返回的异常臂即使占用宽值的尾槽也不污染回边.
+    Join reaching(int start, int end, int pc, DexTypedRegisters before) {
+        return new Join(start, end, pc, before, true);
     }
 
     /** 仅为本区间内重定义且在目标处活跃的槽分配 PHI, 每个前驱均须提供可赋值的值. */
@@ -26,12 +31,12 @@ record DexRegionJoins(DexCode code, DexTypedSsa ssa, DexTypedMethod method, DexL
         private boolean ready;
 
         // 清除作用域内临时定义, 防止错误沿用执行前的寄存器或残缺宽值.
-        private Join(int start, int end, int pc, DexTypedRegisters before, boolean forward) {
+        private Join(int start, int end, int pc, DexTypedRegisters before, boolean filterUnreachable) {
             this.pc = pc;
             var live = ssa.liveness().snapshot(pc);
             state = before.copy();
             changes = ssa.overwritten(start, end);
-            if (forward) {
+            if (filterUnreachable) {
                 // 活跃性按值的首槽记录. 已退出路径对尾槽的写入不能废弃出口仍可用的宽值.
                 state.retainLive(live);
                 changes.and(live);
@@ -58,9 +63,23 @@ record DexRegionJoins(DexCode code, DexTypedSsa ssa, DexTypedMethod method, DexL
 
         // 先保存所有 RHS 再提交, 避免交叉 move 或共享旧定义被顺序赋值破坏.
         boolean transfer(DexTypedRegisters incoming) {
+            return transfer(incoming, changes);
+        }
+
+        // 处理器快照已经在 try 入口完整初始化, 后续仅同步可能改变的活跃槽.
+        void refresh(DexTypedRegisters incoming, BitSet dirty) {
+            require(ready);
+            if (changes.intersects(dirty)) {
+                var update = (BitSet) changes.clone();
+                update.and(dirty);
+                transfer(incoming, update);
+            }
+        }
+
+        private boolean transfer(DexTypedRegisters incoming, BitSet update) {
             var copies = new ArrayList<String>();
             var pendingWrites = new HashSet<String>();
-            for (int slot = changes.nextSetBit(0); slot >= 0; slot = changes.nextSetBit(slot + 1)) {
+            for (int slot = update.nextSetBit(0); slot >= 0; slot = update.nextSetBit(slot + 1)) {
                 String actual = incoming.descriptor(slot);
                 String type = ready ? state.descriptor(slot) : actual;
                 if (!ready && actual.length() > 1) {
@@ -78,14 +97,19 @@ record DexRegionJoins(DexCode code, DexTypedSsa ssa, DexTypedMethod method, DexL
                     type = "Z";
                 }
                 Integer bits = "ZBSC".contains(type) ? incoming.sharedInteger(slot) : null;
-                require(bits != null || ssa.acceptsType(actual, type));
+                // 共享零的 Object 只是占位类型. 只有 SSA 已由其他数组定义定型时才写入 null,
+                // 不能把普通 Object 表达式或仍按整数使用的零强制转换成数组.
+                boolean nullArray = type.startsWith("[") && incoming.isSharedNull(slot)
+                        && actual.equals("Ljava/lang/Object;");
+                require(nullArray || bits != null || ssa.acceptsType(actual, type));
                 String javaType = method.localType(type);
                 if (!ready) {
                     String name = output.declare(javaType);
                     state.put(slot, type, name);
                 }
                 String dest = state.read(slot, type);
-                String value = bits == null ? incoming.read(slot, actual) : DexTypedMethod.literal(type, bits);
+                String value = nullArray ? "null" : bits == null ? incoming.read(slot, actual)
+                        : DexTypedMethod.literal(type, bits);
                 if (!dest.equals(value)) {
                     if (pendingWrites.contains(value)) {
                         String saved = output.freshName();

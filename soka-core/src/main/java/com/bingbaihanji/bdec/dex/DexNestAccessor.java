@@ -54,6 +54,11 @@ final class DexNestAccessor {
 
     // 已检查首条 iput-object. 只证明外围字段身份, 不消除构造器中的其他初始化动作.
     static void verifyCapture(DexCode init, String descriptor, boolean namedMember) {
+        verifyCapture(init, descriptor, namedMember, "java/lang/Object");
+    }
+
+    // 只有外部已核验的直接父类才允许在 super 后执行同一套直线初始化校验.
+    static void verifyCapture(DexCode init, String descriptor, boolean namedMember, String initializerParent) {
         var words = init.units();
         require(init.inputs() >= 2 && init.handlers().isEmpty() && words.length >= 6 && words[words.length - 1] == 0xe
                 && ((words[2] & 255) == 0x70 || (words[2] & 255) == 0x76));
@@ -75,7 +80,7 @@ final class DexNestAccessor {
         }
         require(slot == init.registers());
         if (words.length > 6) {
-            require(call.method().owner().equals("java/lang/Object") && call.arguments().isEmpty());
+            require(call.method().owner().equals(initializerParent) && call.arguments().isEmpty());
             verifyInitializers(init, self);
         }
     }

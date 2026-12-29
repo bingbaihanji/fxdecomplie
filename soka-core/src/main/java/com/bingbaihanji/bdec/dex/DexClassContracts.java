@@ -112,7 +112,8 @@ final class DexClassContracts {
         if (DexAndroidParent.supports(impl.parent()) && contract.startsWith("android/")) {
             return platformInterface(caller, contract);
         }
-        if (DexAndroidParent.supports(impl.parent()) && contract.startsWith("androidx/")) {
+        if (DexAndroidParent.supports(impl.parent()) && (contract.startsWith("androidx/")
+                || impl.header().member() == null)) {
             return publicInterface(caller, contract);
         }
         var member = impl.header().member();
@@ -159,12 +160,17 @@ final class DexClassContracts {
         require(!workspace.libraryContains(contract) && nested.matches(contract, flags)
                 && nested.accessFlags() == (flags | Modifier.STATIC) && type.node().flags() == flags
                 && type.node().interfaces().isEmpty() && type.node().fields().isEmpty()
-                && type.node().methods().size() == 1 && "java/lang/Object".equals(type.node().parent())
+                && !type.node().methods().isEmpty() && type.node().methods().size() <= remainingMethods
+                && "java/lang/Object".equals(type.node().parent())
                 && def.reader().classSignature(def.entry()).isEmpty());
         workspace.type("L" + contract + ";", caller);
-        var method = type.node().methods().getFirst();
-        require(def.reader().methodAnnotations(def.entry(), type, method)
-                .equals(DexAnnotationReader.Annotations.EMPTY));
+        // 同一个成员接口可以有多个回调. 每个抽象方法都必须被校验, 不能只检查首个声明.
+        var layout = workspace.analysis(contract).layout;
+        require(nested.equals(layout.header().member()) && layout.header().members().isEmpty()
+                && layout.methods().size() == type.node().methods().size());
+        for (var method : layout.methods()) {
+            require(method.offset() == 0 && method.annotations().equals(DexAnnotationReader.Annotations.EMPTY));
+        }
         return type.node();
     }
 

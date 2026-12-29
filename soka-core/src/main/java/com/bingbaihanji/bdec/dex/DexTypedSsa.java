@@ -119,9 +119,10 @@ final class DexTypedSsa {
             progress.stage = DexDiagnostic.Reason.REGISTER_TYPES;
         }
         reaching = DexExceptionSsa.analyzeWide(graph, code.registers(), code.inputs(), writes, wideWrites, wideInputs);
-        joins = new DexJoinSources(reaching, moves, constants);
+        joins = new DexJoinSources(reaching, moves, constants, words);
         constraints = new DexTypeConstraints(reaching, moves, wideWrites, constants, types)
-                .resolve(graph, words, arrays, uses, joins.orderedSources(graph, words, code.registers()), workspace, owner);
+                .resolve(graph, words, arrays, joins, uses,
+                        joins.orderedSources(graph, words, code.registers()), workspace, owner);
         liveness = new DexLiveness(graph, words, code.registers(), moves, writes, wideWrites, uses);
         progress.stage = DexDiagnostic.Reason.GENERIC_FLOW;
         sourceTypes = iterator >= 0 ? Map.of(iterator, signature.result())
@@ -167,6 +168,14 @@ final class DexTypedSsa {
     boolean writesStatic(DexCode.Field field) {
         return statics.values().stream().anyMatch(access -> access.store() && access.local()
                 && access.field().equals(field));
+    }
+
+    // 单步与区间写集均包含宽值的高半槽.
+    void recordWrite(int pc, BitSet changed) {
+        Integer slot = writes.get(pc);
+        if (slot != null) {
+            changed.set(slot, slot + (wideWrites.contains(pc) ? 2 : 1));
+        }
     }
 
     // 同步块中即使稍后恢复旧值, 中途覆盖锁槽也可能破坏异常释放路径.
@@ -334,11 +343,11 @@ final class DexTypedSsa {
     // 区间内有可能被写入的寄存器字, 含宽写入的尾槽.
     BitSet overwritten(int start, int end) {
         var changed = new BitSet();
-        writes.forEach((pc, slot) -> {
+        for (int pc : writes.keySet()) {
             if (pc >= start && pc < end) {
-                changed.set(slot, slot + (wideWrites.contains(pc) ? 2 : 1));
+                recordWrite(pc, changed);
             }
-        });
+        }
         return changed;
     }
 
@@ -355,17 +364,26 @@ final class DexTypedSsa {
         return found || DexTypeConstraints.hasBooleanUse(graph, writes, uses, pc, slot);
     }
 
-    // 普通循环局部变量无法携带共享空值证据, 不把占位 Object 当成真实的 PHI 类型.
+    // 共享空值的 Object 只是占位符. 仅在同一合流点存在真实数组定义时允许按数组声明.
     String loopReference(int pc, int slot) {
         var descriptors = new HashSet<String>();
-        for (int definition : joins.origins(pc, slot)) {
+        boolean shared = false;
+        boolean arrayDefinition = false;
+        for (int definition : joins.referenceOrigins(pc, slot)) {
+            if (sharedNull(definition)) {
+                shared = true;
+                continue;
+            }
             String type = types.get(definition);
-            require(!sharedNull(definition));
             require(type != null && (type.startsWith("L") || type.startsWith("[")));
+            arrayDefinition |= !constants.contains(definition) && type.startsWith("[");
             descriptors.add(type);
         }
-        return descriptors.size() == 1 ? descriptors.iterator().next()
+        require(!descriptors.isEmpty());
+        String joined = descriptors.size() == 1 ? descriptors.iterator().next()
                 : workspace.joinReferences(descriptors, "Ljava/lang/Object;", owner);
+        require(joined.startsWith("[") ? arrayDefinition : !shared);
+        return joined;
     }
 
     // 受检异常只使用保护范围内真实虚调用的声明, 不从处理器反推异常类型.

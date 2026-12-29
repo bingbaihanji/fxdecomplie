@@ -79,7 +79,8 @@ final class DexFieldReader {
     record Declarations(Map<Integer, DexCode.Field> byId, List<DexClassLayout.Field> members) {}
 
     // 两组字段分别累加编号. 整类必须消费所有字段签名, 单方法只保留可以证明的声明.
-    Declarations read(ByteBuffer cursor, int statics, int instances, boolean strict) {
+    Declarations read(ByteBuffer cursor, int statics, int instances, boolean strict,
+                      DexFieldSignature.Resolver resolver) {
         var members = new ArrayList<DexClassLayout.Field>();
         var encoded = staticInitializers(dex.getInt(classEntry + 28), statics);
         int count = statics + instances;
@@ -124,7 +125,8 @@ final class DexFieldReader {
             if (signature != null && !isStatic && scope == null) {
                 scope = classVariables();
             }
-            String source = sourceType(signature, descriptor, isStatic ? null : scope, strict);
+            String source = sourceType(signature, descriptor, isStatic ? DexClassVariables.EMPTY : scope,
+                    strict, resolver);
             var field = new DexCode.Field(name, descriptor, (flags & AccessFlags.ACC_FINAL) != 0,
                     isStatic, initialized, source, (flags & AccessFlags.ACC_VOLATILE) != 0);
             declared.put(index, field);
@@ -146,13 +148,13 @@ final class DexFieldReader {
     }
 
     // 单方法不使用未证实的泛型推断, 整类不能悄悄擦除原签名.
-    private static String sourceType(String signature, String descriptor, DexClassVariables scope, boolean strict) {
+    private static String sourceType(String signature, String descriptor, DexClassVariables scope,
+                                     boolean strict, DexFieldSignature.Resolver resolver) {
         if (signature == null) {
             return "";
         }
         try {
-            return scope == null ? DexFieldSignature.parse(signature, descriptor)
-                    : DexFieldSignature.parse(signature, descriptor, scope);
+            return resolver.parse(signature, descriptor, scope);
         } catch (IllegalArgumentException unsupported) {
             if (strict) {
                 throw unsupported;

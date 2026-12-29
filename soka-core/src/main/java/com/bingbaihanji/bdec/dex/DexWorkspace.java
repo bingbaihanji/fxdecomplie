@@ -379,22 +379,7 @@ final class DexWorkspace {
 
     // 空引用在每个使用点按实际原型定型, 防止无类型 null 选中另一重载.
     String argument(DexTypedRegisters slots, int slot, String expected, String caller) {
-        Integer bits = slots.sharedInteger(slot);
-        if (bits != null && "IZBSC".contains(expected)) {
-            String literal = DexTypedMethod.literal(expected, bits);
-            return "BSC".contains(expected) ? "((" + type(expected) + ") " + literal + ")" : literal;
-        }
-        if (slots.isSharedNull(slot)) {
-            require(expected.startsWith("L") || expected.startsWith("["));
-            return "((" + type(expected, caller) + ") null)";
-        }
-        String actual = slots.descriptor(slot);
-        String value = slots.read(slot, actual);
-        if (actual.equals(expected)) {
-            return value;
-        }
-        require(accepts(actual, expected));
-        return "((" + type(expected, caller) + ") " + value + ")";
+        return DexCallArguments.value(this, slots, slot, expected, caller);
     }
 
     DexCode.Field field(DexCode.FieldRef ref, String caller) {

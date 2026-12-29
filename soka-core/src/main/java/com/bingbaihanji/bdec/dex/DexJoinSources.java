@@ -12,9 +12,11 @@ final class DexJoinSources {
     private final DexExceptionSsa reaching;
     private final Map<Integer, Integer> moves;
     private final Set<Integer> constants;
+    private final short[] words;
     private int joinBudget = 65_536;
 
-    DexJoinSources(DexExceptionSsa reaching, Map<Integer, Integer> moves, Set<Integer> constants) {
+    DexJoinSources(DexExceptionSsa reaching, Map<Integer, Integer> moves, Set<Integer> constants, short[] words) {
+        this.words = words;
         this.reaching = reaching;
         this.moves = moves;
         this.constants = constants;
@@ -58,6 +60,15 @@ final class DexJoinSources {
 
     // 跨复制链统一提取合流来源, 不以第一条边推断布尔或引用类型.
     Set<Integer> origins(int pc, int slot) {
+        return origins(pc, slot, false);
+    }
+
+    // 判空不产生显式类型约束, 因此引用合流本身就必须逐条核准 move-object.
+    Set<Integer> referenceOrigins(int pc, int slot) {
+        return origins(pc, slot, true);
+    }
+
+    private Set<Integer> origins(int pc, int slot, boolean reference) {
         var pending = new ArrayDeque<>(reaching.sources(pc, slot));
         var seen = new HashSet<Integer>();
         var origins = new HashSet<Integer>();
@@ -68,6 +79,7 @@ final class DexJoinSources {
                 continue;
             }
             if (moves.containsKey(definition)) {
+                require(!reference || (words[definition] & 255) >= 7);
                 var sources = reaching.sources(definition, moves.get(definition));
                 require(sources.size() <= joinBudget - pending.size());
                 pending.addAll(sources);
