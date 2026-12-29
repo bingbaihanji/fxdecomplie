@@ -289,9 +289,7 @@ public final class DecompilerRunner {
         WorkspaceClassPath classPath = new WorkspaceClassPath(workspace);
         var context = DecompilerContext.of(classPath::getClassBytes, options, classPath,
                 CommentScope.workspaceHash(workspace));
-        if (cache) {
-            BdecDecompiler.bind(context, workspace);
-        }
+        BdecDecompiler.bind(context, workspace, cache);
         return context;
     }
 
@@ -311,21 +309,27 @@ public final class DecompilerRunner {
         return DecompileOutcome.classify(source, null).isFailure();
     }
 
-    /** 位置查询不读取转换后的 class, 不触发引擎回退, 失败时仍可使用原始 Smali. */
+    /** 没有指定方法时只查询原生位置, 不触发转换. */
     public static Optional<DexDecompiler.SourceMap> dexSourceMap(Workspace workspace, String path,
                                                                DecompilerTypeEnum engine, Map<String, String> options) {
         return dexSourceMap(workspace, path, engine, options, null, null, null);
     }
 
-    /** bdec 仅为当前 CFG 方法关联 class 和 DEX, 其他引擎沿用原生位置接口. */
+    /** bdec 优先使用已验证的原生整类行表, 仅在回退路径重放 class 转换. */
     public static Optional<DexDecompiler.SourceMap> dexSourceMap(Workspace workspace, String path,
             DecompilerTypeEnum engine, Map<String, String> options, String owner, String key, MethodFlow flow) {
         Future<Optional<DexDecompiler.SourceMap>> work = null;
         try {
-            if (DecompilerTypeEnum.BDEC.equals(engine) && workspace.kind().isAndroid() && flow != null) {
+            if (DecompilerTypeEnum.BDEC.equals(engine) && workspace.kind().isAndroid()) {
                 work = executor.submit(() -> {
                     // 与浏览使用同一查找顺序, 避免索引和虚拟节点返回不同依赖.
                     try (var context = contextForWorkspace(workspace, options)) {
+                        var original = workspace.dexInput(path).orElseThrow();
+                        var plugin = (DexDecompiler) DecompilerFactory.getDecompiler(engine);
+                        var positions = plugin.sourceMap(path, original, context);
+                        if (positions.isPresent() || flow == null) {
+                            return positions;
+                        }
                         var input = workspace.dexInput(owner).orElseThrow();
                         byte[] bytes = context.getClassBytes(owner);
                         var trace = DexInstructionOrigins.traceWithHandlers(input, owner, key, flow, bytes);
@@ -380,6 +384,10 @@ public final class DecompilerRunner {
         }
         var result = decompileWithFallback(path, converted, engine, input, false);
         if (result instanceof DecompileOutcome.Success success) {
+            // bdec 的 JVM 回退沿用原始文本, 保持 CFG 重放位置与主编辑器行号一致.
+            if (DecompilerTypeEnum.BDEC.equals(engine) && engine.equals(success.engine())) {
+                return new DecompileOutcome.Success(success.text(), success.metadata(), engine, true);
+            }
             String notice = I18nUtil.getString("decompile.dexFallback", engine.name(), success.engine().name());
             return new DecompileOutcome.Success(notice + "\n" + success.text(), null, success.engine(), true);
         }

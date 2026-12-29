@@ -4,6 +4,8 @@ import com.bingbaihanji.soka.api.decompiler.ClassBytecodeProvider;
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.soka.api.decompiler.DexDecompiler;
 import com.bingbaihanji.soka.decompiler.DecompilerFactory;
+import com.bingbaihanji.soka.api.decompiler.DecompilerContext;
+import com.bingbaihanji.soka.decompiler.BdecDecompiler;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
 import com.bingbaihanji.soka.service.archive.WorkspaceByteReader;
@@ -44,6 +46,14 @@ public final class WorkspaceClassBytecodeProvider implements ClassBytecodeProvid
     }
 
     /** 导出与单类加载按相同规则选择输入, 无需等待 JVM 字节码生成. */
+    public DexDecompiler.Input dexInput(String fullPath, DecompilerTypeEnum engine, DecompilerContext context) {
+        if (DecompilerTypeEnum.BDEC.equals(engine)) {
+            BdecDecompiler.bind(context, workspace);
+        }
+        return dexInput(fullPath, engine);
+    }
+
+    /** 根据工作区类型和引擎能力提供原始输入. */
     public DexDecompiler.Input dexInput(String fullPath, DecompilerTypeEnum engine) {
         return workspace.kind().isAndroid() && DecompilerFactory.supportsNativeDex(engine)
                 ? workspace.dexInput(fullPath).orElse(null) : null;

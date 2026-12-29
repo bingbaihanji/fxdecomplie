@@ -1,6 +1,7 @@
 package com.bingbaihanji.soka.controller;
 
 import com.bingbaihanji.soka.api.decompiler.DecompilerContext;
+import com.bingbaihanji.soka.decompiler.BdecDecompiler;
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.soka.model.comment.CommentScope;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
@@ -181,6 +182,9 @@ public final class SearchController {
         var index = awaitWorkspaceIndex(view.workspace());
         boolean indexReady = index != WorkspaceIndex.EMPTY;
         var context = DecompilerContext.of(index::getClassBytes, engineOptions, null, workspaceHash);
+        if (DecompilerTypeEnum.BDEC.equals(engine)) {
+            BdecDecompiler.bind(context, view.workspace());
+        }
         boolean nativeDex = ClassSourceService.usesDex(view.workspace(), engine);
         var classes = index.classes();
         int total = classes.size();

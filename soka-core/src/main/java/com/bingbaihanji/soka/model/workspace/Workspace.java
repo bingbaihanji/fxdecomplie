@@ -191,6 +191,13 @@ public class Workspace implements AutoCloseable {
 
     private volatile SmaliReader smaliReader;
     private volatile Function<String, DexDecompiler.Input> dexInputs;
+    // 有文件被跳过或存在重复定义时不允许用残缺的集合做闭世界推断.
+    private volatile boolean completeDexIndex;
+
+    /** 是否具有完整且无重复的 DEX 声明集合. */
+    public boolean completeDexIndex() {
+        return !closed && completeDexIndex;
+    }
 
     /** Android 工作区的原始指令读取入口. */
     @FunctionalInterface
@@ -202,7 +209,16 @@ public class Workspace implements AutoCloseable {
     /** 在工作区发布前绑定只读 DEX 摘要与运行期转换诊断. */
     public void bindDexInfo(List<DexInfo> infos, Supplier<List<String>> warnings, SmaliReader reader,
                             Function<String, DexDecompiler.Input> inputs) {
+        bindDexInfo(infos, warnings, reader, inputs, true);
+    }
+
+    /** 加载器显式传递归档限额和解析失败造成的不完整状态. */
+    public void bindDexInfo(List<DexInfo> infos, Supplier<List<String>> warnings, SmaliReader reader,
+                            Function<String, DexDecompiler.Input> inputs, boolean complete) {
         dexInfos = List.copyOf(infos);
+        completeDexIndex = complete && !infos.isEmpty()
+                && infos.stream().mapToLong(DexInfo::classCount).sum() == androidClasses.size()
+                && androidInfo.map(info -> info.duplicateClasses().isEmpty()).orElse(true);
         conversionWarnings = Objects.requireNonNull(warnings);
         smaliReader = Objects.requireNonNull(reader);
         dexInputs = Objects.requireNonNull(inputs);

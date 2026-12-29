@@ -154,7 +154,7 @@ final class ExportPipeline {
                     commentScope == null ? "" : commentScope.workspaceHash());
             try {
                 var dex = item.isClassFile() && provider instanceof WorkspaceClassBytecodeProvider workspace
-                        ? workspace.dexInput(item.getFullPath(), config.engine()) : null;
+                        ? workspace.dexInput(item.getFullPath(), config.engine(), context) : null;
                 return ItemResult.success(buildExportContent(item, context, config,
                         commentScope, canceled, sourceCache, dex));
             } finally {

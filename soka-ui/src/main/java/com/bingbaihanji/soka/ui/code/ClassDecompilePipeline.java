@@ -64,7 +64,7 @@ final class ClassDecompilePipeline {
                 workspace, fullPath, bytes, engine, Map.of(), false, true,
                 INTERACTIVE_TIMEOUT_SECONDS, active);
         var result = bypassCache ? sourceService.reload(request) : sourceService.load(request);
-        return new DecompileResult(result.sourceCode(), result.engine());
+        return new DecompileResult(result.sourceCode(), result.engine(), result.nativeDex(), result.failure());
     }
 
     /**
@@ -96,7 +96,12 @@ final class ClassDecompilePipeline {
     }
 
     /** 反编译结果,包含源码和实际使用的引擎 */
-    record DecompileResult(String sourceCode, DecompilerTypeEnum engine) {
+    record DecompileResult(String sourceCode, DecompilerTypeEnum engine, boolean nativeDex, boolean failure) {
+        // 输入格式不是引擎标识, 只附在状态栏, 不写入引擎配置或导出源码.
+        String engineLabel(Workspace workspace) {
+            return workspace.kind().isAndroid() && !failure
+                    ? engine.name() + (nativeDex ? " · DEX" : " · JVM") : engine.name();
+        }
     }
 
     /** 组装完成的展示数据 */

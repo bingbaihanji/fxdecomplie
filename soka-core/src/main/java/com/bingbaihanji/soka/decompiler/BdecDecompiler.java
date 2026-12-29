@@ -40,7 +40,7 @@ import java.util.function.Supplier;
  * @author bingbaihanji
  * @date 2026-08-17
  */
-public final class BdecDecompiler implements Decompiler {
+public final class BdecDecompiler implements DexDecompiler {
 
     // 引擎诊断不再被空监听器丢弃.
     private static final Logger log = LoggerFactory.getLogger(BdecDecompiler.class);
@@ -83,9 +83,7 @@ public final class BdecDecompiler implements Decompiler {
     /** CFG 使用已校验的主 DEX, 其他类经当前工作区索引按需读取, 不跨预览缓存字节. */
     public static Optional<MethodPreview> previewWorkspace(Workspace workspace, byte[] dex, String owner,
                                                           String name, MethodFlow flow) {
-        if (workspace.isClosed() || workspace.androidInfo().filter(info -> !info.duplicateClasses().isEmpty()).isPresent()
-                || workspace.dexInfos().stream().mapToLong(info -> info.classCount()).sum()
-                != workspace.androidClasses().size()) {
+        if (!workspace.completeDexIndex()) {
             return Optional.empty();
         }
         return verified(owner, name, flow, () -> {
@@ -201,7 +199,51 @@ public final class BdecDecompiler implements Decompiler {
                 && (producer.equals("filled-new-array") || producer.equals("filled-new-array/range"));
     }
 
-    // 只有宿主创建的 Android 上下文有稳定的依赖身份. 外部插件和导出上下文不参与复用.
+    /** 只有完整工作区中的已验证候选才能进入整类输出. 失败交由统一调度层处理. */
+    @Override
+    public String decompileDex(String path, DexDecompiler.Input input, DecompilerContext context) {
+        return nativeClass(path, input, context).map(DexFrontend.ClassPreview::source)
+                .orElse("// Decompile failed: native DEX class not verified");
+    }
+
+    /** 整类位置按原始签名隔离. 结构推断不能通过插件接口冒充精确来源. */
+    @Override
+    public Optional<DexDecompiler.SourceMap> sourceMap(String path, DexDecompiler.Input input,
+                                                      DecompilerContext context) {
+        String owner = DecompilerContext.normalizeInternalName(path);
+        return nativeClass(path, input, context).map(preview -> {
+            var positions = new ArrayList<DexDecompiler.Position>();
+            preview.lines().forEach((key, rows) -> rows.forEach((offset, line) -> {
+                if (!preview.structural().get(key).contains(offset)) {
+                    positions.add(new DexDecompiler.Position(owner, key, offset, line - 1));
+                }
+            }));
+            return new DexDecompiler.SourceMap(preview.source(), positions);
+        });
+    }
+
+    // 绑定由宿主创建, 不使用插件参数或全局路径推测工作区.
+    private static Optional<DexFrontend.ClassPreview> nativeClass(String path, DexDecompiler.Input input,
+                                                                 DecompilerContext context) {
+        Binding binding;
+        synchronized (BINDINGS) {
+            binding = BINDINGS.get(context);
+        }
+        if (binding == null) {
+            return Optional.empty();
+        }
+        var workspace = binding.workspace().get();
+        if (workspace == null || !binding.active()) {
+            throw new CancellationException();
+        }
+        String owner = DecompilerContext.normalizeInternalName(path);
+        var result = BdecDexClasses.assess(workspace, binding.revision(), binding.cache(), owner, input);
+        if (!binding.active() || Thread.currentThread().isInterrupted()) {
+            throw new CancellationException();
+        }
+        return result;
+    }
+
     private static final BdecSnapshots SNAPSHOTS = new BdecSnapshots();
     // 键是上下文本身而非路径, 避免关闭后同路径重新打开误命中. 值不强持有工作区.
     private static final Map<DecompilerContext, Binding> BINDINGS = new WeakHashMap<>();
@@ -210,25 +252,36 @@ public final class BdecDecompiler implements Decompiler {
 
     /** 在宿主创建上下文时绑定依赖代次, 不改变插件 SPI 或用户选项. */
     public static void bind(DecompilerContext context, Workspace workspace) {
+        bind(context, workspace, true);
+    }
+
+    /** 严格引擎对比也需要完整工作区, 但不可读取或发布反编译快照. */
+    public static void bind(DecompilerContext context, Workspace workspace, boolean cache) {
         if (!workspace.kind().isAndroid() || workspace.isClosed() || context == DecompilerContext.EMPTY) {
             return;
         }
         Object revision = workspace.dependencyRevision();
         synchronized (BINDINGS) {
-            BINDINGS.put(context, new Binding(new WeakReference<>(workspace), revision));
+            BINDINGS.put(context, new Binding(new WeakReference<>(workspace), revision, cache));
             if (REGISTERED.putIfAbsent(revision, true) == null) {
-                workspace.registerCloseable(() -> SNAPSHOTS.invalidate(revision));
+                workspace.registerCloseable(() -> invalidateRevision(revision));
             }
         }
     }
 
     /** 主动刷新时同时失效依赖此类的外层类快照, 不影响其他会话. */
     public static void invalidate(Workspace workspace) {
-        SNAPSHOTS.invalidate(workspace.dependencyRevision());
+        invalidateRevision(workspace.dependencyRevision());
+    }
+
+    // 刷新和关闭同步丢弃原生 DEX 及转换后 JVM 快照.
+    private static void invalidateRevision(Object revision) {
+        BdecDexClasses.invalidate(revision);
+        SNAPSHOTS.invalidate(revision);
     }
 
     /** 在加载前后检查代次, 防止输入切换或工作区关闭后重建旧代缓存. */
-    private record Binding(WeakReference<Workspace> workspace, Object revision) {
+    private record Binding(WeakReference<Workspace> workspace, Object revision, boolean cache) {
         // 令牌与索引均不通过缓存反向持有工作区.
         boolean active() {
             var current = workspace.get();
@@ -242,7 +295,7 @@ public final class BdecDecompiler implements Decompiler {
         synchronized (BINDINGS) {
             binding = BINDINGS.get(context);
         }
-        if (binding == null) {
+        if (binding == null || !binding.cache()) {
             return run(type, bytes, context, null);
         }
         if (!binding.active()) {

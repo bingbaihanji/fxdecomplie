@@ -457,6 +457,9 @@ public final class ClassTabOpener {
                     }
                     pendingTab.setOnClosed(null);
                     pendingTab.updateDecompiledContent(openFile, metadata, completedNavigate);
+                    if (nativeDex && DecompilerTypeEnum.BDEC.equals(engine) && result.failure()) {
+                        pendingTab.getCodeViewPanel().getDeck().setSelected(CodeContentDeck.TAB_SMALI);
+                    }
                     pendingTab.setSourceReady(true);
                     if (onTabReady != null) {
                         onTabReady.run();
@@ -464,7 +467,7 @@ public final class ClassTabOpener {
                     statusBar.setFilePath(
                             WorkspaceTabManager.formatClassPath(node.getFullPath()));
                     statusBar.setEncoding("UTF-8");
-                    statusBar.setEngine(usedEngine.name());
+                    statusBar.setEngine(result.engineLabel(workspace));
                     statusBar.clearTask();
                     viewFactory.bindCaretPosition(pendingTab);
                     viewFactory.installContextMenu(pendingTab, node, workspace, openFile, bytes, metadata);
@@ -612,6 +615,9 @@ public final class ClassTabOpener {
                         statusBar.clearTask();
                         return;
                     }
+                    if (nativeDex && DecompilerTypeEnum.BDEC.equals(engine) && result.failure()) {
+                        replacement.getCodeViewPanel().getDeck().setSelected(CodeContentDeck.TAB_SMALI);
+                    }
                     codeTabPane.getTabs().set(tabIndex, replacement);
                     codeTabPane.getSelectionModel().select(replacement);
                     viewFactory.bindCaretPosition(replacement);
@@ -619,7 +625,7 @@ public final class ClassTabOpener {
                     statusBar.setFilePath(
                             WorkspaceTabManager.formatClassPath(fullPath));
                     statusBar.setEncoding("UTF-8");
-                    statusBar.setEngine(usedEngine.name());
+                    statusBar.setEngine(result.engineLabel(workspace));
                     statusBar.clearTask();
                 });
             } catch (Exception ex) {

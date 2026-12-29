@@ -1,10 +1,8 @@
 package com.bingbaihanji.soka.service.navigation;
 
-import com.bingbaihanji.soka.model.android.DexClassInfo;
+import com.bingbaihanji.soka.bytecode.DexDeclaration;
 import com.bingbaihanji.soka.model.workspace.ClassIndexEntry;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
-import org.objectweb.asm.ClassWriter;
-import org.objectweb.asm.Opcodes;
 
 import javax.tools.ForwardingJavaFileManager;
 import javax.tools.JavaFileObject;
@@ -60,24 +58,6 @@ final class WorkspaceJavaFiles extends ForwardingJavaFileManager<StandardJavaFil
                 : super.inferBinaryName(location, file);
     }
 
-    // 仅用于 javac 类型归因的声明头. 不生成方法体, 不暴露给引擎, 导出或字节码视图.
-    // DEX 特有的 constructor/declared-synchronized 标志不属于 JVM 的 u2 访问标志.
-    private static byte[] dexHeaders(DexClassInfo info) {
-        var writer = new ClassWriter(0);
-        writer.visit(Opcodes.V1_8, info.accessFlags() & 0xffff, info.internalName(), null, info.superName(),
-                info.interfaces().toArray(String[]::new));
-        for (int i = 0; i < info.fields().size(); i++) {
-            var field = info.fields().get(i);
-            writer.visitField(info.fieldAccess().get(i) & 0xffff, field.name(), field.descriptor(), null, null).visitEnd();
-        }
-        for (int i = 0; i < info.methods().size(); i++) {
-            var method = info.methods().get(i);
-            writer.visitMethod(info.methodAccess().get(i) & 0xffff, method.name(), method.descriptor(), null, null).visitEnd();
-        }
-        writer.visitEnd();
-        return writer.toByteArray();
-    }
-
     /** 使用独立的逻辑 URI, 不将混淆类名作为文件路径. */
     private final class ClassFile extends SimpleJavaFileObject {
         private final ClassIndexEntry entry;
@@ -90,7 +70,7 @@ final class WorkspaceJavaFiles extends ForwardingJavaFileManager<StandardJavaFil
 
         @Override
         public InputStream openInputStream() throws IOException {
-            byte[] bytes = entry.dexInfo() == null ? entry.readBytes() : dexHeaders(entry.dexInfo());
+            byte[] bytes = entry.dexInfo() == null ? entry.readBytes() : DexDeclaration.encode(entry.dexInfo());
             if (bytes == null) {
                 throw new IOException("Class unavailable: " + entry.internalName());
             }

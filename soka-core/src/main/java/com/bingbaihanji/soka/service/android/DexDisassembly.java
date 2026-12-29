@@ -35,6 +35,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.function.Predicate;
 
 /** 原始 DEX 指令分析与 Smali 行映射. 不读取转换后的 class, 不缓存 DEX 节点. */
@@ -127,7 +128,28 @@ public final class DexDisassembly {
             return Optional.of(new MethodFlow(descriptor, List.of(), Map.of(), List.of()));
         }
         // 仅输出所选方法的操作数, 控制转移始终来自指令节点, 不解析 Smali 文本.
-        return Optional.of(flow(type, selected));
+        return Optional.of(flow(type, selected, true));
+    }
+
+    /** 独立解码整类, 每个方法使用自己的代码单元地址空间. */
+    public static Map<String, MethodFlow> methods(byte[] dex, String owner) throws IOException {
+        var type = readClass(dex, owner, _ -> true);
+        var result = new HashMap<String, MethodFlow>();
+        if (type.methods != null) {
+            for (var method : type.methods) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new CancellationException();
+                }
+                String descriptor = method.method.getDesc();
+                String key = method.method.getName() + descriptor;
+                var body = method.codeNode == null ? new MethodFlow(descriptor, List.of(), Map.of(), List.of())
+                        : flow(type, method, false);
+                if (result.putIfAbsent(key, body) != null) {
+                    throw new IOException("重复的 DEX 方法: " + key);
+                }
+            }
+        }
+        return result;
     }
 
     // 保留原始调试行所在的标签, 不向后续标签传播行号.
@@ -144,7 +166,7 @@ public final class DexDisassembly {
     }
 
     // 标签指向下一条真实指令. packed/sparse 数据表和数组数据不是可执行的节点.
-    private static MethodFlow flow(DexClassNode type, DexMethodNode method) throws IOException {
+    private static MethodFlow flow(DexClassNode type, DexMethodNode method, boolean display) throws IOException {
         var code = method.codeNode;
         String descriptor = method.method.getDesc();
         var offsets = new HashMap<Integer, Integer>();
@@ -169,24 +191,26 @@ public final class DexDisassembly {
                 statements.add(stmt);
             }
         }
-        var listing = dump(type, method);
-        var rows = listing.lines().get(method.method.getName() + descriptor);
-        var text = listing.text().lines().toList();
-        if (rows == null || rows.length != statements.size()) {
+        // 整类核验只需地址和异常表, 不为每个方法分配整份 Smali 文本.
+        var listing = display ? dump(type, method) : null;
+        var rows = display ? listing.lines().get(method.method.getName() + descriptor) : null;
+        var text = display ? listing.text().lines().toList() : List.<String>of();
+        if (display && (rows == null || rows.length != statements.size())) {
             throw new IOException("Smali 指令行数不匹配");
         }
-        var instructions = new ArrayList<Instruction>(rows.length);
+        var instructions = new ArrayList<Instruction>(statements.size());
         var transfers = new HashMap<Integer, List<Target>>();
         int offset = 0;
         int debugLine = -1;
-        for (int i = 0; i < rows.length; i++) {
+        for (int i = 0; i < statements.size(); i++) {
             var stmt = statements.get(i);
-            if (stmt.op == Op.BAD_OP || rows[i] < 0 || rows[i] >= text.size()) {
+            if (stmt.op == Op.BAD_OP || display && (rows[i] < 0 || rows[i] >= text.size())) {
                 throw new IOException("无效 DEX 指令: " + i);
             }
             offset = offsets.getOrDefault(i, offset);
             debugLine = lineStarts.getOrDefault(i, debugLine);
-            instructions.add(new Instruction(stmt.op.displayName, text.get(rows[i]).strip(), offset, debugLine));
+            String label = display ? text.get(rows[i]).strip() : stmt.op.displayName;
+            instructions.add(new Instruction(stmt.op.displayName, label, offset, debugLine));
             offset += stmt.op.format.size;
             if (stmt instanceof JumpStmtNode jump) {
                 transfers.put(i, MethodFlow.jump(i, target(labels, jump.label), jump.op.canContinue()));

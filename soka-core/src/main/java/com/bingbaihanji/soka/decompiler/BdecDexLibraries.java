@@ -20,7 +20,9 @@ import java.util.regex.Pattern;
 
 /** 只读取本机 SDK 和用户明确指定的外部库. 不从 APK 内容解析文件系统路径. */
 final class BdecDexLibraries {
-    private record Archive(Path path, long size, FileTime modified) {}
+    /** 外部声明的文件身份. */
+    record Archive(Path path, long size, FileTime modified) {}
+    /** 已经完整解析的类型索引快照. */
     private record Snapshot(List<Archive> archives, DexClassPath index) {}
 
     // 只保留最近一份声明快照, 不持有工作区, DEX 字节或 ZIP 句柄.
@@ -31,7 +33,7 @@ final class BdecDexLibraries {
     }
 
     // 有编译版本时不向上猜测 API. 没有清单信息的独立 DEX 才选本机最新稳定平台.
-    static DexClassPath resolve(Optional<ApkInfo> info) {
+    static List<Path> paths(Optional<ApkInfo> info) {
         int api = info.map(ApkInfo::compileSdk).or(() -> info.map(ApkInfo::targetSdk)).orElse(0);
         var paths = new LinkedHashSet<Path>();
         AndroidSdk.platform(api).ifPresent(paths::add);
@@ -45,15 +47,25 @@ final class BdecDexLibraries {
                 paths.add(path.normalize());
             }
         }
+        return List.copyOf(paths);
+    }
+
+    // 整类与方法片段共用相同的平台及外部库选择规则.
+    static DexClassPath resolve(Optional<ApkInfo> info) {
+        return resolve(paths(info));
+    }
+
+    // 原生分析与复编必须基于同一组选定的路径.
+    static DexClassPath resolve(List<Path> paths) {
         try {
-            return paths.isEmpty() ? DexClassPath.empty() : load(List.copyOf(paths));
+            return paths.isEmpty() ? DexClassPath.empty() : load(paths);
         } catch (IOException failure) {
             // 缺少可选 SDK 时沿用原路径, 但已选中的归档损坏时不能绕过成员校验.
             throw new UncheckedIOException(failure);
         }
     }
 
-    // 由 CFG 后台任务调用. 并发打开的预览共享首次扫描, 中断或文件变化时不发布半成品.
+    // 整类和 CFG 共享首次扫描, 中断或文件变化时不发布半成品.
     private static synchronized DexClassPath load(List<Path> paths) throws IOException {
         var archives = stamps(paths);
         if (recent != null && recent.archives().equals(archives)) {
@@ -67,7 +79,8 @@ final class BdecDexLibraries {
         return index;
     }
 
-    private static List<Archive> stamps(List<Path> paths) throws IOException {
+    // 文件时间或大小变化时不再复用旧的声明与源码.
+    static List<Archive> stamps(List<Path> paths) throws IOException {
         var result = new ArrayList<Archive>();
         for (Path path : paths) {
             if (Thread.currentThread().isInterrupted()) {

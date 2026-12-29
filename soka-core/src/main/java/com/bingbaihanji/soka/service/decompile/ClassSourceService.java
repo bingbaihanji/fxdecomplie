@@ -154,7 +154,10 @@ public final class ClassSourceService {
                 nativeDex = false;
                 fallback = true;
             }
-            if (!strict && outcome.cacheable() && engine.equals(outcome.engine())) {
+            // 外部库在排队或验证期间被替换时, 不将新结果写入旧的依赖键.
+            if (!strict && outcome.cacheable() && engine.equals(outcome.engine())
+                    && (dex == null || !DecompilerTypeEnum.BDEC.equals(engine)
+                    || cacheKey.equals(CacheKeys.forDex(workspace, dex.sha256(), internalName, engine, options)))) {
                 cache.save(cacheKey, rawSource);
             }
             if (!engine.equals(outcome.engine())) {

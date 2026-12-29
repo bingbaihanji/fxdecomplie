@@ -2,6 +2,7 @@ package com.bingbaihanji.soka.service.cache;
 
 import com.bingbaihanji.soka.api.decompiler.DecompilerTypeEnum;
 import com.bingbaihanji.soka.model.workspace.Workspace;
+import com.bingbaihanji.soka.decompiler.BdecDexClasses;
 import com.bingbaihanji.soka.config.DecompilerOptions;
 import com.bingbaihanji.soka.util.io.ByteUtils;
 
@@ -67,9 +68,15 @@ public final class CacheKeys {
     /** 原生 DEX 缓存按来源 DEX 和目标类隔离, 不与转换后 class 的键互通. */
     public static CodeCacheKey forDex(Workspace workspace, String sha256, String internalName,
                                       DecompilerTypeEnum engine, Map<String, String> options) {
-        String fingerprint = ByteUtils.sha256Hex("dex:" + sha256).substring(0, 16);
+        String fingerprint = ByteUtils.sha256Hex("dex:" + sha256 + dependencies(workspace, engine)).substring(0, 16);
         return new CodeCacheKey(workspaceId(workspace), fingerprint, internalName, engine,
                 versionedOptions(engine, options), KEY_VERSION);
+    }
+
+    // 只对原生 bdec 追加工作区闭包, 其他插件保持已有缓存键.
+    static String dependencies(Workspace workspace, DecompilerTypeEnum engine) {
+        return DecompilerTypeEnum.BDEC.equals(engine) && workspace.kind().isAndroid()
+                ? BdecDexClasses.dexDependencies(workspace) : "";
     }
 
     // 插件升级后隔离所有源码缓存, 不改变原有的引擎名称和配置身份.

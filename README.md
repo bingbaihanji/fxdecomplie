@@ -2,7 +2,7 @@
 
 **Soka**（そうか，意为“原来如此”）是基于 JDK 25 和 JavaFX 的桌面反编译工具。可打开 JAR、ZIP、APK、DEX、目录和单个 `.class`，在 Java 源码、JVM 字节码或 Smali 之间查看和定位代码。
 
-**bdec 是唯一内置引擎，也是首次启动的默认引擎。** 打开 APK 不会自动切换到 JADX。默认查看整类 Java 源码时，Soka 按需用 dex2jar 把 DEX 转为 JVM 字节码，再交给 bdec。选择 JADX 插件后则优先直接读取 DEX。bdec 的原生 DEX 方法预览用于控制流图，不替换整类源码。
+**bdec 是唯一内置引擎，也是首次启动的默认引擎。** 打开 APK 或 DEX 后，bdec 优先直接从 DEX 还原整类 Java 源码。只有候选通过独立指令校验和内存复编才采用；未通过时，普通请求回退到 dex2jar 转换后的 JVM 字节码。打开 APK 不会自动切换到 JADX。
 
 [快速开始](#快速开始) · [APK 反编译流程](#apk-反编译流程) · [源码导航](#源码导航) · [MCP 服务插件](#mcp-服务插件) · [项目结构](#项目结构) · [配置与数据](#配置与数据)
 
@@ -58,34 +58,37 @@ bin/
 
 ### 查看整类源码
 
-浏览时按当前引擎选择输入，源码搜索、导出和 MCP 源码请求按各自选择的引擎分流。下图展示正常路径，省略缓存命中和失败回退。
+浏览、刷新、独立窗口、源码全文搜索、工作区导出及 MCP 源码工具按各自选择的引擎处理。以下为普通请求未命中源码缓存时的流程，严格对比不执行回退。
 
 ```mermaid
 flowchart TD
-    APK["APK 中的 classes*.dex 或独立 DEX"] --> IDX[类与成员索引]
-    IDX --> SEL{整类源码请求}
-    SEL -->|bdec 默认或其他 class 引擎| JVM[dex2jar 转换目标类所在的 DEX]
-    JVM --> CLS[读取目标 JVM class]
-    CLS --> ENG[bdec 或所选 class 插件]
-    ENG --> JAVA[Java 源码]
-    SEL -->|JADX 插件| DIRECT[直接读取原始 DEX]
+    IDX[工作区 DEX 索引] --> SEL{所选引擎}
+    SEL -->|默认 bdec| NATIVE[原生 DEX 整类候选]
+    NATIVE --> CHECK{独立解码与内存复编通过?}
+    CHECK -->|是| JAVA[Java 源码]
+    CHECK -->|否| JVM[dex2jar 转换目标类所在的 DEX]
+    SEL -->|仅支持 class 的插件| JVM
+    JVM --> CLS[bdec JVM 前端或所选 class 插件]
+    CLS --> JAVA
+    SEL -->|JADX 插件| DIRECT[插件直接读取 DEX]
     DIRECT --> JAVA
-    IDX --> RAW[原始 DEX 指令]
-    RAW --> SMALI[Smali 与 Android CFG]
-    RAW --> PREVIEW[bdec 验证通过后显示 CFG 方法片段]
+    DIRECT -->|允许回退时| JVM
+    IDX --> RAW[Smali 与 Android CFG]
 ```
 
 | 所选引擎 | 整类反编译的输入 | 说明 |
 |---|---|---|
-| **bdec（默认）** | JVM class | [BdecDecompiler](soka-core/src/main/java/com/bingbaihanji/soka/decompiler/BdecDecompiler.java) 调用 `BdecEngine`，不以原生 DEX 整类候选替代结果 |
-| Vineflower、CFR、Procyon、JD-Core | JVM class | 与 bdec 共用 DEX 转换产物，无需插件自行解析 DEX |
-| **JADX 插件** | 优先原始 DEX | [JadxDecompiler](plugin-soka/plugin-jadx/src/main/java/com/bingbaihanji/soka/plugins/jadx/JadxDecompiler.java) 实现可选接口 `DexDecompiler`，按需读取目标类族和同一 DEX 内的有限依赖，只用软引用复用最近一份 DEX 的索引，不等同于完整的跨 DEX 分析 |
+| **bdec（默认）** | 优先原始 DEX | [BdecDecompiler](soka-core/src/main/java/com/bingbaihanji/soka/decompiler/BdecDecompiler.java) 实现 `DexDecompiler`。无法验证时整类转入 `BdecEngine` 的 JVM 路径，不拼接两种源码 |
+| Vineflower、CFR、Procyon、JD-Core | JVM class | 继续共用 dex2jar 转换产物，无需插件自行解析 DEX |
+| **JADX 插件** | 优先原始 DEX | [JadxDecompiler](plugin-soka/plugin-jadx/src/main/java/com/bingbaihanji/soka/plugins/jadx/JadxDecompiler.java) 按需读取目标类族和同一 DEX 内的有限依赖，不等同于完整的跨 DEX 分析 |
 
-**dex2jar 按整份 DEX 转换，Java 源码按请求生成。** 例如 `Foo` 位于 `classes2.dex`，第一次用 bdec 打开它时，[DexConversionService](soka-core/src/main/java/com/bingbaihanji/soka/service/android/DexConversionService.java) 先查转换缓存；未命中才把整份 `classes2.dex` 转成包含 class 的 ZIP，再读取 `Foo.class`。同一 DEX 中其他类可以复用这份产物。解析依赖或执行全局分析时，可能再触发其他 DEX 的转换。
+**读取 DEX 不等于转换 DEX。** bdec 的原生整类评估需要完整的 DEX 集合，首次使用时会读取工作区中的所有 DEX，按请求生成目标类源码。原生成功时不需要把 DEX 转换为 JVM class；为检查候选而在内存中生成的复编产物不会用作反编译输入。只有走 class 路径或使用依赖 JVM 字节码的分析功能时，[DexConversionService](soka-core/src/main/java/com/bingbaihanji/soka/service/android/DexConversionService.java) 才按需转换相应的整份 DEX，后续类可复用转换产物。
+
+主窗口打开或刷新 Android 类成功后，状态栏显示实际引擎及 `DEX` 或 `JVM`。例如 `bdec · JVM` 表示仍使用 bdec，但输入来自转换后的 class。JAR 和普通 class 的处理方式不变。
 
 ### 缓存、失败与回退
 
-- [ClassSourceService](soka-core/src/main/java/com/bingbaihanji/soka/service/decompile/ClassSourceService.java) 根据 Android 工作区和引擎是否支持 `DexDecompiler` 选择输入。普通浏览取得 class 字节或 DEX 标识后，再查对应的源码缓存。**转换缓存和源码缓存相互独立**，切换引擎不必重复转换同一份 DEX。
+- [ClassSourceService](soka-core/src/main/java/com/bingbaihanji/soka/service/decompile/ClassSourceService.java) 根据 Android 工作区和引擎是否支持 `DexDecompiler` 选择输入。普通浏览取得 class 字节或 DEX 标识后，再查对应的源码缓存。**转换缓存和源码缓存相互独立**。原生 bdec 的源码缓存还区分工作区全部 DEX 摘要、索引完整性及所选 SDK 和外部库的文件标识。回退结果不写入原生源码缓存。
 - [DecompilerRunner](soka-core/src/main/java/com/bingbaihanji/soka/service/decompile/DecompilerRunner.java) 在普通请求中允许回退。原始 DEX 反编译失败时，若不是取消、中断或暂时性失败且能取得 class，可先用同一引擎处理 class，再尝试其他可用引擎。普通 class 引擎失败时尝试的是其他引擎的 **class 入口**，不会因此自动改走原生 DEX。
 - DEX 只转换成功一部分时，产物仅在当前工作区临时复用。出现方法转换错误的类不作为完整 class 提供。打开 Android 类时若读取 class 抛出转换异常，编辑器保留错误说明并切到 Smali；也可手动改用 JADX 直接读取 DEX。
 - MCP `start_engine_comparison` 使用严格模式，绕过源码缓存，不换引擎或输入。普通 `get_class_source` 和 `resolve_symbol` 返回 `requestedEngine`、实际 `engine`、`inputFormat`（`class` 或 `dex`）和 `fallback`。即使引擎名相同，输入也可能从 DEX 降级为 class。
@@ -96,7 +99,7 @@ flowchart TD
 
 - **正向定位**：点击基本块，可在 Java / Smali 之间选择跳转目标。没有可靠 Java 行时使用 Smali。图中数字是方法内从 0 开始的指令序号，不是字节偏移。
 - **反向定位**：保持 CFG 打开，单击来源编辑器中的 Java 语句或 Smali 指令可高亮对应基本块。同一行可以对应多个块；刷新源码后需重新打开 CFG。
-- **精确映射**：JADX 可直接提供 DEX 位置。bdec 按需重放目标方法的 DEX 转换，核对实际 JVM 指令、操作数、跳转目标、异常表及局部变量来源，再将指令关联到当前 Java 源码。只有通过校验的位置才标为精确，不直接把调试行当作反编译行。
+- **精确映射**：JADX 可直接提供 DEX 位置。bdec 原生整类行表使用所属类、完整方法签名和代码单元偏移定位，排除结构推断位置。JVM 回退时，bdec 按需重放目标方法的 DEX 转换，核对实际 JVM 指令、操作数、跳转目标、异常表及局部变量来源，再将指令关联到当前 Java 源码。只有通过校验的位置才标为精确，不直接把调试行当作反编译行。
 - **结构推断**：纯 `nop` / `goto` 块可沿唯一正常后继定位，空构造器或隐式返回可定位到声明或方法结束行。界面分别统计精确与推断的块，不能证明的对应关系不标为精确。
 
 <details>
@@ -110,20 +113,26 @@ flowchart TD
 
 ### bdec 原生 DEX 前端
 
+[BdecDexClasses](soka-core/src/main/java/com/bingbaihanji/soka/decompiler/BdecDexClasses.java) 在引擎与编辑器之间执行以下检查：
+
+1. **输入完整**：DEX 集合不能有重复定义或因解析错误、数量限额而缺失。整类评估的 DEX 解压总预算为 64 MiB，超限直接放弃原生整类路径。独立请求含 `$` 的内部类时也走 JVM 路径；外层类的原生候选可以包含成员类。
+2. **候选完整**：调用 [DexFrontend.assessClass](soka-core/src/main/java/com/bingbaihanji/bdec/dex/DexFrontend.java)，只继续处理 `CANDIDATE`，不发布局部成功的方法。用独立的 DEX 解码器对照目标类的方法集、每条指令的地址和行号范围，对带保护区的方法额外核对异常表。
+3. **复编与声明一致**：[DexCandidateCompiler](soka-core/src/main/java/com/bingbaihanji/soka/decompiler/DexCandidateCompiler.java) 使用 `javac --release 17 -proc:none` 在内存中编译候选，不提供原始目标类或其内部类作为依赖。按需从原始 DEX 补充依赖类、方法和字段的泛型签名及受检异常，再对照顶层类型、父类、接口与非合成字段和方法的擦除签名。验证失败、缺少编译器或依赖不足时不采用候选。复编通过不能证明运行行为完全等价。
+
 **CFG 方法片段与主编辑器的整类 Java 源码独立。** 当前类使用 bdec 时，打开 Android CFG 会调用 `BdecDecompiler.previewWorkspace`。单份 DEX 使用 `DexFrontend.decompileWorkspace`，MultiDex 使用 `decompileIndexed` 按类型加载依赖，额外解压预算为 64 MiB。只有通过校验才显示「bdec 原生 DEX · Java 方法片段」。片段行号只在片段内有效；无法验证、类定义重复或依赖超出预算时，仍可查看 CFG 和 Smali。
 
-原生预览可用本机 `android.jar` 和外部库核对类型、成员与受检异常。以下配置**不改变整类引擎**，也不是打开 APK 的前提：
+原生整类评估与方法预览共用本机 `android.jar` 和外部库配置，用于核对类型、成员与受检异常。这些配置不是打开 APK 的前提：
 
 - SDK 依次查找 `-Dbdec.android.sdk`、`ANDROID_HOME`、`ANDROID_SDK_ROOT` 和常规安装目录。优先匹配清单的 `compileSdk`，缺失时用 `targetSdk`；两者都缺失才选择最新稳定平台。无匹配平台时仍可使用已有的 DEX 分析。
-- `-Dbdec.dex.libraries` 接受本机 JAR / AAR 的绝对路径，Windows 用 `;` 分隔，其他平台用 `:`。AAR 只索引根目录的 `classes.jar`。指定库损坏时不生成原生片段。
+- `-Dbdec.dex.libraries` 接受本机 JAR / AAR 的绝对路径，Windows 用 `;` 分隔，其他平台用 `:`。原生引擎只索引 AAR 根目录的 `classes.jar`。宿主复编使用工作区声明、SDK 和外部 JAR；若必须依赖 AAR 中的类才能复编，请另行提供对应 JAR。
 
 ```powershell
 java "-Dbdec.android.sdk=D:\Android\Sdk" "-Dbdec.dex.libraries=D:\libs\api.jar;D:\libs\ui.aar" -jar bin/soka.jar
 ```
 
-**独立整类验证**：[DexFrontend.assessClass](soka-core/src/main/java/com/bingbaihanji/bdec/dex/DexFrontend.java) 用于评估原生整类候选，不是 Soka 浏览或导出的默认入口。原生前端可核验部分多路分支、共享标签、查找循环、成员构造和嵌套回调。枚举分派需要完整的映射表引用证据；按需加载的索引不能证明数组未被其他方法修改时，不折叠该分派。
+**历史独立验证与宿主验收的区别**：以下数据来自引擎单独验证，未统计本节新增的宿主校验和整类回退。
 
-2026-12-29 使用 diting 的 Debug 和 Release APK 单独验收该接口。按应用源码目录中的 52 个顶级声明逐一对照，两版各 **52/52** 个候选通过整批复编。验证时从类路径移除了候选类及其内部类的原始字节码，并用 JVM 桩对照关键路径的返回值、调用顺序和异常。结果不含第三方库，不单独计内部类和合成类。**这个比例仅适用于该样本的原生整类候选**，不能作为 Soka 默认链路或其他 APK 的复编率，也不能证明 Android 真机上的行为等价。
+2026-12-29 使用 diting 的 Debug 和 Release APK 单独验收 `DexFrontend.assessClass`。按应用源码目录中的 52 个顶级声明逐一对照，两版各 **52/52** 个候选通过整批复编。验证时从类路径移除了候选类及其内部类的原始字节码，并用 JVM 桩对照关键路径的返回值、调用顺序和异常。结果不含第三方库，不单独计内部类和合成类。**这个比例仅适用于该样本的原生整类候选**，不能作为 Soka 默认链路或其他 APK 的复编率，也不能证明 Android 真机上的行为等价。
 
 ### 清单、资源与类信息
 

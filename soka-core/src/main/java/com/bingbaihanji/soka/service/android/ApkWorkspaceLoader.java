@@ -38,11 +38,13 @@ public final class ApkWorkspaceLoader {
         try {
             List<ApkArchive.EntryInfo> entries = archive.entries();
             List<DexInput> dexInputs = new ArrayList<>();
+            boolean truncated = false;
             for (ApkArchive.EntryInfo entry : entries) {
                 if (!AndroidInputDetector.isDexEntryName(entry.name())) {
                     continue;
                 }
                 if (dexInputs.size() >= ApkLimits.MAX_DEX_COUNT) {
+                    truncated = true;
                     break;
                 }
                 dexInputs.add(new DexInput(entry.name(), entry.size(),
@@ -62,6 +64,9 @@ public final class ApkWorkspaceLoader {
             }
 
             List<String> warnings = new ArrayList<>(provider.warnings());
+            if (truncated) {
+                warnings.add("DEX 数量超过限额, 已跳过部分文件");
+            }
             String manifestXml = null;
             ApkArchive.EntryInfo manifestEntry = archive.entry("AndroidManifest.xml");
             if (manifestEntry != null) {
@@ -134,7 +139,7 @@ public final class ApkWorkspaceLoader {
                     classInfos);
             workspace.registerCloseable(provider);
             workspace.bindDexInfo(provider.dexInfos(), provider::conversionWarnings, provider::readSmali,
-                    provider::inputFor);
+                    provider::inputFor, !truncated && provider.warnings().isEmpty());
             workspace.registerCloseable(archive);
             // 访问 JVM 视图或 class 引擎时才按 DEX 转换, 避免原生浏览与索引触发全包转换.
             return workspace;

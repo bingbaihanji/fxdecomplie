@@ -92,7 +92,7 @@ public final class DecompilerFactory {
 
     /** 仅在后台处理 Android 输入时探测可选接口, 不依赖具体插件名称. */
     public static boolean supportsNativeDex(DecompilerTypeEnum engine) {
-        if (engine == null || DecompilerTypeEnum.BDEC.equals(engine) || !isAvailable(engine)) {
+        if (engine == null || !isAvailable(engine)) {
             return false;
         }
         try {

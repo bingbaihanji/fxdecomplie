@@ -57,13 +57,17 @@ public final class SourceSnapshotCache {
     }
 
     /** 读取指定代数下的快照；代数已变化时返回 null */
-    public synchronized Map<String, String> get(Workspace workspace, DecompilerTypeEnum engine,
-                                                Map<String, String> options, long expectedGeneration) {
-        if (!current(workspace, expectedGeneration)) {
-            return null;
+    public Map<String, String> get(Workspace workspace, DecompilerTypeEnum engine,
+                                   Map<String, String> options, long expectedGeneration) {
+        // 外部库的文件状态查询不能占用快照锁, 锁内重新检查工作区代次.
+        String key = key(workspace, engine, options, expectedGeneration);
+        synchronized (this) {
+            if (!current(workspace, expectedGeneration)) {
+                return null;
+            }
+            Snapshot snapshot = cache.get(key);
+            return snapshot == null ? null : snapshot.sources();
         }
-        Snapshot snapshot = cache.get(key(workspace, engine, options, expectedGeneration));
-        return snapshot == null ? null : snapshot.sources();
     }
 
     /** 仅当代数未变时发布快照；返回是否发布 */
@@ -127,6 +131,7 @@ public final class SourceSnapshotCache {
     private String key(Workspace workspace, DecompilerTypeEnum engine,
                        Map<String, String> options, long generation) {
         return CacheKeys.workspaceId(workspace) + "|" + engine.name() + "|"
-                + CacheKeys.versionedOptions(engine, options) + "|" + generation;
+                + CacheKeys.versionedOptions(engine, options) + "|" + generation
+                + CacheKeys.dependencies(workspace, engine);
     }
 }
