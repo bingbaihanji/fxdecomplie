@@ -37,6 +37,8 @@ final class DexTypedSsa {
     private final Map<Integer, String> sourceTypes;
     // 循环 PHI 和死定义判定共用一个含异常边的活跃解, 不为每个直线片段重新求解.
     private final Map<Integer, BitSet> inputs;
+    // 记录非顺序入口, 证明局部求值区间不被其他路径切入.
+    private final BitSet entries = new BitSet();
     private final BitSet unused = new BitSet();
     private final List<Use> uses = new ArrayList<>();
 
@@ -58,6 +60,14 @@ final class DexTypedSsa {
         this.owner = owner;
         progress.stage = DexDiagnostic.Reason.INSTRUCTION_GRAPH;
         graph = analysis.graph();
+        for (var node : graph.nodes()) {
+            for (int next : node.next()) {
+                if (next != node.pc() + node.width()) {
+                    entries.set(next);
+                }
+            }
+        }
+        code.handlers().forEach(handler -> entries.set(handler.target()));
         progress.stage = DexDiagnostic.Reason.REGISTER_TYPES;
         var parameters = new HashMap<Integer, String>();
         var wideInputs = new HashSet<Integer>();
@@ -138,6 +148,12 @@ final class DexTypedSsa {
 
     DexExceptionGraph graph() {
         return graph;
+    }
+
+    // 区域的首条指令允许有多个前驱, 边界之后至最后一条指令只能顺序进入.
+    void verifySingleEntry(int start, int last) {
+        int next = entries.nextSetBit(start + 1);
+        require(start <= last && (next < 0 || next > last));
     }
 
     DexTypedCall call(int pc) {

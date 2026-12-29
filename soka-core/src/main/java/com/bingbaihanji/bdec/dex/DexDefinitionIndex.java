@@ -32,6 +32,12 @@ final class DexDefinitionIndex {
         indexed = false;
     }
 
+    // 整类入口已经遍历全部文件并核对唯一性, 复用其读取器而不再次解析同一文件头.
+    void remember(String owner, DexCodeReader.Definition definition) {
+        require(!indexed && definitions.isEmpty());
+        definitions.put(owner, Optional.of(definition));
+    }
+
     // 索引必须返回包含目标定义的真实文件.
     DexDefinitionIndex(Function<String, Optional<byte[]>> index) {
         require(index != null);

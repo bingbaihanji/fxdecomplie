@@ -88,20 +88,6 @@ final class DexCapturedAction {
         return source.append("} }").toString();
     }
 
-    // 回调仍走完整方法验证. 允许分配具名对象, 禁止在回调中递归展开匿名类.
-    static String renderOuter(String owner, DexCode run, DexWorkspace workspace) {
-        var words = run.units();
-        require(run.signature().isEmpty());
-        for (var node : DexExceptionGraph.read(run).nodes()) {
-            if ((words[node.pc()] & 255) == 0x22) {
-                String target = run.types().get(Short.toUnsignedInt(words[node.pc() + 1]));
-                require(target != null && workspace.allocationType(target, owner).equals("L" + target + ";"));
-            }
-        }
-        var body = DexFrontend.decodeMethod(run, owner, "run()V", workspace).orElseThrow(IllegalArgumentException::new);
-        return "new java.lang.Runnable() {\n" + body.source().indent(8) + "    }";
-    }
-
     // 构造器只允许 iput-object p1, p0, field, invoke-direct {p0}, Object.<init>()V 和 return-void.
     static void verifyConstructor(DexCode init, int fieldIndex) {
         require(init != null && DexConstructorPairs.validFlags(init.accessFlags()) && init.handlers().isEmpty());

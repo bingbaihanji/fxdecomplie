@@ -178,7 +178,7 @@ final class DexCodeReader {
     }
 
     /** 只为实际查到的类型解码声明, 不读取无关方法体或把局部索引暴露给其他 DEX. */
-    record Metadata(DexHierarchy.Node node, int singleField, List<Integer> methodIds) {}
+    record Metadata(DexHierarchy.Node node, int singleField, List<Integer> methodIds, List<Integer> enumOffsets) {}
 
     // 父类型及接口使用内部名. class_data 的四组索引分别累加, 预算先于分配检查.
     Metadata metadata(int entry) {
@@ -192,6 +192,8 @@ final class DexCodeReader {
         var calls = new ArrayList<DexCode.Method>();
         // 注解目录按本文件的 method_id 寻址, 不能用调用方 DEX 的索引或声明序号代替.
         var methodIds = new ArrayList<Integer>();
+        // 仅为简单枚举保留隐式方法位置. 其他声明不持有任何方法体或额外索引.
+        var offsets = new ArrayList<Integer>();
         int single = -1;
         int data = dex.getInt(entry + 24);
         if (data != 0) {
@@ -238,10 +240,47 @@ final class DexCodeReader {
                 require(textBudget >= 0);
                 calls.add(new DexCode.Method(owner, name, descriptor, access));
                 methodIds.add(id);
+                if ((flags & AccessFlags.ACC_ENUM) != 0 && direct + virtual <= 5) {
+                    offsets.add(code);
+                }
             }
         }
         var node = new DexHierarchy.Node(flags, parent, interfaces, calls, members);
-        return new Metadata(node, single, List.copyOf(methodIds));
+        return new Metadata(node, single, List.copyOf(methodIds), List.copyOf(offsets));
+    }
+
+    // 普通反编译入口仍拒绝直接发布枚举的隐式方法. 这里保留原始引用供整体验证.
+    Map<String, DexCode> enumBodies(int entry, Metadata metadata) {
+        var node = metadata.node();
+        var methods = node.methods();
+        var offsets = metadata.enumOffsets();
+        String owner = tables.classOwner(dex.getInt(entry));
+        require((node.flags() & AccessFlags.ACC_ENUM) != 0 && "java/lang/Enum".equals(node.parent())
+                && node.interfaces().isEmpty() && methods.size() == 5 && offsets.size() == methods.size()
+                && dex.getInt(entry + 28) == 0 && new HashSet<>(offsets).size() == offsets.size());
+        var declarations = new HashMap<Integer, Integer>();
+        var header = classHeader(entry);
+        int directory = dex.getInt(entry + 20);
+        require(header.member() != null && header.member().matches(owner, node.flags()) && header.members().isEmpty()
+                && header.signature().equals("Ljava/lang/Enum<L" + owner + ";>;")
+                && dex.getInt(directory + 4) == 0);
+        var annotations = declaredAnnotations(directory, methods.size(), header);
+        for (int i = 0; i < methods.size(); i++) {
+            require(declarations.put(metadata.methodIds().get(i), methods.get(i).accessFlags()) == null);
+        }
+        var bodies = new HashMap<String, DexCode>();
+        for (int i = 0; i < methods.size(); i++) {
+            var method = methods.get(i);
+            int offset = offsets.get(i);
+            tables.checkData(offset, 16);
+            require(offset > 0 && offset % 4 == 0 && dex.getInt(offset + 12) <= 512);
+            var annotation = annotations.remove(metadata.methodIds().get(i));
+            var code = readCode(offset, method.accessFlags(), MethodTypeDesc.ofDescriptor(method.descriptor()),
+                    Map.of(), entry, declarations, annotation == null ? Annotations.EMPTY : annotation);
+            require(bodies.put(method.name() + method.descriptor(), code) == null);
+        }
+        require(annotations.isEmpty());
+        return Map.copyOf(bodies);
     }
 
     /** 具名成员与方法内匿名类的外围证据互斥, 恰有一项非空. */
@@ -844,44 +883,10 @@ final class DexCodeReader {
             int set = dex.getInt(entry + 4);
             tables.checkData(set, 4);
             require(dex.getInt(set) > 0 && dex.getInt(set) <= 2);
-            if (header.capturesOuter() && implicitParameters(method, set, header.member())) {
-                result.put(method, Annotations.EMPTY);
-            } else {
-                result.put(method, readAnnotations(set, true));
-            }
+            result.put(method, readAnnotations(set, true, method, header.member()));
             previous = method;
         }
         return result;
-    }
-
-    // D8 为成员构造器保存的隐式首参必须是 final mandated, 其余参数不能丢失标志或名字.
-    private boolean implicitParameters(int id, int set, DexMemberClass member) {
-        if (dex.getInt(set) != 1 || set % 4 != 0) {
-            return false;
-        }
-        tables.checkData(set, 8);
-        int offset = dex.getInt(set + 4);
-        tables.checkData(offset, 3);
-        var cursor = dex.duplicate().position(offset);
-        if (cursor.get() != 2 || !tables.typeMatches(uleb(cursor), "Ldalvik/annotation/MethodParameters;")) {
-            return false;
-        }
-        int method = tables.methods.at(id);
-        require(tables.stringMatches(dex.getInt(method + 4), "<init>"));
-        var proto = MethodTypeDesc.ofDescriptor(tables.referenceDescriptor(dex.getChar(method + 2)));
-        int count = proto.parameterCount();
-        require(count > 0 && proto.parameterType(0).descriptorString().equals("L" + member.enclosing() + ";"));
-        require(uleb(cursor) == 2 && tables.stringMatches(uleb(cursor), "accessFlags"));
-        require(cursor.get() == 0x1c && uleb(cursor) == count);
-        for (int i = 0; i < count; i++) {
-            var flag = DexEncodedValue.read(cursor, tables::stringLiteral, tables::typeText);
-            require("I".equals(flag.valueType()) && flag.bits() == (i == 0 ? 0x8010 : 0));
-        }
-        require(tables.stringMatches(uleb(cursor), "names") && cursor.get() == 0x1c && uleb(cursor) == count);
-        for (int i = 0; i < count; i++) {
-            require(cursor.get() == 0x1e);
-        }
-        return true;
     }
 
     // 只读取目标方法的系统注解. 不能从调用名称猜测受检异常或静默丢失损坏的声明.
@@ -911,6 +916,12 @@ final class DexCodeReader {
 
     // 预览只取方法签名和异常表. 整类模式不得静默丢失其他注解.
     private Annotations readAnnotations(int set, boolean strict) {
+        return readAnnotations(set, strict, -1, null);
+    }
+
+    // 只有严格类模式可验证并消除编译器声明的隐式形参, 不影响单方法宽松预览.
+    private Annotations readAnnotations(int set, boolean strict, int method, DexMemberClass member) {
+        boolean parameters = false;
         int size = dex.getInt(set);
         require(set % 4 == 0 && size >= 0 && size <= 256);
         tables.checkData(set + 4, size * 4);
@@ -925,6 +936,12 @@ final class DexCodeReader {
             if (tables.typeMatches(type, "Ldalvik/annotation/Signature;")) {
                 require(signature.isEmpty() && visibility == 2);
                 signature = readSignature(cursor);
+                continue;
+            }
+            if (member != null && tables.typeMatches(type, "Ldalvik/annotation/MethodParameters;")) {
+                require(!parameters && visibility == 2);
+                DexImplicitParameters.verify(dex, tables, cursor, method, member, size);
+                parameters = true;
                 continue;
             }
             if (!tables.typeMatches(type, "Ldalvik/annotation/Throws;")) {

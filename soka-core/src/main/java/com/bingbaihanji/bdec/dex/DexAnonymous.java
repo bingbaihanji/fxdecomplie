@@ -47,12 +47,15 @@ record DexAnonymous(List<String> declarations, String expression) {
         var def = workspace.definition(owner).orElseThrow(IllegalArgumentException::new);
         var enclosing = def.enclosingMethod(owner).orElseThrow(IllegalArgumentException::new);
         require(enclosing.owner().equals(caller) && key.equals(enclosing.name() + enclosing.descriptor()));
-        var node = def.reader().metadata(def.entry()).node();
+        var node = workspace.node(owner).orElseThrow(IllegalArgumentException::new);
         String descriptor = call.method().descriptor();
         var init = def.read(owner, "<init>" + descriptor).orElseThrow(IllegalArgumentException::new);
         require(init.accessFlags() == 0x10000 && init.exceptions().isEmpty()
                 && (init.signature().isEmpty() || init.signature().equals("()V")));
-        var fields = DexCaptureLayout.fields(init, node, descriptor);
+        String contract = workspace.allocationType(owner, caller);
+        boolean stateful = contract.equals("Ljava/util/Iterator;") && !init.fields().isEmpty();
+        var fields = stateful ? DexCaptureLayout.iteratorFields(init, node, owner, caller)
+                : DexCaptureLayout.fields(init, node, descriptor);
         require(!fields.isEmpty() && fields.size() == args.size());
         var declarations = new ArrayList<String>();
         var bindings = new HashMap<DexCode.FieldRef, String>();
@@ -79,7 +82,6 @@ record DexAnonymous(List<String> declarations, String expression) {
         }
         var child = new DexWorkspace(workspace, bindings);
         String signature = def.reader().classSignature(def.entry());
-        String contract = workspace.allocationType(owner, caller);
         var bodies = new StringBuilder();
         String sourceType;
         if (contract.equals("Ljava/util/Iterator;")) {
@@ -93,6 +95,9 @@ record DexAnonymous(List<String> declarations, String expression) {
             require(sourceType.equals(inferred));
             var bridge = def.read(owner, "next()Ljava/lang/Object;").orElseThrow(IllegalArgumentException::new);
             DexCaptureLayout.verifyBridge(bridge, owner, target);
+            if (stateful) {
+                bodies.append(DexAnonymousState.render(owner, init, node, child));
+            }
             bodies.append(body(child, def, owner, "hasNext()Z"));
             bodies.append(body(child, def, owner, "next" + target));
         } else {

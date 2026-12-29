@@ -67,12 +67,13 @@ record DexSwitchIr(List<Step> prefix, int pc, Variable selector, List<Arm> arms,
         }
         List<Step> tail = List.of();
         if (join >= 0) {
-            // 只认可独立解码出的汇合点, 不能跳入操作数或其他 case 的入口.
+            // 只认可独立解码出的汇合点, 不能跳入操作数.
             if (joinIndex < 0) {
                 return Optional.empty();
             }
             if ((words[join] & 255) != 0x0f) {
-                if (join <= keys.lastKey()) {
+                // 最后一个 case 可直接分派到共享尾, 其入口值由 switch 前的快照提供.
+                if (join < keys.lastKey()) {
                     return Optional.empty();
                 }
                 tail = readTail(words, join, last, values.clone(), arms, offsets);
@@ -129,33 +130,44 @@ record DexSwitchIr(List<Step> prefix, int pc, Variable selector, List<Arm> arms,
         return null;
     }
 
-    // 计算尾只接受显式赋值的前驱. 暂用尾部入口关联各臂, 汇合后再绑定真实返回地址.
+    // 空前驱暂不绑定值, 等 readTail 从其他前驱证明合流槽后再读取入口快照.
     private static Arm incoming(List<Integer> keys, boolean fallback, List<Step> steps, int exit, int target) {
-        if (steps.isEmpty()) {
-            return null;
-        }
-        var value = (Variable) steps.getLast().instruction().resultValue();
+        var value = steps.isEmpty() ? null : (Variable) steps.getLast().instruction().resultValue();
         return new Arm(List.copyOf(keys), fallback, List.copyOf(steps), exit, target, value);
     }
 
-    // 各臂最后写入同一槽才能合并. 其他被任一前驱覆盖的槽不可继续引用分支前的旧值.
+    // 至少一个前驱显式写入, 所有非空前驱的末次写入必须指向同一槽.
     private static List<Step> readTail(short[] words, int start, int last, Variable[] values,
                                        List<Arm> arms, List<Integer> offsets) {
         int slot = -1;
-        for (int i = 0; i < arms.size(); i++) {
-            var arm = arms.get(i);
-            if (arm.returnPc() != start) {
+        for (var arm : arms) {
+            if (arm.returnPc() != start || arm.steps().isEmpty()) {
                 continue;
             }
             if (slot >= 0 && slot != arm.value().slot()) {
                 return List.of();
             }
             slot = arm.value().slot();
+        }
+        if (slot < 0) {
+            return List.of();
+        }
+        // 清除分支写入前先保存旧值. 空臂只可沿用该值, 不能借用其他臂的定义.
+        var inherited = DexIntDecoder.read(values, slot);
+        for (int i = 0; i < arms.size(); i++) {
+            var arm = arms.get(i);
+            if (arm.returnPc() != start) {
+                continue;
+            }
+            var value = arm.steps().isEmpty() ? inherited : arm.value();
+            if (value == null) {
+                return List.of();
+            }
             for (var step : arm.steps()) {
                 values[((Variable) step.instruction().resultValue()).slot()] = null;
             }
             arms.set(i, new Arm(arm.keys(), arm.fallback(), arm.steps(), arm.jump() ? arm.exit() : last,
-                    last, arm.value()));
+                    last, value));
         }
         var joined = new Variable(slot, -1, JavaType.INT, false, slot);
         joined.setName("joined");

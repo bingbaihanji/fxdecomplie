@@ -33,37 +33,31 @@ final class DexWorkspace {
     // 可跨请求共享的外部类声明, 独立于工作区字节和寄存器状态.
     private final DexClassPath libraries;
     private final DexDefinitionIndex localTypes;
-    // 同一个回调多次读取外围实例时只验证一次创建点, 不跨工作区保存.
-    private final Map<DexCode.FieldRef, String> captures = new HashMap<>();
+    // 委托链证明和捕获作用域都限定在单次工作区请求内.
+    private final Map<String, DexConstructorDelegation> delegations = new HashMap<>();
+    private final DexCaptureScope captures;
     private final DexHierarchy hierarchy = new DexHierarchy(this::node);
 
-    // 每个匿名方法独立持有其创建点的只读绑定, 不污染其他方法的解析缓存.
-    private final Map<DexCode.FieldRef, String> bound;
-
-    // 只继承只读输入, 防止递归预览改变外层解析状态.
+    // 嵌套回调共享只读输入, 不共享方法级解析状态.
     DexWorkspace(DexWorkspace parent, Map<DexCode.FieldRef, String> bindings) {
-        require(!parent.bound.containsValue(""));
         libraries = parent.libraries;
         localTypes = new DexDefinitionIndex(parent.localTypes);
-        var scope = new HashMap<>(parent.bound);
-        scope.putAll(bindings);
-        bound = Map.copyOf(scope);
+        captures = new DexCaptureScope(this, parent.captures, bindings);
     }
 
-    // 只对通过创建点验证的匿名体开放一层嵌套.
+    // 当前方法是否位于已经核准的匿名创建点内.
     boolean inCallback() {
-        return !bound.isEmpty();
+        return captures.inCallback();
     }
 
-    // 跨层透传仅允许已经绑定且不可变的同型局部变量.
+    // 跨层传递的局部值必须由上层捕获.
     boolean capturedLocal(String value, String type) {
-        return value.startsWith("capture") && bound.entrySet().stream()
-                .anyMatch(e -> e.getKey().descriptor().equals(type) && e.getValue().equals(value));
+        return captures.capturedLocal(value, type);
     }
 
-    // 仅已核准的捕获字段可以绕过普通成员查找.
+    // 已绑定字段不走普通的成员解析路径.
     String captured(DexCode.FieldRef ref) {
-        return bound.get(ref);
+        return captures.captured(ref);
     }
 
     // 空输入仅供已解码的单方法验证使用.
@@ -74,14 +68,20 @@ final class DexWorkspace {
     // 文件列表只在本次解码期间持有.
     DexWorkspace(List<byte[]> files, DexClassPath libraries) {
         this.libraries = libraries;
-        bound = Map.of();
+        captures = new DexCaptureScope(this);
         localTypes = new DexDefinitionIndex(files);
+    }
+
+    // 整类发布复用入口的唯一定义, 其余跨类依赖继续按需查重.
+    DexWorkspace(List<byte[]> files, DexClassPath libraries, String owner, DexCodeReader.Definition definition) {
+        this(files, libraries);
+        localTypes.remember(owner, definition);
     }
 
     // 宿主有完整且无重复的工作区索引时仅加载命中条目, 仍由本库检查真实类定义.
     DexWorkspace(Function<String, Optional<byte[]>> index, DexClassPath libraries) {
         this.libraries = libraries;
-        bound = Map.of();
+        captures = new DexCaptureScope(this);
         localTypes = new DexDefinitionIndex(index);
     }
 
@@ -91,7 +91,7 @@ final class DexWorkspace {
     }
 
     // 外部库可能不在 APK 中, 不能因缺失而捏造声明或未知的继承边.
-    private Optional<DexHierarchy.Node> node(String owner) {
+    Optional<DexHierarchy.Node> node(String owner) {
         return declaredNode(owner).or(() -> platformType(owner));
     }
 
@@ -128,64 +128,31 @@ final class DexWorkspace {
     void verifyOuterCapture(String owner, DexCode code, String descriptor) {
         var member = definition(owner).flatMap(d -> d.memberClass(owner)).orElseThrow(IllegalArgumentException::new);
         require(!Modifier.isStatic(member.accessFlags()) && descriptor.equals("L" + member.enclosing() + ";"));
-        captureField(owner, code, descriptor);
+        captures.captureField(owner, code, descriptor);
     }
 
-    // 构造器声明与回调中的外围读取必须使用同一个字段.
-    private DexCode.FieldRef captureField(String owner, DexCode code, String descriptor) {
-        var words = code.units();
-        int self = code.registers() - code.inputs();
-        require(words.length >= 6 && self >= 0 && self < 15 && (words[0] & 255) == 0x5b
-                && (Short.toUnsignedInt(words[0]) >>> 12) == self && (words[0] >>> 8 & 15) == self + 1);
-        var ref = code.fieldRefs().get(Short.toUnsignedInt(words[1]));
-        require(ref != null && owner.equals(ref.owner()) && ref.name().matches("this\\$[0-9]+")
-                && descriptor.equals(ref.descriptor()));
-        var fields = node(owner).orElseThrow(IllegalArgumentException::new).fields().stream()
-                .filter(f -> f.name().equals(ref.name()) || (f.flags() & AccessFlags.ACC_SYNTHETIC) != 0).toList();
-        require(fields.size() == 1 && fields.getFirst().name().equals(ref.name())
-                && fields.getFirst().descriptor().equals(descriptor)
-                && fields.getFirst().flags() == (Modifier.FINAL | AccessFlags.ACC_SYNTHETIC));
-        return ref;
+    // 调用点只能请求当前类的证明, 不允许替换或跨请求复用缓存内容.
+    DexConstructorDelegation delegation(String owner) {
+        return delegations.computeIfAbsent(owner, name -> new DexConstructorDelegation(
+                definition(name).orElseThrow(IllegalArgumentException::new).layout()));
     }
 
-    // 只消除唯一构造器中保存的外围实例. 方法内匿名类还要核对声明方法不是静态方法.
+    // 只有在捕获证据完整时才将合成字段还原成外围实例.
     String outerReceiver(DexCode.FieldRef ref) {
-        return captures.computeIfAbsent(ref, this::verifyCapture);
+        return captures.outerReceiver(ref);
     }
 
-    // 注解, 保存指令和实际创建点须同时成立.
-    private String verifyCapture(DexCode.FieldRef ref) {
-        String owner = ref.owner();
+    // 同名库类型不能作为本地类的补充证据.
+    boolean libraryContains(String owner) {
+        return libraries.contains(owner);
+    }
+
+    // 枚举代码只交给隐式声明校验器, 不进入普通方法发布链路.
+    String enumSource(String owner, DexMemberClass member) {
+        require(definition("java/lang/Enum").isEmpty());
         var def = definition(owner).orElseThrow(IllegalArgumentException::new);
-        String outer = def.enclosingOwner(owner).orElseThrow(IllegalArgumentException::new);
-        require(owner.startsWith(outer + "$") && ref.descriptor().equals("L" + outer + ";"));
-        require(definition(outer).isPresent());
-        var parent = node(outer).orElseThrow(IllegalArgumentException::new);
-        require(DexMemberClass.validClassFlags(parent.flags()) && !libraries.contains(outer));
-        var constructors = node(owner).orElseThrow(IllegalArgumentException::new).methods().stream()
-                .filter(m -> m.name().equals("<init>")).toList();
-        var original = constructors.stream().filter(m -> !DexConstructorBridge.hasMarker(m.descriptor())).toList();
-        require(original.size() == 1 && original.getFirst().descriptor().startsWith("(" + ref.descriptor()));
-        var constructor = original.getFirst();
-        if (constructors.size() > 1) {
-            require(constructors.size() == 2 && def.memberClass(owner).filter(m -> !Modifier.isStatic(m.accessFlags())
-                    && m.enclosing().equals(outer)).isPresent());
-            var bridge = constructors.stream().filter(m -> m != constructor).findFirst().orElseThrow();
-            var target = new DexCode.Method(owner, "<init>", bridge.descriptor(), -1);
-            require(bridgeDelegate(def, target).equals(constructor));
-        }
-        var init = def.read(owner, "<init>" + constructor.descriptor()).orElseThrow(IllegalArgumentException::new);
-        require(ref.equals(captureField(owner, init, ref.descriptor())));
-        boolean namedMember = def.memberClass(owner).filter(m -> !Modifier.isStatic(m.accessFlags())
-                && m.enclosing().equals(outer)).isPresent();
-        DexNestAccessor.verifyCapture(init, constructor.descriptor(), namedMember);
-        def.enclosingMethod(owner).ifPresent(method -> {
-            DexNestAccessor.verifyEnclosingMethod(parent, method);
-            var creation = definition(outer).orElseThrow(IllegalArgumentException::new)
-                    .read(outer, method.name() + method.descriptor()).orElseThrow(IllegalArgumentException::new);
-            DexCaptureSite.verify(creation, constructor);
-        });
-        return type(ref.descriptor(), outer) + ".this";
+        var metadata = localTypes.metadata(owner);
+        return DexEnumDeclaration.render(owner, member, metadata.node(), def.reader().enumBodies(def.entry(), metadata));
     }
 
     // 先核准桥接体, 再按真实声明检查私有性与异常. 不能只根据访问器名称拼接源码.
@@ -196,13 +163,20 @@ final class DexWorkspace {
         String qualifier = type("L" + outer + ";", outer);
         if (receiver == null) {
             require(local.memberClass(caller).filter(m -> m.enclosing().equals(outer)).isPresent()
-                    || !bound.isEmpty() && local.enclosingMethod(caller).filter(m -> m.owner().equals(outer)).isPresent());
+                    || inCallback() && local.enclosingMethod(caller).filter(m -> m.owner().equals(outer)).isPresent());
             var hierarchy = new DexHierarchy(this::staticNode);
             verifyQualifierRoot(hierarchy, outer, caller, qualifier);
             verifyQualifierScopes(hierarchy, outer, outer, qualifier);
             receiver = qualifier;
         } else {
-            require(local.enclosingOwner(caller).filter(outer::equals).isPresent() && receiver.equals(qualifier + ".this"));
+            require(receiver.equals(qualifier + ".this"));
+            // 接收者值已由逐级读取证明, 此处仍需检查每一层的词法外围关系.
+            String scope = caller;
+            for (int depth = 0; !scope.equals(outer); depth++) {
+                require(depth < 16);
+                var def = definition(scope).orElseThrow(IllegalArgumentException::new);
+                scope = def.enclosingOwner(scope).orElseThrow(IllegalArgumentException::new);
+            }
         }
         var def = definition(outer).orElseThrow(IllegalArgumentException::new);
         var accessor = def.read(outer, target.name() + target.descriptor()).orElseThrow(IllegalArgumentException::new);
@@ -821,7 +795,7 @@ final class DexWorkspace {
     }
 
     // 只有空标记类型和逐字转发均获验证, 才能将两个入口视为同一个构造器.
-    private DexCode.Method bridgeDelegate(DexCodeReader.Definition def, DexCode.Method target) {
+    DexCode.Method bridgeDelegate(DexCodeReader.Definition def, DexCode.Method target) {
         String owner = target.owner();
         String marker = DexConstructorBridge.marker(target);
         localTypes.verifyMarker(marker);
@@ -897,14 +871,9 @@ final class DexWorkspace {
         require(init.accessFlags() == 0x10000 && run.accessFlags() == Modifier.PUBLIC);
         require(init.exceptions().isEmpty() && run.exceptions().isEmpty());
         require(descriptor.startsWith("L") && DexTypes.validType(descriptor));
-        if (expression.equals("this")) {
-            var enclosing = def.enclosingMethod(owner).orElseThrow(IllegalArgumentException::new);
-            require(enclosing.owner().equals(caller) && methodKey.equals(enclosing.name() + enclosing.descriptor()));
-            require(descriptor.equals("L" + caller + ";") && field.name().matches("this\\$[0-9]+"));
-            DexCapturedAction.verifyConstructor(init, id);
-            outerReceiver(new DexCode.FieldRef(owner, field.name(), descriptor));
-            return DexCapturedAction.renderOuter(owner, run, this);
-        }
+        var enclosing = def.enclosingMethod(owner).orElseThrow(IllegalArgumentException::new);
+        require(enclosing.owner().equals(caller) && methodKey.equals(enclosing.name() + enclosing.descriptor()));
+        require(field.name().startsWith("val$") && DexTypes.validName(field.name().substring(4)));
         int kind = declaredNode(descriptor.substring(1, descriptor.length() - 1))
                 .filter(n -> Modifier.isInterface(n.flags())).isPresent() ? 0x72 : 0x6e;
         for (var call : run.methods().values()) {

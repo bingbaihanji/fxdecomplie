@@ -65,7 +65,7 @@ final class DexCaptureLayout {
             var ref = stores[slot];
             require(parameter.descriptorString().equals(ref.descriptor()));
             String name = ref.name();
-            if (name.equals("this$0") || name.equals("this$1")) {
+            if (name.matches("this\\$[0-9]+")) {
                 int split = owner.lastIndexOf('$');
                 require(names.isEmpty() && split > 0
                         && ref.descriptor().equals("L" + owner.substring(0, split) + ";"));
@@ -101,6 +101,26 @@ final class DexCaptureLayout {
         require(code != null && code.accessFlags() == flags && code.inputs() > 0 && code.inputs() <= code.registers()
                 && code.outputs() >= 1 && code.handlers().isEmpty() && code.exceptions().isEmpty());
         return code.registers() - code.inputs();
+    }
+
+    // 匿名迭代器允许保存外围引用后再初始化私有状态, 普通局部捕获仍走严格的完整布局验证.
+    static List<String> iteratorFields(DexCode init, DexHierarchy.Node node, String owner, String caller) {
+        int self = receiver(init, DexCodeReader.ACC_CONSTRUCTOR);
+        var words = init.units();
+        require(init.inputs() == 2 && self < 15 && words.length > 6 && words[0] == (short) (self << 12
+                | (self + 1) << 8 | 0x5b));
+        require((words[2] == 0x1070 || words[2] == 0x0176) && words[4] == self
+                && OBJECT_INIT.equals(init.methods().get(Short.toUnsignedInt(words[3]))));
+        var field = new DexCode.FieldRef(owner, "this$0", "L" + caller + ";");
+        require(field.equals(init.fieldRefs().get(Short.toUnsignedInt(words[1]))));
+        require(node.fields().stream().anyMatch(f -> f.name().equals(field.name())
+                && f.flags() == (AccessFlags.ACC_FINAL | AccessFlags.ACC_SYNTHETIC)));
+        return List.of(field.name());
+    }
+
+    // 读取和写入按相同的类型顺序排列, 不能把任意 iget 当成已验证捕获.
+    static int iget(String descriptor) {
+        return 0x52 + (iput(descriptor) - 0x59);
     }
 
     // 窄整数各有独立写指令, 不能仅凭寄存器宽度判断.

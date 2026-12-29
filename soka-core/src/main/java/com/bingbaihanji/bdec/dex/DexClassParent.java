@@ -8,10 +8,15 @@ import java.lang.reflect.Modifier;
 import java.nio.BufferUnderflowException;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 
-/** 仅为可完整核准的本地普通父类开放整类 extends 声明. */
+/** 核准本地普通父类或平台异常基类的继承声明. */
 final class DexClassParent {
+    // 仅核对平台异常的固定直接父边, 每一层实际声明均须来自外部索引.
+    private static final Map<String, String> EXCEPTION_PARENTS = Map.of(
+            "java/lang/RuntimeException", "java/lang/Exception", "java/lang/Exception", "java/lang/Throwable",
+            "java/lang/Error", "java/lang/Throwable", "java/lang/Throwable", "java/lang/Object");
     // 桥接, 合成和可变参数方法不能仅用擦除原型证明源码分派.
     private static final int UNSUPPORTED = AccessFlags.ACC_BRIDGE | AccessFlags.ACC_SYNTHETIC | AccessFlags.ACC_VARARGS;
 
@@ -34,7 +39,11 @@ final class DexClassParent {
                 && !layout.contracts().contains(parent));
         try {
             workspace.verifyPackageRoot(parent, owner);
-            var base = workspace.definition(parent).orElseThrow(IllegalArgumentException::new).layout();
+            var local = workspace.definition(parent);
+            if (local.isEmpty()) {
+                return verifyException(owner, workspace, layout);
+            }
+            var base = local.get().layout();
             // 参数化父类必须由子类的实际继承签名证明, 不能把缺失签名当作原样转发.
             var projection = layout.header().signature().isEmpty() ? null
                     : DexClassProjection.superclass(owner, workspace, layout);
@@ -50,6 +59,41 @@ final class DexClassParent {
         } catch (IndexOutOfBoundsException | BufferUnderflowException invalid) {
             throw new IllegalArgumentException(invalid);
         }
+    }
+
+    // 只允许平台声明完整的非泛型异常链. 不从内置的可赋值父边推测构造器和继承成员.
+    private static Verified verifyException(String owner, DexWorkspace workspace, DexClassLayout layout) {
+        require(layout.header().signature().isEmpty() && layout.header().member() == null
+                && layout.contracts().isEmpty() && !Modifier.isAbstract(layout.flags()));
+        var inherited = new HashSet<String>();
+        String current = layout.parent();
+        require(EXCEPTION_PARENTS.containsKey(current));
+        while (true) {
+            require(workspace.libraryContains(current) && workspace.definition(current).isEmpty());
+            var type = workspace.node(current).orElseThrow(IllegalArgumentException::new);
+            require((type.flags() & ~AccessFlags.ACC_SUPER) == Modifier.PUBLIC);
+            type.fields().forEach(field -> inherited.add(field.name()));
+            type.methods().forEach(method -> inherited.add(method.name()));
+            if (current.equals("java/lang/Object")) {
+                require(type.parent() == null && type.interfaces().isEmpty());
+                break;
+            }
+            String expected = EXCEPTION_PARENTS.get(current);
+            require(expected != null && expected.equals(type.parent()));
+            require(type.interfaces().isEmpty() || current.equals("java/lang/Throwable")
+                    && type.interfaces().equals(List.of("java/io/Serializable")));
+            current = expected;
+        }
+        // 对同名字段, 重载或覆盖一律回退, 不以擦除签名猜测源级绑定.
+        for (var field : layout.fields()) {
+            require(!inherited.contains(field.name()));
+        }
+        for (var method : layout.methods()) {
+            String name = method.key().substring(0, method.key().indexOf('('));
+            require((method.flags() & UNSUPPORTED) == 0 && (name.equals("<init>") || !inherited.contains(name)));
+        }
+        verifyConstructors(owner, workspace, layout);
+        return new Verified(Map.of(), null, Map.of());
     }
 
     // 字段隐藏可能改变源码绑定. 方法按 Java 签名定位, 再对照包含返回类型的完整原型.

@@ -15,8 +15,7 @@ record DexConstructorArgument(int init, int slot, int callPc, List<Integer> arit
     // 逐条读取旧槽再撤销临时定义, 防止不同槽的中间结果被再次引用.
     static DexConstructorArgument read(DexCode code, DexTypedSsa ssa, DexWorkspace workspace, String owner,
                                        DexTypedRegisters slots, int pc, int end, int receiver) {
-        require(code.handlers().isEmpty() && !workspace.inCallback() && ssa.graph().nodes().stream()
-                .allMatch(node -> node.next().stream().allMatch(next -> next == node.pc() + node.width())));
+        require(code.handlers().isEmpty() && !workspace.inCallback());
         var words = code.units();
         var arithmetic = new ArrayList<Integer>();
         slots.invalidate(receiver);

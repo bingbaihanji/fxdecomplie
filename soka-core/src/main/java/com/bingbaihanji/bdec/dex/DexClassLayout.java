@@ -1,5 +1,6 @@
 package com.bingbaihanji.bdec.dex;
 
+import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
 import com.bingbaihanji.bdec.dex.DexFrontend.Assessment;
 import com.bingbaihanji.bdec.dex.DexFrontend.ClassPreview;
 import com.bingbaihanji.bdec.dex.DexFrontend.Status;
@@ -74,7 +75,8 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
             return reject(Status.UNSUPPORTED_CLASS);
         }
         try {
-            return found.layout().assemble(owner, new DexWorkspace(files, libraries), new HashSet<>(), 0);
+            var workspace = new DexWorkspace(files, libraries, owner, found);
+            return found.layout().assemble(owner, workspace, new HashSet<>(), 0);
         } catch (IllegalArgumentException | IndexOutOfBoundsException | BufferUnderflowException invalid) {
             return reject(Status.UNSUPPORTED_CLASS);
         }
@@ -183,20 +185,28 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
             if (Thread.currentThread().isInterrupted()) {
                 return reject(Status.CANCELLED);
             }
-            var child = workspace.definition(nested).orElseThrow(IllegalArgumentException::new).layout();
-            var member = child.header.member();
-            if (member == null || !owner.equals(member.enclosing())
+            var definition = workspace.definition(nested).orElseThrow(IllegalArgumentException::new);
+            var member = definition.memberClass(nested).orElseThrow(IllegalArgumentException::new);
+            if (!owner.equals(member.enclosing())
                     || Modifier.isInterface(flags) && (!Modifier.isPublic(member.accessFlags())
                     || !Modifier.isStatic(member.accessFlags()))) {
                 return reject(Status.UNSUPPORTED_CLASS);
             }
             // 在递归前核对完整的外围名称链, 包括任意两层的同名冲突.
             workspace.type("L" + nested + ";", owner);
-            var result = child.assemble(nested, workspace, visited, depth + 1);
-            if (result.preview().isEmpty()) {
-                return reject(result.status() == Status.CANCELLED ? Status.CANCELLED : Status.UNSUPPORTED_CLASS);
+            String source;
+            if ((member.accessFlags() & AccessFlags.ACC_ENUM) != 0) {
+                // 枚举隐式成员不生成虚假的外围方法地址. 同样计入整棵声明树的预算.
+                DexChecks.require(depth < 16 && visited.size() < 256 && visited.add(nested));
+                source = workspace.enumSource(nested, member);
+            } else {
+                var result = definition.layout().assemble(nested, workspace, visited, depth + 1);
+                if (result.preview().isEmpty()) {
+                    return reject(result.status() == Status.CANCELLED ? Status.CANCELLED : Status.UNSUPPORTED_CLASS);
+                }
+                source = result.preview().get().source();
             }
-            text.append('\n').append(result.preview().get().source().indent(4));
+            text.append('\n').append(source.indent(4));
             if (text.length() >= 1_048_576) {
                 return reject(Status.UNSUPPORTED_CLASS);
             }

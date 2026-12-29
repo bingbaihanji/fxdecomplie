@@ -1,5 +1,7 @@
 package com.bingbaihanji.bdec.dex;
 
+import com.bingbaihanji.bdec.bytecode.model.AccessFlags;
+
 import com.bingbaihanji.bdec.ast.stmt.MethodDeclaration;
 import com.bingbaihanji.bdec.emit.ExpressionEmitter;
 import com.bingbaihanji.bdec.emit.IndentWriter;
@@ -105,7 +107,19 @@ public final class DexFrontend {
             }
             progress.stage = Reason.METHOD_UNAVAILABLE;
             var code = definition.get().read(owner, key, progress);
-            return progress.finish(code.flatMap(value -> decodeMethod(value, owner, key, workspace, progress)));
+            if (code.isEmpty()) {
+                return progress.finish(Optional.empty());
+            }
+            var result = decodeMethod(code.get(), owner, key, workspace, progress);
+            if (result.isEmpty()) {
+                // 只在真实入口已读取且未发布时分类. 命中访问器别名的成功预览保持不变.
+                if (key.startsWith("<init>(") && definition.get().enclosingMethod(owner).isPresent()) {
+                    progress.stage = Reason.ANONYMOUS_CONSTRUCTOR;
+                } else if ((code.get().accessFlags() & AccessFlags.ACC_SYNTHETIC) != 0) {
+                    progress.stage = Reason.SYNTHETIC;
+                }
+            }
+            return progress.finish(result);
         } catch (IllegalArgumentException | IndexOutOfBoundsException | java.nio.BufferUnderflowException invalid) {
             return progress.finish(Optional.empty());
         }
@@ -167,7 +181,7 @@ public final class DexFrontend {
                                                 String descriptor, DexWorkspace workspace,
                                                 DexDiagnostic.Progress progress) {
         var code = analysis.code;
-        if (!descriptor.matches("\\(I*\\)I")) {
+        if (workspace.inCallback() || !descriptor.matches("\\(I*\\)I")) {
             return DexTypedMethod.emit(analysis, owner, name, descriptor, workspace, progress);
         }
         progress.stage = Reason.INTEGER_FLOW;
