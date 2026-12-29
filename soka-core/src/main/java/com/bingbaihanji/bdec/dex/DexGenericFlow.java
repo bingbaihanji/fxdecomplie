@@ -21,6 +21,29 @@ final class DexGenericFlow {
         values = new HashMap<>(parameters);
     }
 
+    // 泛型构造器只转存入口值. 由寄存器复制保留源码实参, 字段写入再次核对同擦除的不同变量.
+    static void verifyConstructor(DexCode code, DexExceptionGraph graph, Map<Integer, Integer> writes) {
+        short[] words = code.units();
+        int self = code.registers() - code.inputs();
+        require(words.length >= 4 && (words[0] == 0x1070 || words[0] == 0x0176) && words[2] == self);
+        var parent = code.methods().get(Short.toUnsignedInt(words[1]));
+        require(new DexCode.Method("java/lang/Object", "<init>", "()V", -1).equals(parent));
+        for (var node : graph.nodes()) {
+            int pc = node.pc();
+            if (pc == 0 || pc == words.length - 1 && words[pc] == 0x0e) {
+                continue;
+            }
+            int op = words[pc] & 255;
+            if (op >= 7 && op <= 9) {
+                require(writes.getOrDefault(pc, self) != self);
+                continue;
+            }
+            require(op == 0x5b && Short.toUnsignedInt(words[pc]) >>> 12 == self);
+            var field = code.fields().get(Short.toUnsignedInt(words[pc + 1]));
+            require(field != null && !field.sourceType().isEmpty());
+        }
+    }
+
     // 先处理调用的定义, 再核对每个返回点. 未求解的回边或不一致的 PHI 一律拒绝.
     static Map<Integer, String> resolve(DexGenericSignature signature, DexExceptionGraph graph,
                                         DexExceptionSsa reaching, short[] words, Map<Integer, String> parameters,

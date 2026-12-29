@@ -1,5 +1,8 @@
 package com.bingbaihanji.bdec.dex;
 
+import java.lang.reflect.Modifier;
+import java.util.Optional;
+
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_PUBLIC;
 import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
@@ -11,6 +14,19 @@ final class DexCapturedAction {
     // 禁止实例化.
     private DexCapturedAction() {
         throw new AssertionError();
+    }
+
+    // 无平台索引时, 仅对 Runnable 自有的唯一抽象方法使用已知接口契约.
+    static int dispatch(String descriptor, Optional<DexHierarchy.Node> declaration, DexCode run) {
+        if (declaration.isPresent()) {
+            return Modifier.isInterface(declaration.get().flags()) ? 0x72 : 0x6e;
+        }
+        if (descriptor.equals("Ljava/lang/Runnable;")) {
+            var callback = new DexCode.Method("java/lang/Runnable", "run", "()V", -1);
+            require(run.methods().values().stream().allMatch(callback::equals));
+            return 0x72;
+        }
+        return 0x6e;
     }
 
     /** 没有接口声明证据时, 仅接受原有的虚调用. */

@@ -33,6 +33,15 @@ final class DexTypedRegisters {
         return result;
     }
 
+    // 仅保留在出口处活跃的完整值. 高半槽自身没有定义, 不对它单独执行覆盖失效.
+    void retainLive(java.util.BitSet live) {
+        for (int i = 0; i < starts.length; i++) {
+            if (!live.get(i)) {
+                starts[i] = null;
+            }
+        }
+    }
+
     // 异常边和正常汇合点只能沿用所有路径均未被覆盖的定义, 包括宽值的高半槽.
     void retain(DexTypedRegisters other) {
         for (int i = 0; i < starts.length; i++) {

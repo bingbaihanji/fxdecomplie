@@ -14,8 +14,6 @@ import java.util.List;
 
 /** 在逐指令异常图上验证 new-instance 到构造调用之间的未初始化引用. */
 final class DexConstructorPairs {
-    // DEX 专用的构造方法标志.
-    private static final int ACC_CONSTRUCTOR = 0x10000;
     // 声明至多指定一种可见性.
     private static final int VISIBILITY = ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED;
 
@@ -77,7 +75,7 @@ final class DexConstructorPairs {
                 // 包括 invoke-super 在内的所有分派都不能绕过构造配对.
                 var method = methodAt(code, words, pc);
                 require(!"<init>".equals(method.name()));
-                require(method.accessFlags() == -1 || (method.accessFlags() & ACC_CONSTRUCTOR) == 0);
+                require(method.accessFlags() == -1 || (method.accessFlags() & DexMemberFlags.ACC_CONSTRUCTOR) == 0);
             }
         }
         require(allocation < 0);
@@ -116,8 +114,8 @@ final class DexConstructorPairs {
 
     // 元数据解析和调用点共用本类构造器声明约束.
     static boolean validFlags(int flags) {
-        return (flags & ACC_CONSTRUCTOR) != 0 && Integer.bitCount(flags & VISIBILITY) <= 1
-                && (flags & ~(VISIBILITY | ACC_CONSTRUCTOR | ACC_VARARGS | ACC_SYNTHETIC)) == 0;
+        return (flags & DexMemberFlags.ACC_CONSTRUCTOR) != 0 && Integer.bitCount(flags & VISIBILITY) <= 1
+                && (flags & ~(VISIBILITY | DexMemberFlags.ACC_CONSTRUCTOR | ACC_VARARGS | ACC_SYNTHETIC)) == 0;
     }
 
     // 图已校验寄存器边界和出参空间, 此处按实际字数匹配仅包含 int 的构造原型.

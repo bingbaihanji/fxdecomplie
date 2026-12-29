@@ -9,6 +9,9 @@ import java.nio.charset.StandardCharsets;
 
 /** 校验单个 DEX 的布局, 按索引读取字符串, 类型和方法原型. */
 final class DexTables {
+    // 限制同名检查和每个引用的字符串复制量, 不信任文件中的长度和参数个数.
+    static final int MAX_FIELD_DECLARATIONS = 4_096;
+    static final int MAX_MEMBER_NAME = 256;
     // DEX 035 到 040 使用固定长度的文件头.
     static final int HEADER_SIZE = 0x70;
     // 限制单个类型和完整描述符的长度, 以及方法参数占用的字数.

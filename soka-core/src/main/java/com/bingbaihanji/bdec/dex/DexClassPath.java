@@ -34,8 +34,6 @@ import java.util.zip.ZipInputStream;
 
 /** 显式提供的 DEX 外部声明快照, 不加载类, 不持有归档或 ClassModel. */
 public final class DexClassPath {
-    // JVM 构造器没有 DEX 专用标志, 需要按名称补齐.
-    private static final int ACC_CONSTRUCTOR = 0x10000;
     // 只允许公开且非合成的成员类型参与源码名还原.
     private static final int ACCESS = ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED | ACC_SYNTHETIC;
     // 损坏和重复的类仍占用名称, 不能回退到平台桩.
@@ -270,7 +268,7 @@ public final class DexClassPath {
                 method.methodTypeSymbol();
                 int flags = method.flags().flagsMask();
                 if (name.equals("<init>") || name.equals("<clinit>")) {
-                    flags |= ACC_CONSTRUCTOR;
+                    flags |= DexMemberFlags.ACC_CONSTRUCTOR;
                 }
                 methods.add(new DexCode.Method(owner, name, descriptor, flags));
                 for (var attribute : method.findAttributes(Attributes.exceptions())) {

@@ -10,7 +10,12 @@ import java.util.HashSet;
 record DexRegionJoins(DexCode code, DexTypedSsa ssa, DexTypedMethod method, DexLoopOutput output, String result) {
     // 变更范围与汇合位置不一定相同, 例如循环回边的目标为循环头.
     Join at(int start, int end, int pc, DexTypedRegisters before) {
-        return new Join(start, end, pc, before);
+        return new Join(start, end, pc, before, false);
+    }
+
+    // 前向块不含回边和处理器, 可以按目标处的实际到达定义剔除已退出路径的写入.
+    Join forward(int start, int target, DexTypedRegisters before) {
+        return new Join(start, target, target, before, true);
     }
 
     /** 仅为本区间内重定义且在目标处活跃的槽分配 PHI, 每个前驱均须提供可赋值的值. */
@@ -21,13 +26,24 @@ record DexRegionJoins(DexCode code, DexTypedSsa ssa, DexTypedMethod method, DexL
         private boolean ready;
 
         // 清除作用域内临时定义, 防止错误沿用执行前的寄存器或残缺宽值.
-        private Join(int start, int end, int pc, DexTypedRegisters before) {
+        private Join(int start, int end, int pc, DexTypedRegisters before, boolean forward) {
             this.pc = pc;
+            var live = ssa.loopInputs().get(pc);
             state = before.copy();
             changes = ssa.overwritten(start, end);
+            if (forward) {
+                // 活跃性按值的首槽记录. 已退出路径对尾槽的写入不能废弃出口仍可用的宽值.
+                state.retainLive(live);
+                changes.and(live);
+                for (int slot = changes.nextSetBit(0); slot >= 0; slot = changes.nextSetBit(slot + 1)) {
+                    if (!ssa.definedSince(pc, slot, start)) {
+                        changes.clear(slot);
+                    }
+                }
+            }
             changes.stream().forEach(state::invalidate);
-            changes.and(ssa.loopInputs().get(pc));
-            ssa.loopInputs().get(pc).stream().forEach(slot -> ssa.verifyLive(pc, slot));
+            changes.and(live);
+            live.stream().forEach(slot -> ssa.verifyLive(pc, slot));
         }
 
         // 无需更新活跃值时, 空分支无需额外的 else.
@@ -52,13 +68,16 @@ record DexRegionJoins(DexCode code, DexTypedSsa ssa, DexTypedMethod method, DexL
                     require(code.signature().isEmpty());
                     type = ssa.loopReference(pc, slot);
                 }
-                // 返回点的 PHI 由方法原型定型. 同一 const/4 还可能用于数组下标, 不能按首条边认定为 int.
+                // 返回点的 PHI 由方法原型定型. 同一常量还可能用于数组下标, 不能按首条边认定为 int.
                 boolean scalarReturn = (code.units()[pc] & 255) == 0x0f && (Short.toUnsignedInt(code.units()[pc]) >>> 8) == slot
                         && "ZBSC".contains(result);
                 if (scalarReturn) {
                     type = result;
                 }
-                Integer bits = scalarReturn ? incoming.sharedInteger(slot) : null;
+                if (!ready && incoming.sharedInteger(slot) != null && !scalarReturn && ssa.booleanMerge(pc, slot)) {
+                    type = "Z";
+                }
+                Integer bits = "ZBSC".contains(type) ? incoming.sharedInteger(slot) : null;
                 require(bits != null || ssa.acceptsType(actual, type));
                 String javaType = method.localType(type);
                 if (!ready) {

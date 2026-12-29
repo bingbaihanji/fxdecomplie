@@ -115,13 +115,25 @@ final class DexThrowTail {
             append(source, builder, literal, "Ljava/lang/String;", prefix);
         }
 
-        // 输入必须仍是进入尾块时的值, 不能读取已被分配或前缀覆盖的旧槽.
-        var call = ssa.call(pc);
-        require(call.arguments().size() == 1);
-        var input = call.arguments().getFirst();
-        require(input.type().equals("I") || input.type().equals("F"));
-        require(input.slot() != exception && input.slot() != builder && input.slot() != literal);
-        append(source, builder, input.slot(), input.type(), slots.read(input.slot(), input.type()));
+        // 追加参数只能读取仍未被构造链覆盖的入口值. 每次字面量写入都废弃对应旧槽.
+        var overwritten = new HashSet<>(Set.of(exception, builder, literal));
+        while (true) {
+            var call = ssa.call(pc);
+            require(call.arguments().size() == 1);
+            var input = call.arguments().getFirst();
+            require(input.type().equals("I") || input.type().equals("F"));
+            require(!overwritten.contains(input.slot()));
+            append(source, builder, input.slot(), input.type(), slots.read(input.slot(), input.type()));
+            if (op() != 0x1a) {
+                break;
+            }
+            int separator = take(0x1a, 2);
+            int slot = register(separator);
+            require(slot != exception && slot != builder);
+            overwritten.add(slot);
+            String text = DexTypes.quote(code.strings().get(Short.toUnsignedInt(words[separator + 1])));
+            append(source, builder, slot, "Ljava/lang/String;", text);
+        }
 
         int invoke = pc;
         invoke(BUILDER, builder, "toString", "()Ljava/lang/String;", -1);

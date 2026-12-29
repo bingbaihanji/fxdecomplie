@@ -28,7 +28,8 @@ final class DexImplicitParameters {
         boolean enumeration = (member.accessFlags() & AccessFlags.ACC_ENUM) != 0;
         if (enumeration) {
             if (init) {
-                require(descriptor.equals("(Ljava/lang/String;I)V"));
+                // 用户形参由枚举声明层逐一对照字段和调用点. 此处只校验固定的隐式前缀.
+                require(descriptor.startsWith("(Ljava/lang/String;I") && descriptor.endsWith(")V"));
             } else {
                 require(tables.stringMatches(dex.getInt(method + 4), "valueOf")
                         && descriptor.equals("(Ljava/lang/String;)L" + tables.classOwner(dex.getChar(method)) + ";"));
@@ -43,7 +44,7 @@ final class DexImplicitParameters {
             var flag = DexEncodedValue.read(cursor, tables::stringLiteral, tables::typeText);
             int expected = i == 0 ? MANDATED | Modifier.FINAL : 0;
             if (enumeration) {
-                expected = init ? AccessFlags.ACC_SYNTHETIC : MANDATED;
+                expected = !init ? MANDATED : i < 2 ? AccessFlags.ACC_SYNTHETIC : 0;
             }
             require("I".equals(flag.valueType()) && flag.bits() == expected);
         }

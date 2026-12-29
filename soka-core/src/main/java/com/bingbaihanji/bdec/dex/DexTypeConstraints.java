@@ -48,6 +48,28 @@ final class DexTypeConstraints {
         return new Result(Set.copyOf(sharedNulls), Set.copyOf(sharedIntegers), Map.copyOf(joinedReturns));
     }
 
+    // 所有来源都是共享整数时, 仅使用合流后第一段直线代码中覆盖前的显式布尔约束.
+    static boolean hasBooleanUse(DexExceptionGraph graph, Map<Integer, Integer> writes, List<Use> uses,
+                                 int pc, int slot) {
+        int end = pc;
+        for (var node : graph.nodes()) {
+            if (node.pc() < pc) {
+                continue;
+            }
+            end = node.pc();
+            if (writes.getOrDefault(end, -1) == slot || node.next().size() != 1
+                    || node.next().getFirst() != end + node.width()) {
+                break;
+            }
+        }
+        for (var use : uses) {
+            if (use.pc() >= pc && use.pc() <= end && use.slot() == slot && use.type().equals("Z")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // 读取和写入都使用执行前的数组定义. 没有唯一分量类型时不猜测 aget 是 int 还是 float.
     private void resolveArrays(short[] words, Map<Integer, DexArrayOp> arrays, List<Use> uses,
                                DexWorkspace workspace, String owner) {
@@ -97,22 +119,27 @@ final class DexTypeConstraints {
         }
     }
 
-    // 只重放已证明无副作用的 const/4. 先检查每个目标的值域, 再合并来源, 不依赖遍历顺序.
-    private void constrainConstant(int source, short word, String expected) {
+    // 先检查每个目标的值域, 再合并来源. 高寄存器的零和一也允许在整数与布尔用途之间共享.
+    private void constrainConstant(int source, short[] words, String expected) {
         require(wideWrites.contains(source) == (DexTypedRegisters.width(expected) == 2));
         boolean reference = expected.startsWith("L") || expected.startsWith("[");
-        boolean compact = (word & 255) == 0x12;
-        int bits = word >> 12;
+        boolean compact = (words[source] & 255) == 0x12;
         if (compact) {
+            int bits = words[source] >> 12;
             require(!reference || bits == 0);
             require(!expected.equals("Z") || bits == 0 || bits == 1);
             require(!expected.equals("C") || bits >= 0);
+        } else if (expected.equals("Z")) {
+            require(booleanBit(words, source));
         }
         String prior = types.putIfAbsent(source, expected);
         if (prior != null && !prior.equals(expected)) {
             boolean priorReference = prior.startsWith("L") || prior.startsWith("[");
-            require(compact && (reference || "IZBSC".contains(expected))
-                    && (priorReference || "IZBSC".contains(prior)));
+            if (compact) {
+                require((reference || "IZBSC".contains(expected)) && (priorReference || "IZBSC".contains(prior)));
+            } else {
+                require("IZ".contains(prior) && "IZ".contains(expected));
+            }
             if (reference || priorReference) {
                 sharedNulls.add(source);
             }
@@ -121,6 +148,16 @@ final class DexTypeConstraints {
             }
             types.put(source, sharedIntegers.contains(source) ? "I" : "Ljava/lang/Object;");
         }
+    }
+
+    // 校验完整位模式, 防止将 const 的高半字或 const/high16 的移位值误认作一.
+    private static boolean booleanBit(short[] words, int pc) {
+        return switch (words[pc] & 255) {
+            case 0x13 -> Short.toUnsignedInt(words[pc + 1]) <= 1;
+            case 0x14 -> Short.toUnsignedInt(words[pc + 1]) <= 1 && words[pc + 2] == 0;
+            case 0x15 -> words[pc + 1] == 0;
+            default -> false;
+        };
     }
 
     // 与已知布尔定义判等时, 只为完全由紧凑常量组成的 PHI 添加布尔约束. 不改写普通整数比较.
@@ -176,7 +213,7 @@ final class DexTypeConstraints {
                                 == (use.type().startsWith("L") || use.type().startsWith("[")));
                         pending.add(new Use(source, moves.get(source), use.type()));
                     } else if (constants.contains(source)) {
-                        constrainConstant(source, words[source], use.type());
+                        constrainConstant(source, words, use.type());
                     } else {
                         String actual = types.get(source);
                         require(actual != null && (workspace.accepts(actual, use.type())

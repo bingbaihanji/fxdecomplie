@@ -12,7 +12,7 @@ final class DexConstructorDelegation {
     // 只接受直接继承 Object 的普通顶级类.
     private static final String OBJECT = "java/lang/Object";
     // 所有跳转共用唯一定义的声明表和读取器.
-    private final DexClassLayout layout;
+    private final DexClassAnalysis analysis;
     // 按完整原型定位构造器, 避免逐跳扫描声明表.
     private final Map<String, DexClassLayout.Method> constructors = new HashMap<>();
     // 缺失表示未访问, false 表示正在验证或已拒绝, true 表示整条后缀已通过.
@@ -21,10 +21,11 @@ final class DexConstructorDelegation {
     private Map<Integer, DexCode.Field> fields;
 
     // layout 已拒绝重复的擦除原型, 不接受需要额外绑定的成员类或泛型声明.
-    DexConstructorDelegation(DexClassLayout layout) {
+    DexConstructorDelegation(DexClassAnalysis analysis) {
+        var layout = analysis.layout;
         require(OBJECT.equals(layout.parent()) && !Modifier.isAbstract(layout.flags())
                 && layout.header().member() == null && layout.header().signature().isEmpty());
-        this.layout = layout;
+        this.analysis = analysis;
         for (var method : layout.methods()) {
             if (method.key().startsWith("<init>(")) {
                 constructors.put(method.key(), method);
@@ -35,15 +36,15 @@ final class DexConstructorDelegation {
     // 各调用点仍由发射器检查接收者和参数槽, 这里只共享目标方法的证明.
     static void verify(DexWorkspace workspace, String owner, String caller, DexCode code, DexCode.Method target) {
         require(!owner.contains("$") && !OBJECT.equals(owner));
-        var chain = workspace.delegation(owner);
+        var chain = workspace.analysis(owner).delegation();
         var from = chain.constructor(caller, code.accessFlags());
-        chain.verifyChain(workspace, owner, from, target);
+        chain.verifyChain(owner, from, target);
         require(code.fields().equals(chain.fields));
     }
 
     // 先迭代收集未验证的后缀, 再从终点向前解码. 发射中间层时下一跳已命中缓存, 栈深与链长无关.
-    private void verifyChain(DexWorkspace workspace, String owner, DexClassLayout.Method from, DexCode.Method target) {
-        var pending = new ArrayDeque<Step>();
+    private void verifyChain(String owner, DexClassLayout.Method from, DexCode.Method target) {
+        var pending = new ArrayDeque<DexClassAnalysis.Body>();
         while (true) {
             require(!Thread.currentThread().isInterrupted());
             require(owner.equals(target.owner()) && "<init>".equals(target.name()));
@@ -56,13 +57,14 @@ final class DexConstructorDelegation {
                 require(known);
                 break;
             }
-            var body = layout.reader().apply(to);
+            var decoded = analysis.body(to);
+            var body = decoded.code;
             require(body.exceptions().isEmpty() && body.signature().isEmpty());
             if (fields == null) {
                 fields = body.fields();
             }
             require(fields.equals(body.fields()));
-            pending.push(new Step(key, body));
+            pending.push(decoded);
             short[] words = body.units();
             int pc = DexConstructorPairs.firstCall(words);
             require(pc >= 0);
@@ -77,21 +79,18 @@ final class DexConstructorDelegation {
         // 终点必须写全 final, 每个中间层也必须通过委托返回后的读写和发布校验.
         for (var step : pending) {
             require(!Thread.currentThread().isInterrupted());
-            require(DexFrontend.decodeMethod(step.body(), owner, step.key(), workspace).isPresent());
-            verified.put(step.key(), true);
+            require(step.preview().isPresent());
+            verified.put(step.key, true);
         }
     }
 
     // 构造器按完整描述符匹配, 不将合成桥接或可变参数当作普通重载.
     private DexClassLayout.Method constructor(String key, int flags) {
         int visibility = Modifier.PUBLIC | Modifier.PROTECTED | Modifier.PRIVATE;
-        require(DexConstructorPairs.validFlags(flags) && (flags & ~visibility) == DexCodeReader.ACC_CONSTRUCTOR);
+        require(DexConstructorPairs.validFlags(flags) && (flags & ~visibility) == DexMemberFlags.ACC_CONSTRUCTOR);
         var method = constructors.get(key);
         require(method != null && method.flags() == flags && method.offset() > 0
                 && !DexConstructorBridge.hasMarker(key));
         return method;
     }
-
-    /** 只在本轮反向验证期间保留待解码的方法体. */
-    private record Step(String key, DexCode body) {}
 }

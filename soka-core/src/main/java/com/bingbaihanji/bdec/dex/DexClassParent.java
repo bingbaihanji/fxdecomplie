@@ -43,7 +43,7 @@ final class DexClassParent {
             if (local.isEmpty()) {
                 return verifyException(owner, workspace, layout);
             }
-            var base = local.get().layout();
+            var base = workspace.analysis(parent).layout;
             // 参数化父类必须由子类的实际继承签名证明, 不能把缺失签名当作原样转发.
             var projection = layout.header().signature().isEmpty() ? null
                     : DexClassProjection.superclass(owner, workspace, layout);
@@ -165,13 +165,13 @@ final class DexClassParent {
             if (!method.key().startsWith("<init>(")) {
                 continue;
             }
-            var code = layout.reader().apply(method);
             // 父类不会经过当前整类的发射循环, 必须另行证明接收者是 this, 参数字数和赋值顺序正确.
             if (layout.parent().equals("java/lang/Object")) {
-                require(DexFrontend.decodeMethod(code, owner, method.key(), workspace).isPresent());
+                require(workspace.analysis(owner).body(method).preview().isPresent());
                 found = true;
                 continue;
             }
+            var code = layout.reader().apply(method);
             int pc = DexConstructorPairs.firstCall(code.units());
             require(pc >= 0);
             var target = code.methods().get(Short.toUnsignedInt(code.units()[pc + 1]));

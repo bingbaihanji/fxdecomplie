@@ -3,7 +3,9 @@ package com.bingbaihanji.bdec.dex;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_ENUM;
 import static com.bingbaihanji.bdec.bytecode.model.AccessFlags.ACC_SYNTHETIC;
 import static com.bingbaihanji.bdec.dex.DexChecks.require;
-import static com.bingbaihanji.bdec.dex.DexCodeReader.ACC_CONSTRUCTOR;
+import static com.bingbaihanji.bdec.dex.DexMemberFlags.ACC_CONSTRUCTOR;
+import static com.bingbaihanji.bdec.dex.DexEnumConstant.VALUES;
+import static com.bingbaihanji.bdec.dex.DexEnumConstant.field;
 import static java.lang.reflect.Modifier.FINAL;
 import static java.lang.reflect.Modifier.PRIVATE;
 import static java.lang.reflect.Modifier.PROTECTED;
@@ -12,17 +14,25 @@ import static java.lang.reflect.Modifier.STATIC;
 
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** 仅当全部字段和方法均为简单枚举的隐式实现时, 才用常量声明替代这些方法. */
+/** 按声明和方法体共同证明枚举隐式实现, 实例状态只接受构造参数直接初始化的整数字段. */
 final class DexEnumDeclaration {
     // 编译器注入的名称和序号参数不出现在源码构造器中.
     private static final String INIT = "(Ljava/lang/String;I)V";
-    // 编译器生成的常量数组字段.
-    private static final String VALUES = "$VALUES";
+
+    // 枚举和根类已有的无参方法不能被同名整数取值方法覆盖.
+    private static final Set<String> RESERVED = Set.of("values", "$values", "name", "ordinal", "toString", "hashCode",
+            "getDeclaringClass", "describeConstable", "getClass", "clone", "finalize", "wait", "notify", "notifyAll");
+    // 成员既不能有额外标志, 也不能同时出现多个可见性.
+    private static final int VISIBILITY = PUBLIC | PRIVATE | PROTECTED;
+
+    /** 字段表只提供声明, 构造顺序由初始化器的实际写入证明. */
+    private record Fields(Set<String> constants, Map<String, DexHierarchy.Member> instances) {}
 
     // 只提供无状态声明入口.
     private DexEnumDeclaration() {
@@ -33,45 +43,63 @@ final class DexEnumDeclaration {
     static String render(String owner, DexMemberClass member, DexHierarchy.Node node, Map<String, DexCode> methods) {
         String type = "L" + owner + ";";
         String array = "[" + type;
-        var constants = fields(owner, type, node.fields());
-        var init = new DexCode.Method(owner, "<init>", INIT, PRIVATE | ACC_CONSTRUCTOR);
+        var fields = fields(owner, type, node.fields());
+        int count = fields.instances.size();
+        String descriptor = "(Ljava/lang/String;I" + "I".repeat(count) + ")V";
+        var init = new DexCode.Method(owner, "<init>", descriptor, PRIVATE | ACC_CONSTRUCTOR);
         var factory = new DexCode.Method(owner, "$values", "()" + array, PRIVATE | STATIC | ACC_SYNTHETIC);
         var clinit = new DexCode.Method(owner, "<clinit>", "()V", STATIC | ACC_CONSTRUCTOR);
         var values = new DexCode.Method(owner, "values", "()" + array, PUBLIC | STATIC);
         var lookup = new DexCode.Method(owner, "valueOf", "(Ljava/lang/String;)" + type, PUBLIC | STATIC);
         var expected = Set.of(init, factory, clinit, values, lookup);
-        require(node.methods().size() == expected.size()
-                && node.methods().containsAll(expected) && methods.size() == expected.size());
-        constructor(body(methods, init, 3, 3, 3));
-        var order = initialization(body(methods, clinit, 3, 0, 3), constants, init, factory, type);
-        verifyArray(methods, factory, order, array);
-        verifyValues(body(methods, values, 1, 0, 1), owner, array);
-        verifyLookup(body(methods, lookup, 2, 1, 2), owner);
-        String access = Modifier.toString(member.accessFlags() & (PUBLIC | PRIVATE | PROTECTED));
-        return (access.isEmpty() ? "" : access + " ") + "enum " + member.simpleName() + " {\n    "
-                + String.join(", ", order) + "\n}\n";
-    }
-
-    // 数组长度和序号只识别非负 const/4, 不推测更大枚举的其他初始化布局.
-    private static Set<String> fields(String owner, String type, List<DexHierarchy.Member> fields) {
-        require(fields.size() >= 2 && fields.size() <= 8);
-        var names = new HashSet<String>();
-        boolean array = false;
-        for (var field : fields) {
-            require(owner.equals(field.owner()) && !field.runtimeValue());
-            if (VALUES.equals(field.name())) {
-                require(!array && field.flags() == (PRIVATE | STATIC | FINAL | ACC_SYNTHETIC)
-                        && ("[" + type).equals(field.descriptor()));
-                array = true;
-            } else {
-                require(field.flags() == (PUBLIC | STATIC | FINAL | ACC_ENUM) && type.equals(field.descriptor()));
-                require(DexTypes.validName(field.name())
-                        && field.name().codePoints().noneMatch(Character::isIdentifierIgnorable)
-                        && names.add(field.name()));
+        require(node.methods().containsAll(expected) && methods.size() == node.methods().size());
+        var body = body(methods, init, 3 + count, 3 + count, 3);
+        var members = new StringBuilder(constructor(body, owner, member.simpleName(), fields.instances));
+        for (var method : node.methods()) {
+            if (!expected.contains(method)) {
+                members.append(getter(owner, fields.instances, method, methods));
             }
         }
-        require(array);
-        return names;
+        var start = methods.get("<clinit>()V");
+        require(start != null && start.registers() >= 3 && start.registers() <= 3 + count);
+        var code = body(methods, clinit, start.registers(), 0, 3 + count);
+        var constants = DexEnumConstant.read(code, fields.constants, init, factory);
+        verifyArray(methods, factory, constants.stream().map(DexEnumConstant::name).toList(), array);
+        verifyValues(body(methods, values, 1, 0, 1), owner, array);
+        verifyLookup(body(methods, lookup, 2, 1, 2), owner);
+        String access = Modifier.toString(member.accessFlags() & VISIBILITY);
+        return (access.isEmpty() ? "" : access + " ") + "enum " + member.simpleName() + " {\n    "
+                + String.join(", ", constants.stream().map(DexEnumConstant::source).toList()) + members + "\n}\n";
+    }
+
+    // 常量数组仍限于已验证的七项以内布局, 构造调用最多占用五个寄存器字.
+    private static Fields fields(String owner, String type, List<DexHierarchy.Member> fields) {
+        require(fields.size() >= 2 && fields.size() <= 10);
+        var names = new HashSet<String>();
+        var constants = new HashSet<String>();
+        var instances = new HashMap<String, DexHierarchy.Member>();
+        for (var field : fields) {
+            require(owner.equals(field.owner()) && !field.runtimeValue() && validName(field.name())
+                    && names.add(field.name()));
+            if (VALUES.equals(field.name())) {
+                require(field.flags() == (PRIVATE | STATIC | FINAL | ACC_SYNTHETIC)
+                        && ("[" + type).equals(field.descriptor()));
+            } else if (field.flags() == (PUBLIC | STATIC | FINAL | ACC_ENUM)) {
+                require(type.equals(field.descriptor()));
+                constants.add(field.name());
+            } else {
+                require((field.flags() & ~VISIBILITY) == FINAL && Integer.bitCount(field.flags() & VISIBILITY) <= 1
+                        && field.descriptor().equals("I"));
+                instances.put(field.name(), field);
+            }
+        }
+        require(names.contains(VALUES) && !constants.isEmpty() && constants.size() <= 7 && instances.size() <= 2);
+        return new Fields(Set.copyOf(constants), Map.copyOf(instances));
+    }
+
+    // Java 编译器会忽略部分标识符字符, 禁止还原后重名.
+    private static boolean validName(String name) {
+        return DexTypes.validName(name) && name.codePoints().noneMatch(Character::isIdentifierIgnorable);
     }
 
     // 按完整原型和声明标志匹配, 拒绝额外控制流或不可保留的签名.
@@ -80,45 +108,61 @@ final class DexEnumDeclaration {
         require(code != null && code.accessFlags() == method.accessFlags() && code.registers() == registers
                 && code.inputs() == in && code.outputs() == out
                 && code.handlers().isEmpty() && code.exceptions().isEmpty());
-        require(code.signature().isEmpty() || method.name().equals("<init>") && code.signature().equals("()V"));
+        require(code.signature().isEmpty() || method.name().equals("<init>")
+                && code.signature().equals("(" + "I".repeat(in - 3) + ")V"));
         return code;
     }
 
-    // 仅允许将 this, name, ordinal 原样传给 Enum 构造器后立即返回.
-    private static void constructor(DexCode code) {
+    // 核对父构造器和每次 iput 的参数槽, 拒绝重复写入或把 name 和 ordinal 当作用户参数.
+    private static String constructor(DexCode code, String owner, String simple,
+                                      Map<String, DexHierarchy.Member> fields) {
         var w = code.units();
-        require(w.length == 4 && w[0] == 0x3070 && w[2] == 0x210 && w[3] == 0x0e);
+        require(w.length == 4 + 2 * fields.size() && w[0] == 0x3070 && w[2] == 0x210 && w[w.length - 1] == 0x0e);
         var parent = new DexCode.Method("java/lang/Enum", "<init>", INIT, -1);
         require(parent.equals(code.methods().get(Short.toUnsignedInt(w[1]))));
-    }
-
-    // 每组严格为 new-instance, const-string, const/4, invoke-direct, sput-object. 字段表顺序不代表序号.
-    private static List<String> initialization(DexCode code, Set<String> remaining, DexCode.Method init,
-                                               DexCode.Method factory, String type) {
-        var w = code.units();
-        int end = remaining.size() * 10;
-        require(w.length == end + 7);
-        var names = new ArrayList<String>(remaining.size());
-        for (int pc = 0; pc < end; pc += 10) {
-            require(w[pc] == 0x22 && init.owner().equals(code.types().get(Short.toUnsignedInt(w[pc + 1]))));
-            require(w[pc + 2] == 0x11a && w[pc + 4] == (names.size() << 12 | 0x212));
-            String name = code.strings().get(Short.toUnsignedInt(w[pc + 3]));
-            require(remaining.remove(name));
-            require(w[pc + 5] == 0x3070 && init.equals(code.methods().get(Short.toUnsignedInt(w[pc + 6])))
-                    && w[pc + 7] == 0x210 && w[pc + 8] == 0x69);
-            field(code, w[pc + 9], init.owner(), name, type);
-            names.add(name);
+        if (fields.isEmpty()) {
+            return "";
         }
-        // 所有常量完成写入之后才能调用工厂, 结果只允许保存到本类数组.
-        require(w[end] == 0x71 && factory.equals(code.methods().get(Short.toUnsignedInt(w[end + 1])))
-                && w[end + 2] == 0 && w[end + 3] == 0x0c && w[end + 4] == 0x69 && w[end + 6] == 0x0e);
-        field(code, w[end + 5], init.owner(), VALUES, "[" + type);
-        return names;
+        var declarations = new StringBuilder(";\n");
+        var args = new ArrayList<String>();
+        var assignments = new StringBuilder();
+        var assigned = new HashSet<String>();
+        for (int pc = 3; pc < w.length - 1; pc += 2) {
+            require(w[pc] == ((3 + args.size()) << 8 | 0x59));
+            var field = instanceField(code, w[pc + 1], owner, fields);
+            String name = field.name();
+            require(assigned.add(name));
+            declarations.append("    ").append(Modifier.toString(field.flags())).append(" int ")
+                    .append(name).append(";\n");
+            args.add("int " + name);
+            assignments.append("        this.").append(name).append(" = ").append(name).append(";\n");
+        }
+        return declarations + "\n    private " + simple + "(" + String.join(", ", args) + ") {\n"
+                + assignments + "    }";
     }
 
-    // 枚举读取路径只提供原始字段引用, 每次读写都与已验证的本类声明逐项比对.
-    private static void field(DexCode code, short id, String owner, String name, String descriptor) {
-        require(new DexCode.FieldRef(owner, name, descriptor).equals(code.fieldRefs().get(Short.toUnsignedInt(id))));
+    // 只接受 this 字段读取后立即原样返回, 不能丢弃其他方法或将计算结果降级为取值方法.
+    private static String getter(String owner, Map<String, DexHierarchy.Member> fields, DexCode.Method method,
+                                 Map<String, DexCode> methods) {
+        int flags = method.accessFlags();
+        require(owner.equals(method.owner()) && validName(method.name()) && !RESERVED.contains(method.name())
+                && method.descriptor().equals("()I") && (flags & ~(VISIBILITY | FINAL)) == 0
+                && Integer.bitCount(flags & VISIBILITY) <= 1);
+        var code = body(methods, method, 2, 1, 0);
+        var w = code.units();
+        require(w.length == 3 && w[0] == 0x1052 && w[2] == 0x0f);
+        String field = instanceField(code, w[1], owner, fields).name();
+        String prefix = flags == 0 ? "" : Modifier.toString(flags) + " ";
+        return "\n\n    " + prefix + "int " + method.name() + "() {\n        return this." + field + ";\n    }";
+    }
+
+    // 读写必须指向本枚举已声明的整数实例字段, 不能以同名的静态或外部引用替代.
+    private static DexHierarchy.Member instanceField(DexCode code, short id, String owner,
+                                                      Map<String, DexHierarchy.Member> fields) {
+        var ref = code.fieldRefs().get(Short.toUnsignedInt(id));
+        require(ref != null && owner.equals(ref.owner()) && ref.descriptor().equals("I")
+                && fields.containsKey(ref.name()));
+        return fields.get(ref.name());
     }
 
     // 两种 D8 数组构造均须与初始化顺序完全一致, 禁止重复读取或跳过任何常量.

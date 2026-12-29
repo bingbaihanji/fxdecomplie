@@ -34,7 +34,11 @@ record DexTypedHeader(String source, String result, DexGenericSignature signatur
             var variables = Modifier.isStatic(flags) ? java.util.List.<String>of() : bindings.variables(owner);
             signature = bindings.parse(code.signature(), proto, variables);
         }
-        require(signature == null || !init && !clinit && code.handlers().isEmpty());
+        require(signature == null || !clinit && code.handlers().isEmpty());
+        if (init && signature != null) {
+            // 泛型形参仅从声明类导入. 不混用构造器自有变量或被合成外围参数偏移的签名.
+            require(signature.prefix().isEmpty() && (words[0] & 255) != 0x5b);
+        }
         var params = new ArrayList<String>();
         // 调试名不能隐藏生成的临时变量或静态调用限定名, 有冲突时整组回退.
         var debug = code.parameterNames();
@@ -68,7 +72,7 @@ record DexTypedHeader(String source, String result, DexGenericSignature signatur
             String sourceType = signature == null ? workspace.type(descriptor, owner) : signature.parameters().get(i);
             roots.add(param);
             params.add(DexMethodFlags.parameterType(flags, proto, i, sourceType) + " " + param);
-            slots.put(slot, descriptor, param);
+            slots.put(slot, descriptor, param, init && signature != null ? sourceType : "");
             slot += DexTypedRegisters.width(descriptor);
         }
         require(slot == code.registers());

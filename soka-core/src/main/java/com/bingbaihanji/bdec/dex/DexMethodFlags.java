@@ -15,13 +15,11 @@ import java.util.List;
 
 /** 校验 DEX 方法标志, 仅将有指令证据的同步声明转换为 Java 方法修饰符. */
 final class DexMethodFlags {
-    // DEX 声明位仅表示源声明, 不能代替实际加锁.
-    private static final int DECLARED_SYNCHRONIZED = 0x20000;
     // 互斥的可见性位.
     private static final int VISIBILITY = Modifier.PUBLIC | Modifier.PRIVATE | Modifier.PROTECTED;
     // 有代码的普通方法不接受仅用于原生方法的同步位.
     private static final int SUPPORTED = VISIBILITY | Modifier.STATIC | Modifier.FINAL | ACC_VARARGS
-            | DECLARED_SYNCHRONIZED;
+            | DexMemberFlags.ACC_DECLARED_SYNCHRONIZED;
 
     // 禁止实例化.
     private DexMethodFlags() {
@@ -32,7 +30,7 @@ final class DexMethodFlags {
     static void validate(int flags, String name, String descriptor) {
         require((flags & (ACC_BRIDGE | ACC_SYNTHETIC)) == 0 && Integer.bitCount(flags & VISIBILITY) <= 1);
         if (name.equals("<clinit>")) {
-            require(flags == (DexCodeReader.ACC_CONSTRUCTOR | Modifier.STATIC) && descriptor.equals("()V"));
+            require(flags == (DexMemberFlags.ACC_CONSTRUCTOR | Modifier.STATIC) && descriptor.equals("()V"));
         } else if (name.equals("<init>")) {
             require(DexConstructorPairs.validFlags(flags) && descriptor.endsWith(")V"));
         } else {
@@ -61,7 +59,7 @@ final class DexMethodFlags {
 
     // 不从普通同步块反推声明位.
     static boolean declaredSynchronized(int flags) {
-        return (flags & DECLARED_SYNCHRONIZED) != 0;
+        return (flags & DexMemberFlags.ACC_DECLARED_SYNCHRONIZED) != 0;
     }
 
     // 只折叠单入口, 单返回的直线方法. 所有偏移判断都基于原始指令边界.
@@ -90,7 +88,7 @@ final class DexMethodFlags {
         // 仅复制业务指令和原返回指令, 不修改原始代码或对源码做文本替换.
         var body = Arrays.copyOfRange(words, start, end + 1);
         body[body.length - 1] = words[end + 1];
-        int flags = (code.accessFlags() & ~DECLARED_SYNCHRONIZED) | ACC_SYNCHRONIZED;
+        int flags = (code.accessFlags() & ~DexMemberFlags.ACC_DECLARED_SYNCHRONIZED) | ACC_SYNCHRONIZED;
         var inner = new DexCode(flags, code.registers(), code.inputs(), body, code.fields(), code.methods(),
                 code.outputs(), List.of(), code.types(), code.parameterNames(), code.strings(), code.fieldRefs(),
                 code.exceptions(), code.signature());

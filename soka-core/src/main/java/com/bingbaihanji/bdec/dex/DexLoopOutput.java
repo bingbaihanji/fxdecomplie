@@ -32,6 +32,7 @@ final class DexLoopOutput {
     private final Set<Integer> structural = new HashSet<>();
     // 方法头占第一行, 下一行从第二行开始.
     private int row = 2;
+    private int bodyStart = 2;
     // 方法体本身占一层.
     private int depth = 1;
 
@@ -41,11 +42,25 @@ final class DexLoopOutput {
         this.reserved = reserved;
     }
 
+    // 构造器前缀保留原有行号, 正文声明插入在委托之后.
+    void prelude(DexFrontend.Preview part) {
+        require(lines.isEmpty() && header.equals(part.source()));
+        lines.putAll(part.lines());
+        structural.addAll(part.structural());
+        row = (int) header.lines().count() + 1;
+        bodyStart = row;
+    }
+
     // 避开方法参数及静态调用的包名.
     String freshName() {
+        return freshName("loopState");
+    }
+
+    // 前向块标签不暗示存在回边.
+    String freshName(String prefix) {
         String name;
         do {
-            name = "loopState" + suffix++;
+            name = prefix + suffix++;
         } while (reserved.contains(name));
         return name;
     }
@@ -121,7 +136,7 @@ final class DexLoopOutput {
     // 校验指令覆盖和作用域, 将尾部结构位置限制在正文末行后再平移.
     DexFrontend.Preview finish(Set<Integer> instructions, List<DexFrontend.Protection> protections) {
         require(lines.keySet().equals(instructions) && depth == 1);
-        lines.replaceAll((pc, line) -> Math.min(line, row - 1) + declarations.size());
+        lines.replaceAll((pc, line) -> line < bodyStart ? line : Math.min(line, row - 1) + declarations.size());
         String source = header + String.join("", declarations) + body + "}\n";
         require(source.length() <= MAX_SOURCE_LENGTH);
         return new DexFrontend.Preview(source, lines, structural, protections);

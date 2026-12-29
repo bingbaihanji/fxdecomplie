@@ -254,7 +254,7 @@ final class DexHierarchy {
                 return Optional.empty();
             }
         } else if (parameters != null) {
-            if ((flags & (ACC_BRIDGE | 0x10000)) != 0 || (flags & ACC_ABSTRACT) != 0
+            if ((flags & (ACC_BRIDGE | DexMemberFlags.ACC_CONSTRUCTOR)) != 0 || (flags & ACC_ABSTRACT) != 0
                     && (flags & (ACC_PRIVATE | ACC_STATIC | ACC_FINAL)) != 0) {
                 return Optional.empty();
             }

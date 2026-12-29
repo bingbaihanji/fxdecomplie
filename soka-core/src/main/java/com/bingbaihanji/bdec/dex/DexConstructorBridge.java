@@ -34,7 +34,7 @@ final class DexConstructorBridge {
     // 直接调用与区间调用都要逐字校验, 不能只按参数个数推测委托.
     static DexCode.Method delegate(DexCode bridge, DexCode.Method target) {
         require(target.name().equals("<init>") && hasMarker(target.descriptor()) && target.accessFlags() == -1);
-        require(bridge.accessFlags() == (DexCodeReader.ACC_CONSTRUCTOR | AccessFlags.ACC_SYNTHETIC)
+        require(bridge.accessFlags() == (DexMemberFlags.ACC_CONSTRUCTOR | AccessFlags.ACC_SYNTHETIC)
                 && bridge.handlers().isEmpty() && bridge.exceptions().isEmpty() && bridge.signature().isEmpty());
         short[] words = bridge.units();
         require(words.length == 4 && words[3] == 0x0e && ((words[0] & 255) == 0x70 || (words[0] & 255) == 0x76));
@@ -46,7 +46,7 @@ final class DexConstructorBridge {
         var method = call.method();
         require(method.owner().equals(target.owner()) && method.name().equals("<init>")
                 && method.descriptor().equals(descriptor)
-                && method.accessFlags() == (DexCodeReader.ACC_CONSTRUCTOR | Modifier.PRIVATE));
+                && method.accessFlags() == (DexMemberFlags.ACC_CONSTRUCTOR | Modifier.PRIVATE));
         int slot = bridge.registers() - bridge.inputs();
         require(slot >= 0 && call.receiver() == slot);
         slot++;

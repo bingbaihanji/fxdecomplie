@@ -25,7 +25,7 @@ record DexClassProjection(List<String> variables, String source) {
         for (String contract : layout.contracts()) {
             require(!owner.equals(contract) && seen.add(contract));
             workspace.verifyPackageRoot(contract, owner);
-            var base = workspace.definition(contract).orElseThrow(IllegalArgumentException::new).layout();
+            var base = workspace.analysis(contract).layout;
             require(Modifier.isInterface(base.flags()) && base.contracts().isEmpty() && base.header().member() == null
                     && DexHierarchy.visibleType(contract, owner, base.flags()));
             var params = DexGenericSignature.classVariables(base.header().signature());

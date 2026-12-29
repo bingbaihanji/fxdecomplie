@@ -15,8 +15,6 @@ import java.util.List;
 
 /** 按原型解码 35c 和 3rc 调用, 只读取调用前的寄存器版本. */
 final class DexInvokeDecoder {
-    // DEX 构造方法标志, 不属于 JVM 的方法访问标志.
-    private static final int ACC_CONSTRUCTOR = 0x10000;
 
     // 禁止实例化.
     private DexInvokeDecoder() {
@@ -164,7 +162,7 @@ final class DexInvokeDecoder {
         if (flags == -1) {
             return !direct && !local;
         }
-        if (flags < 0 || (flags & ACC_CONSTRUCTOR) != 0 || isStatic != ((flags & ACC_STATIC) != 0)) {
+        if (flags < 0 || (flags & DexMemberFlags.ACC_CONSTRUCTOR) != 0 || isStatic != ((flags & ACC_STATIC) != 0)) {
             return false;
         }
         boolean isPrivate = (flags & ACC_PRIVATE) != 0;

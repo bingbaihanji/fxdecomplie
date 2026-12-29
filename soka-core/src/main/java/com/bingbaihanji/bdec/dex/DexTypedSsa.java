@@ -96,9 +96,10 @@ final class DexTypedSsa {
         }
         require(slot == code.registers());
         short[] words = code.units();
+        boolean genericConstructor = signature != null && (code.accessFlags() & DexMemberFlags.ACC_CONSTRUCTOR) != 0;
         int iterator = signature == null ? -1 : DexAnonymous.iteratorResult(code, graph, signature, owner);
         for (var node : graph.nodes()) {
-            if (signature != null && iterator < 0) {
+            if (signature != null && iterator < 0 && !genericConstructor) {
                 // 对象调用和转换在到达定义构造后另行核对源码类型.
                 int op = words[node.pc()] & 255;
                 require(op >= 7 && op <= 9 || op >= 0x0e && op <= 0x12 || op >= 0x28 && op <= 0x2a
@@ -112,6 +113,11 @@ final class DexTypedSsa {
                 progress.stage = DexDiagnostic.Reason.FIELD_REFERENCE;
             }
             visit(code, owner, words, node, proto.returnType().descriptorString(), workspace);
+            progress.stage = DexDiagnostic.Reason.REGISTER_TYPES;
+        }
+        if (genericConstructor) {
+            progress.stage = DexDiagnostic.Reason.GENERIC_FLOW;
+            DexGenericFlow.verifyConstructor(code, graph, writes);
             progress.stage = DexDiagnostic.Reason.REGISTER_TYPES;
         }
         reaching = DexExceptionSsa.analyzeWide(graph, code.registers(), code.inputs(), writes, wideWrites, wideInputs);
@@ -132,7 +138,7 @@ final class DexTypedSsa {
         }
         progress.stage = DexDiagnostic.Reason.GENERIC_FLOW;
         sourceTypes = iterator >= 0 ? Map.of(iterator, signature.result())
-                : signature == null ? Map.of() : DexGenericFlow.resolve(signature, graph, reaching, words,
+                : signature == null || genericConstructor ? Map.of() : DexGenericFlow.resolve(signature, graph, reaching, words,
                 parameters, calls, moves, types, bindings, code.fields());
     }
 
@@ -401,16 +407,34 @@ final class DexTypedSsa {
         return sources.stream().anyMatch(pc -> pc >= header && !constants.contains(pc));
     }
 
+    // 前向有名块内可能有独立返回路径, 这些路径上的覆盖不能污染块出口.
+    boolean definedSince(int pc, int slot, int start) {
+        return reaching.sources(pc, slot).stream().anyMatch(source -> source >= start);
+    }
+
+    // 合流需要布尔来源或使用点证据. 共享整数在每条边上再按布尔值域复核.
+    boolean booleanMerge(int pc, int slot) {
+        boolean found = false;
+        for (int source : joinSources(pc, slot)) {
+            if ("Z".equals(types.get(source))) {
+                found = true;
+            } else if (!sharedInteger(source)) {
+                return false;
+            }
+        }
+        return found || DexTypeConstraints.hasBooleanUse(graph, writes, uses, pc, slot);
+    }
+
     // 入口上缺失定义或存在宽度冲突时, 不能生成 Java 局部变量.
     void verifyLive(int pc, int slot) {
         require(!reaching.sources(pc, slot).isEmpty());
     }
 
-    // 遍历所有到达定义而非采用第一条边的类型. 无真实来源的复制环不能证明引用类型.
-    String loopReference(int pc, int slot) {
+    // 跨复制链统一提取合流来源, 不以第一条边推断布尔或引用类型.
+    private Set<Integer> joinSources(int pc, int slot) {
         var pending = new ArrayDeque<>(reaching.sources(pc, slot));
         var seen = new HashSet<Integer>();
-        var descriptors = new HashSet<String>();
+        var origins = new HashSet<Integer>();
         while (!pending.isEmpty()) {
             require(--joinBudget >= 0);
             int definition = pending.removeFirst();
@@ -422,14 +446,22 @@ final class DexTypedSsa {
                 require(sources.size() <= joinBudget - pending.size());
                 pending.addAll(sources);
             } else {
-                String type = types.get(definition);
-                // 普通循环局部变量无法携带共享空值证据, 不把占位 Object 当成真实的 PHI 类型.
-                require(!sharedNull(definition));
-                require(type != null && (type.startsWith("L") || type.startsWith("[")));
-                descriptors.add(type);
+                origins.add(definition);
             }
         }
-        require(!descriptors.isEmpty());
+        require(!origins.isEmpty());
+        return origins;
+    }
+
+    // 普通循环局部变量无法携带共享空值证据, 不把占位 Object 当成真实的 PHI 类型.
+    String loopReference(int pc, int slot) {
+        var descriptors = new HashSet<String>();
+        for (int definition : joinSources(pc, slot)) {
+            String type = types.get(definition);
+            require(!sharedNull(definition));
+            require(type != null && (type.startsWith("L") || type.startsWith("[")));
+            descriptors.add(type);
+        }
         return descriptors.size() == 1 ? descriptors.iterator().next()
                 : workspace.joinReferences(descriptors, "Ljava/lang/Object;", owner);
     }

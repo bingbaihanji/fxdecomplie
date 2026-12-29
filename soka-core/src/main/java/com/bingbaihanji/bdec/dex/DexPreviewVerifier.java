@@ -78,7 +78,7 @@ final class DexPreviewVerifier {
             int source = anchor < 0 ? -1 : words[anchor] & 255;
             if (effect.fieldWrite()) {
                 // 非静态成员构造器首条指令保存外围实例, 已由创建点及成员注解证明.
-                require(pc == 0 && line == 1 && op == 0x5b && (code.accessFlags() & DexCodeReader.ACC_CONSTRUCTOR) != 0);
+                require(pc == 0 && line == 1 && op == 0x5b && (code.accessFlags() & DexMemberFlags.ACC_CONSTRUCTOR) != 0);
             } else if (effect == DexEffects.ARRAY_WRITE) {
                 require(op == 0x26 && source == 0x23);
             } else if (DexInvokeDecoder.typedWidth(op) != 0) {

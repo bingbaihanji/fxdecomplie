@@ -28,6 +28,8 @@ final class DexTypedMethod {
     private final Set<String> initialized = new HashSet<>();
     private boolean classInitializer;
     private boolean constructor;
+    // 构造器各片段共享同一份确定赋值结果.
+    private Set<Integer> provenReads = Set.of();
     private String methodKey;
 
     private final DexWorkspace workspace;
@@ -114,88 +116,45 @@ final class DexTypedMethod {
         progress.stage = Reason.SIGNATURE;
         boolean init = name.equals("<init>");
         constructor = init;
+        require(!init || code.handlers().isEmpty() && proto.returnType().descriptorString().equals("V"));
         boolean clinit = name.equals("<clinit>");
         classInitializer = clinit;
         var header = DexTypedHeader.bind(code, owner, name, proto, words, workspace, slots, progress);
-        String result = header.result();
-        var signature = header.signature();
-        var bindings = header.bindings();
-        var loop = header.loop();
-        var roots = header.reserved();
-        if (loop != DexLoopShape.NONE) {
+        if (header.loop() != DexLoopShape.NONE) {
             progress.stage = Reason.LOOP;
-            return loop.emit(code, slots, owner, header.source());
+            return header.loop().emit(code, slots, owner, header.source());
         }
-        if (!init && !clinit && code.handlers().isEmpty() && result.equals("Z") && (words[0] & 255) == 0xdf) {
+        if (!init && !clinit && code.handlers().isEmpty() && header.result().equals("Z") && (words[0] & 255) == 0xdf) {
             progress.stage = Reason.BRANCH;
-            return DexPureChoice.negate(code, slots, result, header.source());
+            return DexPureChoice.negate(code, slots, header.result(), header.source());
         }
-        ssa = new DexTypedSsa(analysis, owner, proto, workspace, signature, bindings, progress);
-        boolean cyclic = ssa.graph().nodes().stream().anyMatch(node ->
-                node.next().stream().anyMatch(next -> next <= node.pc()));
-        if (!code.handlers().isEmpty()) {
-            progress.stage = Reason.EXCEPTION_FLOW;
-            if (cyclic) {
-                var first = code.handlers().getFirst();
-                if (first.type() == null && result.equals("V")) {
-                    if (code.handlers().size() == 1) {
-                        return new DexLoopRegions(code, ssa, this, result, header.source(), roots, ssa.loopInputs())
-                                .emitMonitorLoop(slots);
-                    }
-                    var plan = DexMonitorFinally.analyze(code, ssa);
-                    return new DexLoopRegions(code, ssa, this, result, header.source(), roots, ssa.loopInputs())
-                            .emitMonitor(slots, plan);
-                }
-                if (ssa.graph().nodes().stream().anyMatch(node -> node.next().stream()
-                        .anyMatch(next -> next <= node.pc() && next >= first.target()))) {
-                    var prefix = DexTryPrefix.analyze(code, ssa);
-                    var inputs = ssa.loopInputs();
-                    return new DexLoopRegions(code, ssa, this, result, header.source(), roots, inputs)
-                            .emitPrefix(slots, prefix);
-                }
-                var guard = DexLoopCatch.analyze(code, ssa.graph());
-                var live = ssa.loopInputs();
-                return new DexLoopRegions(code, ssa, this, result, header.source(), roots, live)
-                        .emitGuarded(slots, guard);
-            }
-            return new DexTypedTry(code, result, this, header.source(), ssa).emit(slots);
-        }
-        progress.stage = cyclic ? Reason.LOOP : Reason.BRANCH;
-        if (!init && !clinit && (words[words.length - 1] & 255) == 0x27
-                && ssa.graph().nodes().getLast().pc() == words.length - 1) {
-            var loops = cyclic ? DexNaturalLoops.analyze(ssa.graph()) : java.util.List.<DexNaturalLoops.Loop>of();
-            return new DexLoopRegions(code, ssa, this, result, header.source(), roots, ssa.loopInputs())
-                    .emit(slots, loops);
-        }
-        if (!init && !clinit && cyclic) {
-            return new DexCountedLoop(code, ssa, this, result, header.source()).emit(slots, roots);
-        }
-        if (!init && !clinit && ssa.graph().nodes().stream().anyMatch(node -> node.next().size() == 2)) {
-            if (DexPureChoice.supports(words, ssa.graph())) {
-                return DexPureChoice.emit(code, slots, result, header.source(), ssa, workspace);
-            }
-            try {
-                return new DexBranchTree(code, ssa.graph(), this, result, header.source()).emit(slots.copy());
-            } catch (IllegalArgumentException unsupportedTree) {
-                // 共享尾部有可观察操作时不能复制路径. 从原始输入重新按合流区间验证.
-                require(signature == null && ssa.graph().nodes().stream().allMatch(node ->
-                        node.next().stream().allMatch(next -> next > node.pc())));
-                return new DexLoopRegions(code, ssa, this, result, header.source(), roots, ssa.loopInputs())
-                        .emit(slots, java.util.List.of());
-            }
-        }
+        ssa = new DexTypedSsa(analysis, owner, proto, workspace, header.signature(), header.bindings(), progress);
         text.append(header.source());
-        progress.stage = Reason.SUPER_CONSTRUCTOR;
-        int pc = init ? constructorCall(header.capturesOuter()) : 0;
-        progress.stage = init ? Reason.CONSTRUCTOR : Reason.STRAIGHT_LINE;
-        int last = ssa.graph().nodes().getLast().pc();
-        straight(pc, last);
-        // 构造器只走直线路径. 实例 final 必须由本体或已核准的委托目标完成赋值.
-        if (init) {
-            require(code.fields().values().stream().allMatch(field -> field.isStatic() || !field.isFinal()
-                    || initialized.contains(field.name())));
+        if (!init && !clinit) {
+            return new DexControlFlow(code, ssa, header, this).emit(slots, workspace, progress);
         }
-        finish(last, result, clinit || init);
+        if (clinit) {
+            progress.stage = Reason.STRAIGHT_LINE;
+            return linear(header, 0, true);
+        }
+        progress.stage = Reason.SUPER_CONSTRUCTOR;
+        int start = constructorCall(header.capturesOuter());
+        progress.stage = Reason.FINAL_ASSIGNMENT;
+        provenReads = DexConstructorFlow.verify(code, ssa.graph(), start, initialized);
+        progress.stage = Reason.CONSTRUCTOR;
+        if (ssa.graph().nodes().stream().anyMatch(node -> node.next().size() == 2)) {
+            var prelude = new DexFrontend.Preview(text.toString(), lines, structural, java.util.List.of());
+            return new DexLoopRegions(code, ssa, this, header.result(), prelude.source(), header.reserved(), ssa.loopInputs())
+                    .emitConstructor(slots, start, prelude);
+        }
+        return linear(header, start, true);
+    }
+
+    // 不含跳转的完整正文, 初始化器的隐式返回只登记结构位置.
+    DexFrontend.Preview linear(DexTypedHeader header, int start, boolean initializer) {
+        int last = ssa.graph().nodes().getLast().pc();
+        straight(start, last);
+        finish(last, header.result(), initializer);
         // 返回后的对齐填充和数组载荷不是可执行指令, 不生成 PC 映射.
         return new DexFrontend.Preview(text.append("}\n").toString(), lines, structural, java.util.List.of());
     }
@@ -208,6 +167,8 @@ final class DexTypedMethod {
         var part = new DexTypedMethod(code, owner, workspace, registers);
         part.ssa = ssa;
         part.methodKey = methodKey;
+        part.constructor = constructor;
+        part.provenReads = provenReads;
         part.line = 1;
         part.straight(start, returning ? end - 1 : end);
         if (returning) {
@@ -402,7 +363,7 @@ final class DexTypedMethod {
     private String fieldValue(DexCode.Field field, int slot) {
         String source = slots.generic(slot);
         // 对变量字段不能把擦除类型的任意值写回 T, 即使上界恰为 Object.
-        if (!field.sourceType().isEmpty() && !field.sourceType().contains(".")) {
+        if (!field.sourceType().isEmpty() && (constructor || !field.sourceType().contains("."))) {
             require(field.sourceType().equals(source));
         }
         require(source.isEmpty() || field.sourceType().isEmpty() || field.sourceType().equals(source));
@@ -452,7 +413,7 @@ final class DexTypedMethod {
         int slot = word >>> 8 & 15;
         String target = receiver + "." + field.name();
         if (op == 0x52 + offset) {
-            require(!constructor || !field.isFinal() || !receiver.equals("this") || initialized.contains(field.name()));
+            require(!constructor || !field.isFinal() || !receiver.equals("this") || provenReads.contains(pc));
             // 只有相邻返回且读取同一槽时才直接输出字段, 保留 volatile 的原始读取次数.
             int next = pc + 2;
             if (!DexEffects.of(op, field).volatileAccess() && next == words.length - 1
@@ -467,7 +428,7 @@ final class DexTypedMethod {
             require(op == 0x59 + offset);
             if (field.isFinal()) {
                 require(constructor && code.fields().containsKey(index) && receiver.equals("this")
-                        && !field.encoded() && initialized.add(field.name()));
+                        && !field.encoded());
             }
             statement(target + " = " + fieldValue(field, slot));
         }
@@ -726,7 +687,7 @@ final class DexTypedMethod {
         var value = (ConstantValue) step.instruction().operands().getFirst();
         long bits = ((Number) value.value()).longValue();
         if (ssa.sharedInteger(pc)) {
-            require(op == 0x12);
+            require(op == 0x12 || !wide && (bits == 0 || bits == 1));
             slots.putSharedInteger(slot, (int) bits, ssa.sharedNull(pc));
             structural.add(pc);
             return size;

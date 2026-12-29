@@ -14,8 +14,6 @@ final class DexNestAccessor {
     // D8 合成访问器的名称前缀.
     private static final String PREFIX = "-$$Nest$";
 
-    // DEX 的声明同步标志与 JVM 的同步标志不同.
-    private static final int ACC_DECLARED_SYNCHRONIZED = 0x20000;
 
     // 无状态的桥接校验入口.
     private DexNestAccessor() {
@@ -183,7 +181,7 @@ final class DexNestAccessor {
         require(target.owner().equals(method.owner()) && DexTypes.validName(method.name())
                 && target.name().equals(PREFIX + (stat ? "sm" : "m") + method.name()));
         int allowed = Modifier.PRIVATE | Modifier.STATIC | Modifier.FINAL | Modifier.SYNCHRONIZED | Modifier.NATIVE
-                | Modifier.STRICT | AccessFlags.ACC_VARARGS | ACC_DECLARED_SYNCHRONIZED;
+                | Modifier.STRICT | AccessFlags.ACC_VARARGS | DexMemberFlags.ACC_DECLARED_SYNCHRONIZED;
         require((flags & ~allowed) == 0 && Modifier.isPrivate(flags) && Modifier.isStatic(flags) == stat);
         var proto = MethodTypeDesc.ofDescriptor(target.descriptor());
         int slot = code.registers() - code.inputs();

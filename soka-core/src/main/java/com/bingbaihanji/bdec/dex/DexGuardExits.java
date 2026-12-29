@@ -2,6 +2,7 @@ package com.bingbaihanji.bdec.dex;
 
 import static com.bingbaihanji.bdec.dex.DexChecks.require;
 
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -10,8 +11,9 @@ final class DexGuardExits {
     // 每个出口只能从完整的条件边进入, 不允许跳进另一条消息构造链.
     private final Map<Integer, Integer> ends = new HashMap<>();
     private final Map<Integer, Integer> incoming = new HashMap<>();
-    // 共享出口延迟到所有成功路径之后, 只允许同一个目标及相同的抛出表达式.
-    private DexFrontend.Preview shared;
+    // 同一组校验共享一条抛出指令. 多组按词法嵌套逆序关闭, 不接受交叉出口.
+    private record Group(int target, int depth, DexFrontend.Preview part) {}
+    private final ArrayDeque<Group> groups = new ArrayDeque<>();
     private int depth;
 
     // 入口必须与前一条 throw 或最后一条正常返回紧邻.
@@ -48,20 +50,27 @@ final class DexGuardExits {
             output.close();
             return;
         }
-        require(output.depth() == depth + 1 && depth < 16 && (shared == null || shared.equals(part)));
-        shared = part;
+        require(output.depth() == depth + 1 && depth < 16);
+        if (groups.isEmpty() || groups.peek().target != target) {
+            require(groups.stream().noneMatch(group -> group.target == target));
+            groups.push(new Group(target, depth, part));
+        } else {
+            require(groups.peek().part.equals(part));
+        }
         output.open("if (" + DexPureChoice.predicate(state, test, true) + ") {");
         depth++;
     }
 
-    // 正常路径以返回结束, 因此共享抛出语句不能被正常路径贯穿.
+    // 正常路径以返回结束, 内层失败路径以抛出结束, 不会贯穿到外层失败出口.
     void finish(DexLoopOutput output) {
         require(output.depth() == depth + 1);
-        if (shared != null) {
-            for (int i = 0; i < depth; i++) {
+        while (!groups.isEmpty()) {
+            var group = groups.pop();
+            while (depth > group.depth) {
                 output.close();
+                depth--;
             }
-            output.append(shared);
+            output.append(group.part);
         }
     }
 }

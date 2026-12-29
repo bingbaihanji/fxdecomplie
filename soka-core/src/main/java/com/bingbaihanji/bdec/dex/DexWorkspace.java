@@ -34,7 +34,7 @@ final class DexWorkspace {
     private final DexClassPath libraries;
     private final DexDefinitionIndex localTypes;
     // 委托链证明和捕获作用域都限定在单次工作区请求内.
-    private final Map<String, DexConstructorDelegation> delegations = new HashMap<>();
+    private final Map<String, DexClassAnalysis> analyses = new HashMap<>();
     private final DexCaptureScope captures;
     private final DexHierarchy hierarchy = new DexHierarchy(this::node);
 
@@ -131,10 +131,9 @@ final class DexWorkspace {
         captures.captureField(owner, code, descriptor);
     }
 
-    // 调用点只能请求当前类的证明, 不允许替换或跨请求复用缓存内容.
-    DexConstructorDelegation delegation(String owner) {
-        return delegations.computeIfAbsent(owner, name -> new DexConstructorDelegation(
-                definition(name).orElseThrow(IllegalArgumentException::new).layout()));
+    // 每个类只绑定当前工作区的唯一布局, 分析数量受本地定义索引的额度限制.
+    DexClassAnalysis analysis(String owner) {
+        return analyses.computeIfAbsent(owner, name -> new DexClassAnalysis(this, name));
     }
 
     // 只有在捕获证据完整时才将合成字段还原成外围实例.
@@ -446,7 +445,7 @@ final class DexWorkspace {
         }
         String owner = target.owner();
         // 首次初始化 this 并非 new, 允许抽象父类和受保护构造器. 其余分配仍走常规检查.
-        if (target.name().equals("<init>") && (code.accessFlags() & 0x10000) != 0
+        if (target.name().equals("<init>") && (code.accessFlags() & DexMemberFlags.ACC_CONSTRUCTOR) != 0
                 && !Modifier.isStatic(code.accessFlags()) && pc == DexConstructorPairs.firstCall(code.units())) {
             // 调用和受检异常已经由构造调用校验核准.
             return;
@@ -868,14 +867,14 @@ final class DexWorkspace {
         var def = definition(owner).orElseThrow(IllegalArgumentException::new);
         var init = def.reader().callback(def.entry(), "<init>", constructor.descriptor());
         var run = def.reader().callback(def.entry(), "run", "()V");
-        require(init.accessFlags() == 0x10000 && run.accessFlags() == Modifier.PUBLIC);
+        require(init.accessFlags() == DexMemberFlags.ACC_CONSTRUCTOR && run.accessFlags() == Modifier.PUBLIC);
         require(init.exceptions().isEmpty() && run.exceptions().isEmpty());
         require(descriptor.startsWith("L") && DexTypes.validType(descriptor));
         var enclosing = def.enclosingMethod(owner).orElseThrow(IllegalArgumentException::new);
         require(enclosing.owner().equals(caller) && methodKey.equals(enclosing.name() + enclosing.descriptor()));
         require(field.name().startsWith("val$") && DexTypes.validName(field.name().substring(4)));
-        int kind = declaredNode(descriptor.substring(1, descriptor.length() - 1))
-                .filter(n -> Modifier.isInterface(n.flags())).isPresent() ? 0x72 : 0x6e;
+        var declaration = declaredNode(descriptor.substring(1, descriptor.length() - 1));
+        int kind = DexCapturedAction.dispatch(descriptor, declaration, run);
         for (var call : run.methods().values()) {
             verifyCall(call, owner, kind, run, -1);
             verifyExternalCall(run, owner, call, kind, -1);

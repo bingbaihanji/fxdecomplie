@@ -23,7 +23,7 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
                       Function<Method, DexCode> reader) {
     /** 非默认的编码值禁止再作为空白 final 写入, 默认占位则由实际写指令决定. */
     record Field(String name, String descriptor, int flags, String sourceType, String literal, boolean initialized) {}
-    record Method(String key, int flags, int offset, MethodTypeDesc proto, DexCodeReader.Annotations annotations) {
+    record Method(String key, int flags, int offset, MethodTypeDesc proto, DexAnnotationReader.Annotations annotations) {
         // 父类和接口共用同一组特殊原型, 不能随宿主运行时版本变化.
         private static final Set<String> OBJECT_METHODS = Set.of("getClass()", "hashCode()", "equals(Ljava/lang/Object;)",
                 "clone()", "toString()", "notify()", "notifyAll()", "wait()", "wait(J)", "wait(JI)", "finalize()");
@@ -76,14 +76,15 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
         }
         try {
             var workspace = new DexWorkspace(files, libraries, owner, found);
-            return found.layout().assemble(owner, workspace, new HashSet<>(), 0);
+            return workspace.analysis(owner).layout.assemble(owner, workspace, new HashSet<>(), 0);
         } catch (IllegalArgumentException | IndexOutOfBoundsException | BufferUnderflowException invalid) {
             return reject(Status.UNSUPPORTED_CLASS);
         }
     }
 
     private static Assessment reject(Status status) {
-        return new Assessment(status, Optional.empty(), List.of());
+        var reason = Thread.currentThread().isInterrupted() ? Status.CANCELLED : status;
+        return new Assessment(reason, Optional.empty(), List.of());
     }
 
     // 方法片段先独立验证, 然后统一平移行号. 所有方法完整才发布, 不混拼另一条转换链的行号.
@@ -91,6 +92,8 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
         // 整棵成员树共享数量预算. 不以重复出现的同名类补全不完整的声明链.
         DexChecks.require(depth <= 16 && visited.size() < 256 && visited.add(owner));
         DexChecks.require((depth == 0) == (header.member() == null));
+        var analysis = workspace.analysis(owner);
+        DexChecks.require(analysis.layout == this);
         var declaration = header.declaration(owner, workspace, this);
         var text = new StringBuilder(declaration.source());
         var pendingFinals = new HashSet<String>();
@@ -124,11 +127,15 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
                 structural.put(method.key, Set.of());
                 continue;
             }
-            var code = reader.apply(method);
+            var decoded = analysis.body(method);
+            var code = decoded.code;
             if (header.capturesOuter() && method.key.startsWith("<init>")) {
                 DexChecks.require((code.units()[0] & 255) == 0x5b);
             }
-            var result = DexFrontend.decodeMethod(code, owner, method.key, workspace);
+            var result = decoded.preview();
+            if (Thread.currentThread().isInterrupted()) {
+                return reject(Status.CANCELLED);
+            }
             if (result.isEmpty()) {
                 rejected.add(method.key);
                 continue;
@@ -200,7 +207,7 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
                 DexChecks.require(depth < 16 && visited.size() < 256 && visited.add(nested));
                 source = workspace.enumSource(nested, member);
             } else {
-                var result = definition.layout().assemble(nested, workspace, visited, depth + 1);
+                var result = workspace.analysis(nested).layout.assemble(nested, workspace, visited, depth + 1);
                 if (result.preview().isEmpty()) {
                     return reject(result.status() == Status.CANCELLED ? Status.CANCELLED : Status.UNSUPPORTED_CLASS);
                 }
@@ -213,7 +220,8 @@ record DexClassLayout(int flags, String parent, List<String> contracts, DexClass
         }
         header.verifyScope(text, declaration.scope().names());
         var candidate = new ClassPreview(text.append("}\n").toString(), rows, structural);
-        return new Assessment(Status.CANDIDATE, Optional.of(candidate), List.of());
+        return Thread.currentThread().isInterrupted() ? reject(Status.CANCELLED)
+                : new Assessment(Status.CANDIDATE, Optional.of(candidate), List.of());
     }
 
     // 方法层已核准直线初始化器. 只在已解码的指令起点核销本类声明, 不把操作数或载荷当成写入.

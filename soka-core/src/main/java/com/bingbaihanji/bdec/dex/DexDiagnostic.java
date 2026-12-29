@@ -12,7 +12,9 @@ public record DexDiagnostic(Optional<DexFrontend.Preview> preview, Reason reason
         INTEGER_FLOW, INSTRUCTION_GRAPH, INVOKE_REFERENCE, FIELD_REFERENCE, REGISTER_TYPES, GENERIC_FLOW,
         EXCEPTION_FLOW, LOOP, BRANCH, CONSTRUCTOR, STRAIGHT_LINE, EXTERNAL_MEMBER, PUBLICATION,
         // 无独立源码声明的入口单独计数, 不将它们计入已发布的普通方法.
-        ANONYMOUS_CONSTRUCTOR, SYNTHETIC
+        ANONYMOUS_CONSTRUCTOR, SYNTHETIC,
+        // 区分确定赋值未通过和普通指令发射失败, 单列前向合流的最后一次结构化尝试.
+        FINAL_ASSIGNMENT, FORWARD_REGION
     }
 
     public DexDiagnostic {

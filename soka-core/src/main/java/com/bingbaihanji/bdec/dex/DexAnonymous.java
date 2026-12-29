@@ -50,7 +50,7 @@ record DexAnonymous(List<String> declarations, String expression) {
         var node = workspace.node(owner).orElseThrow(IllegalArgumentException::new);
         String descriptor = call.method().descriptor();
         var init = def.read(owner, "<init>" + descriptor).orElseThrow(IllegalArgumentException::new);
-        require(init.accessFlags() == 0x10000 && init.exceptions().isEmpty()
+        require(init.accessFlags() == DexMemberFlags.ACC_CONSTRUCTOR && init.exceptions().isEmpty()
                 && (init.signature().isEmpty() || init.signature().equals("()V")));
         String contract = workspace.allocationType(owner, caller);
         boolean stateful = contract.equals("Ljava/util/Iterator;") && !init.fields().isEmpty();

@@ -24,7 +24,7 @@ final class DexCaptureLayout {
     /** 按构造原型的参数顺序返回捕获字段名, 不依赖字段表或 iput 的排列顺序. */
     static List<String> fields(DexCode constructor, DexHierarchy.Node node, String descriptor) {
         require(node != null && "java/lang/Object".equals(node.parent()) && descriptor != null);
-        int self = receiver(constructor, DexCodeReader.ACC_CONSTRUCTOR);
+        int self = receiver(constructor, DexMemberFlags.ACC_CONSTRUCTOR);
         // javac 的匿名构造器签名可能只保留源码层的空参数列表.
         require("".equals(constructor.signature()) || "()V".equals(constructor.signature()));
         var proto = MethodTypeDesc.ofDescriptor(descriptor);
@@ -105,7 +105,7 @@ final class DexCaptureLayout {
 
     // 匿名迭代器允许保存外围引用后再初始化私有状态, 普通局部捕获仍走严格的完整布局验证.
     static List<String> iteratorFields(DexCode init, DexHierarchy.Node node, String owner, String caller) {
-        int self = receiver(init, DexCodeReader.ACC_CONSTRUCTOR);
+        int self = receiver(init, DexMemberFlags.ACC_CONSTRUCTOR);
         var words = init.units();
         require(init.inputs() == 2 && self < 15 && words.length > 6 && words[0] == (short) (self << 12
                 | (self + 1) << 8 | 0x5b));

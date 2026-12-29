@@ -32,6 +32,7 @@ final class DexLoopRegions {
     // 仅在快速路径中允许分支落到共享的默认值入口.
     private DexTryPrefix prefix;
     private Join fastExit;
+    private int entryPc;
     private int normalEnd;
     private DexGuardExits failures;
     private ForwardExit forward;
@@ -208,6 +209,18 @@ final class DexLoopRegions {
     // 无同步清理的常规循环入口.
     DexFrontend.Preview emit(DexTypedRegisters slots, List<DexNaturalLoops.Loop> loops) {
         registerLoops(loops);
+        return emitBody(slots, 0);
+    }
+
+    // 委托语句必须位于所有合流变量声明之前.
+    DexFrontend.Preview emitConstructor(DexTypedRegisters slots, int start, DexFrontend.Preview prelude) {
+        output.prelude(prelude);
+        return emitBody(slots, start);
+    }
+
+    // 同一套区间规则处理方法正文与构造调用之后的正文.
+    private DexFrontend.Preview emitBody(DexTypedRegisters slots, int entry) {
+        entryPc = entry;
         normalEnd = words.length;
         if (code.handlers().isEmpty() && (words[normalEnd - 1] & 255) == 0x27) {
             // 只有独立于正常返回的直线抛出尾部才允许作为提前退出路径.
@@ -217,7 +230,7 @@ final class DexLoopRegions {
             failures = new DexGuardExits(ssa.graph(), words, normalEnd);
         }
         if (prefix == null) {
-            sequence(0, normalEnd, slots, null);
+            sequence(entry, normalEnd, slots, null);
         } else {
             sequence(prefix.exit(), words.length, fastPath(slots), null);
         }
@@ -329,7 +342,7 @@ final class DexLoopRegions {
                 continue;
             }
             if (failures != null && target >= normalEnd) {
-                require(start == 0 && end == normalEnd && frame == null);
+                require(end == normalEnd && frame == null && start == entryPc);
                 failures.emit(test, state, method, result, output);
                 pc += 2;
                 continue;
