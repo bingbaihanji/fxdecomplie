@@ -1,0 +1,111 @@
+/* 仅用于字节详情对话框 */
+.hex-details {
+    -hex-bg: #25282e;
+    -hex-field: #1e2126;
+    -hex-header: #2e3138;
+    -hex-line: #3b4049;
+    -hex-fg: #e0e4ec;
+    -hex-muted: #a5afbf;
+    -hex-blue: #86bdff;
+    -hex-green: #83d9bd;
+    -hex-gold: #f0bf79;
+    -hex-violet: #c5a8f6;
+    -hex-active: #334c69;
+    -fx-background-color: -hex-bg;
+    -fx-font-size: 13px;
+}
+.hex-details > .content { -fx-padding: 17 21 0 21; }
+.hex-details .label { -fx-text-fill: -hex-fg; }
+.hex-details .heading { -fx-font-weight: bold; }
+.hex-details .mono, .hex-details .byte-preview .label, .hex-details .value-row .label,
+.hex-details .value-row .value-cell Text {
+    -fx-font-family: 'Monospaced';
+    -fx-font-size: 14px;
+}
+.hex-details .address {
+    -fx-font-family: 'Monospaced';
+    -fx-font-size: 21px;
+    -fx-font-weight: bold;
+}
+.hex-details .blue { -fx-text-fill: -hex-blue; -fx-fill: -hex-blue; }
+.hex-details .green { -fx-text-fill: -hex-green; -fx-fill: -hex-green; }
+.hex-details .gold { -fx-text-fill: -hex-gold; -fx-fill: -hex-gold; }
+.hex-details .violet { -fx-text-fill: -hex-violet; -fx-fill: -hex-violet; }
+.hex-details .muted { -fx-text-fill: -hex-muted; -fx-fill: -hex-muted; }
+.hex-details .plain { -fx-text-fill: -hex-fg; -fx-fill: -hex-fg; }
+.hex-details .modes, .hex-details .byte-preview {
+    -fx-background-color: -hex-field;
+    -fx-border-color: -hex-line;
+    -fx-background-radius: 6;
+    -fx-border-radius: 6;
+    -fx-padding: 3;
+}
+.hex-details .modes .radio-button {
+    -fx-background-radius: 4;
+    -fx-padding: 5 12;
+    -fx-text-fill: -hex-muted;
+    -fx-cursor: hand;
+}
+.hex-details .modes .radio-button .radio, .hex-details .modes .radio-button .dot {
+    -fx-padding: 0;
+    -fx-background-color: transparent;
+}
+.hex-details .modes .radio-button:hover { -fx-background-color: -hex-line; }
+.hex-details .modes .radio-button:selected, .hex-details .badge {
+    -fx-text-fill: -hex-blue;
+    -fx-background-color: -hex-active;
+    -fx-background-radius: 4;
+}
+.hex-details .modes .radio-button:focused { -fx-underline: true; }
+.hex-details .badge { -fx-padding: 1 6; }
+.hex-details .byte-values {
+    -fx-border-width: 1 0;
+    -fx-border-color: -hex-line;
+    -fx-padding: 10 0;
+}
+.hex-details .byte-values .mono { -fx-font-size: 16px; }
+.hex-details .byte-preview { -fx-padding: 9 3; }
+.hex-details .byte-preview .preview-offset { -fx-padding: 0 13 0 0; }
+.hex-details .byte-preview .octet {
+    -fx-pref-width: 22px;
+    -fx-alignment: center;
+    -fx-padding: 2 0;
+    -fx-background-radius: 3;
+}
+.hex-details .byte-preview .glyphs { -fx-padding: 0 0 0 12; -fx-pref-width: 154; }
+.hex-details .picked { -fx-background-color: -hex-active; -fx-text-fill: -hex-blue; }
+.hex-details .current, .hex-details .close-details {
+    -fx-background-color: #3169bc;
+    -fx-text-fill: white;
+}
+.hex-details .tab-pane, .hex-details .scroll-pane, .hex-details .scroll-pane .viewport,
+.hex-details .tab-pane > .tab-header-area > .tab-header-background {
+    -fx-background-color: -hex-bg;
+    -fx-padding: 0;
+}
+.hex-details .tab-pane > .tab-header-area > .headers-region > .tab {
+    -fx-background-color: transparent;
+    -fx-border-width: 0 0 2 0;
+    -fx-border-color: transparent;
+    -fx-padding: 5 11 7 11;
+}
+.hex-details .tab-pane > .tab-header-area > .headers-region > .tab:selected {
+    -fx-border-color: #548ff0;
+}
+.hex-details .tab .tab-label { -fx-text-fill: -hex-muted; }
+.hex-details .tab:selected .tab-label, .hex-details .tab:hover .tab-label { -fx-text-fill: -hex-blue; }
+.hex-details .values-header { -fx-background-color: -hex-header; -fx-font-size: 12px; }
+.hex-details .value-cell { -fx-padding: 6 12; }
+.hex-details .value-row { -fx-border-color: -hex-line; -fx-border-width: 0 0 1 0; }
+.hex-details .value-row:hover { -fx-background-color: #333841; }
+.hex-details .value-row .value-cell .hex-suffix { -fx-font-size: 12px; }
+.hex-details .compact-values, .hex-details .compact-values .content-region {
+    -fx-background-color: -hex-field;
+    -fx-font-family: 'Monospaced';
+    -fx-font-size: 15px;
+    -fx-highlight-fill: -hex-active;
+}
+.hex-details .compact-values .section-title { -fx-fill: -hex-muted; -fx-font-weight: bold; }
+.hex-details > .button-bar > .container { -fx-padding: 12 21; }
+.hex-details .button { -fx-padding: 6 15; -fx-background-radius: 4; }
+.hex-details .close-details:hover { -fx-background-color: #387ad6; }
