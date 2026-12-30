@@ -4,6 +4,7 @@ import com.bingbaihanji.soka.config.AppConfig;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
 import com.bingbaihanji.soka.service.android.AndroidXmlLinks;
+import com.bingbaihanji.soka.service.android.AndroidResourceService;
 import com.bingbaihanji.soka.service.android.AndroidXmlService;
 import com.bingbaihanji.soka.model.workspace.WorkspaceKind;
 import com.bingbaihanji.soka.service.workspace.NavigationService;
@@ -77,6 +78,7 @@ final class WorkspaceTabViewFactory {
 
         // 分屏编辑器(1-3 个并排 TabPane)
         SplitEditorPane splitEditorPane = new SplitEditorPane(dragDropConfig, dragDropTheme);
+        splitEditorPane.getProperties().put(NavigationService.class, navigationService);
         splitEditorPane.setOnReopenClosedTab(fullPath -> {
             FileTreeNode node = workspace.findNodeByPath(fullPath);
             if (node != null) {
@@ -246,6 +248,12 @@ final class WorkspaceTabViewFactory {
                             onClassClick.accept(target, codeTabPane);
                         }
                     });
+            if (AndroidResourceService.available(workspace)) {
+                var table = workspace.findNodeByPath("resources.arsc");
+                if (table != null) {
+                    infoView.addResourceBrowser(() -> onTextFileClick.accept(table, codeTabPane));
+                }
+            }
             Tab infoTab = new Tab(I18nUtil.getString("tab.apkInfo"), infoView);
             infoTab.setClosable(true);
             codeTabPane.getTabs().add(infoTab);
@@ -286,7 +294,9 @@ final class WorkspaceTabViewFactory {
         if (node == null) {
             return;
         }
-        if (node.isClassFile()) {
+        if ("resources.arsc".equals(node.getFullPath()) && AndroidResourceService.available(workspace)) {
+            onTextFileClick.accept(node, codeTabPane);
+        } else if (node.isClassFile()) {
             navigationService.openPath(navigationService.classPath(workspace, node),
                     workspace, codeTabPane, onClassClick, onTextFileClick);
         } else if (node.isTextFile() || AndroidXmlService.isResource(workspace, node)) {

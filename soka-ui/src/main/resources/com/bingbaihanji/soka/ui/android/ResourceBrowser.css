@@ -1,0 +1,95 @@
+.resource-browser {
+    -rb-bg: #202329;
+    -rb-panel: #282c34;
+    -rb-line: #383f49;
+    -rb-fg: #e0e6ee;
+    -rb-muted: #a7b3c3;
+    -rb-accent: #83baff;
+    -fx-base: -rb-panel;
+    -fx-background: -rb-bg;
+    -fx-control-inner-background: -rb-bg;
+    -fx-control-inner-background-alt: -rb-bg;
+    -fx-focus-color: #548ff0;
+    -fx-accent: #355882;
+    -fx-background-color: -rb-bg;
+    -fx-font-size: 13px;
+}
+.resource-browser .label, .resource-browser .button, .resource-browser .menu-button > .label {
+    -fx-text-fill: -rb-fg;
+}
+.resource-browser .browser-toolbar, .resource-browser .browser-header, .resource-browser .browser-footer {
+    -fx-alignment: center-left;
+    -fx-background-color: -rb-panel;
+    -fx-padding: 12;
+    -fx-border-color: -rb-line;
+    -fx-border-width: 0 0 1 0;
+}
+.resource-browser .browser-footer { -fx-border-width: 1 0 0 0; -fx-padding: 7 12; }
+.resource-browser .browser-actions { -fx-alignment: center-left; }
+.resource-browser .browser-actions .label, .resource-browser .browser-footer .label,
+.resource-browser .placeholder .label { -fx-text-fill: -rb-muted; }
+.resource-browser .browser-heading { -fx-font-size: 16px; -fx-font-weight: bold; }
+.resource-browser .browser-section { -fx-padding: 10; -fx-background-color: -rb-bg; }
+.resource-browser .browser-preview { -fx-background-color: #424955; -fx-background-radius: 5; }
+.resource-browser .text-input {
+    -fx-control-inner-background: #191d23;
+    -fx-text-fill: -rb-fg;
+    -fx-prompt-text-fill: -rb-muted;
+    -fx-highlight-fill: #355882;
+}
+.resource-browser .text-field { -fx-padding: 7 10; }
+.resource-browser .button, .resource-browser .menu-button {
+    -fx-cursor: hand;
+    -fx-background-radius: 5;
+    -fx-padding: 6 12;
+}
+.resource-browser .menu-button > .label { -fx-padding: 0 5 0 0; }
+.resource-browser .browser-toolbar .menu-button, .resource-browser .browser-actions .button {
+    -fx-background-color: #3167ac;
+}
+.resource-browser .browser-toolbar .menu-button:hover, .resource-browser .browser-actions .button:hover {
+    -fx-background-color: #3b78c4;
+}
+.resource-browser .split-pane, .resource-browser .table-view, .resource-browser .list-view {
+    -fx-background-color: -rb-bg;
+    -fx-padding: 0;
+    -fx-background-insets: 0;
+}
+.resource-browser .split-pane-divider { -fx-background-color: -rb-line; }
+.resource-browser .list-cell, .resource-browser .table-row-cell {
+    -fx-background-color: -rb-bg;
+    -fx-text-fill: -rb-fg;
+    -fx-padding: 0;
+}
+.resource-browser .list-cell { -fx-padding: 0 10; -fx-alignment: center-left; }
+.resource-browser .column-header-background, .resource-browser .column-header, .resource-browser .filler {
+    -fx-background-color: -rb-panel;
+    -fx-size: 34;
+}
+.resource-browser .column-header .label { -fx-text-fill: -rb-muted; -fx-alignment: center-left; -fx-padding: 0 8; }
+.resource-browser .table-cell {
+    -fx-text-fill: -rb-fg;
+    -fx-padding: 0 8;
+    -fx-alignment: center-left;
+    -fx-border-color: transparent;
+}
+.resource-browser .list-cell:filled:hover, .resource-browser .table-row-cell:filled:hover {
+    -fx-background-color: #303843;
+}
+.resource-browser .list-cell:filled:selected, .resource-browser .table-row-cell:filled:selected {
+    -fx-background-color: #284666;
+}
+.resource-browser .browser-id { -fx-font-family: 'Monospaced'; -fx-text-fill: -rb-accent; }
+.resource-browser .browser-blue, .resource-browser .hyperlink { -fx-text-fill: -rb-accent; }
+.resource-browser .browser-violet { -fx-text-fill: #c8a7ff; }
+.resource-browser .browser-green { -fx-text-fill: #78d9b0; }
+.resource-browser .browser-gold, .resource-browser .table-row-cell:candidate .table-cell { -fx-text-fill: #ffcf81; }
+.resource-browser .tab-pane > .tab-header-area > .tab-header-background { -fx-background-color: -rb-panel; }
+.resource-browser .tab-pane > .tab-header-area > .headers-region > .tab {
+    -fx-background-color: -rb-panel;
+    -fx-border-color: transparent;
+    -fx-border-width: 0 0 2 0;
+    -fx-padding: 7 14;
+}
+.resource-browser .tab-pane > .tab-header-area > .headers-region > .tab:selected { -fx-border-color: -rb-accent; }
+.resource-browser .tab:selected .tab-label { -fx-text-fill: -rb-accent; }

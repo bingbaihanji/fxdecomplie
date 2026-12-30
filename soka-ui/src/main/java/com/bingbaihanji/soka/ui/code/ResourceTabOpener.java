@@ -3,6 +3,7 @@ package com.bingbaihanji.soka.ui.code;
 import com.bingbaihanji.soka.config.AppConfig;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
+import com.bingbaihanji.soka.service.android.AndroidResourceService;
 import com.bingbaihanji.soka.service.android.AndroidXmlService;
 import com.bingbaihanji.soka.service.android.AndroidXmlLinks;
 import com.bingbaihanji.soka.ui.CodeLinkHandler;
@@ -14,6 +15,7 @@ import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
 import javafx.scene.text.Font;
 import jfx.incubator.scene.control.richtext.CodeArea;
+import jfx.incubator.scene.control.richtext.TextPos;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,9 +50,11 @@ final class ResourceTabOpener {
     }
 
     private final OpenClass openClass;
+    private final ResourceNavigation navigation;
 
     ResourceTabOpener(AppConfig config, StatusBar statusBar, BiConsumer<String, String> errorAlert,
-                      OpenClass openClass) {
+                      ResourceNavigation navigation, OpenClass openClass) {
+        this.navigation = navigation;
         this.openClass = openClass;
         this.config = config;
         this.statusBar = statusBar;
@@ -64,7 +68,7 @@ final class ResourceTabOpener {
 
     /** 打开图片文件标签页 */
     private void openImageFileTab(FileTreeNode node, Workspace workspace, TabPane codeTabPane) {
-        if (selectOpenTab(codeTabPane, node.getFullPath())) {
+        if (selectOpenTab(codeTabPane, workspace, node.getFullPath(), ResourceKind.IMAGE)) {
             return;
         }
         openResource(ResourceKind.IMAGE, node, workspace, codeTabPane);
@@ -72,21 +76,35 @@ final class ResourceTabOpener {
 
     /** 打开文本文件标签页(XML/JSON/YML/properties/.java 等) */
     void openTextFileTab(FileTreeNode node, Workspace workspace, TabPane codeTabPane) {
+        openTextFileAt(node, workspace, codeTabPane, 0);
+    }
+
+    // 对已打开和首次解码的 XML 使用同一套定位规则.
+    void openTextFileAt(FileTreeNode node, Workspace workspace, TabPane codeTabPane, int line) {
         // 图片文件使用图片查看器打开
         if (node.isImageFile()) {
             openImageFileTab(node, workspace, codeTabPane);
             return;
         }
         // 去重检查:使用完整路径避免同名不同路径文件冲突
-        if (selectOpenTab(codeTabPane, node.getFullPath())) {
+        if (selectOpenTab(codeTabPane, workspace, node.getFullPath(), ResourceKind.TEXT)) {
+            if (codeTabPane.getSelectionModel().getSelectedItem().getContent() instanceof CodeArea area) {
+                reveal(area, line);
+            }
             return;
         }
-        openResource(ResourceKind.TEXT, node, workspace, codeTabPane);
+        openResource(ResourceKind.TEXT, node, workspace, codeTabPane, line);
     }
 
     /** 统一的资源读取后台任务:读取字节、错误提示与线程中断处理 */
     private void openResource(ResourceKind kind, FileTreeNode node, Workspace workspace,
                               TabPane codeTabPane) {
+        openResource(kind, node, workspace, codeTabPane, 0);
+    }
+
+    // 行号随请求传递, 避免并发打开两个文件时串用位置.
+    private void openResource(ResourceKind kind, FileTreeNode node, Workspace workspace, TabPane codeTabPane,
+                              int line) {
         statusBar.setFilePath(I18nUtil.getString("status.reading", node.getFullPath()));
         if (kind == ResourceKind.TEXT) {
             statusBar.setTask(I18nUtil.getString("task.reading"));
@@ -103,16 +121,16 @@ final class ResourceTabOpener {
                     String text = xml ? AndroidXmlService.decode(workspace, node, bytes) : decodeText(bytes);
                     var links = AndroidXmlLinks.build(workspace, node.getFullPath(), text);
                     Platform.runLater(() -> {
-                        if (!workspace.isClosed()) {
+                        if (!workspace.isClosed() && codeTabPane.getScene() != null) {
                             if (text == null) {
-                                showBinaryTab(ResourceKind.HEX, node, codeTabPane, bytes);
+                                showBinaryTab(ResourceKind.HEX, node, workspace, codeTabPane, bytes);
                             } else {
-                                showTextTab(node, codeTabPane, text, workspace, links);
+                                showTextTab(node, codeTabPane, text, workspace, links, line);
                             }
                         }
                     });
                 } else {
-                    Platform.runLater(() -> showBinaryTab(kind, node, codeTabPane, bytes));
+                    Platform.runLater(() -> showBinaryTab(kind, node, workspace, codeTabPane, bytes));
                 }
             } catch (Exception ex) {
                 if (Thread.currentThread().isInterrupted()) {
@@ -150,7 +168,15 @@ final class ResourceTabOpener {
         Platform.runLater(statusBar::clearTask);
     }
 
-    private void showBinaryTab(ResourceKind kind, FileTreeNode node, TabPane codeTabPane, byte[] bytes) {
+    // 异步结果只能发布到仍存活的原始窗口.
+    private void showBinaryTab(ResourceKind kind, FileTreeNode node, Workspace workspace, TabPane codeTabPane,
+                               byte[] bytes) {
+        if (workspace.isClosed() || codeTabPane.getScene() == null) {
+            return;
+        }
+        if (kind == ResourceKind.IMAGE && selectOpenTab(codeTabPane, workspace, node.getFullPath(), kind)) {
+            return;
+        }
         if (kind == ResourceKind.HEX) {
             com.bingbaihanji.soka.ui.hex.HexView hexView =
                     new com.bingbaihanji.soka.ui.hex.HexView();
@@ -158,7 +184,7 @@ final class ResourceTabOpener {
                     new com.bingbaihanji.soka.ui.hex.ByteArrayProvider(bytes));
             Tab tab = new Tab(node.getName() + " [Hex]", hexView);
             tab.setOnClosed(_ -> hexView.dispose());
-            tab.setUserData(node.getFullPath());
+            bind(tab, workspace, node, kind);
             codeTabPane.getTabs().add(tab);
             codeTabPane.getSelectionModel().select(tab);
             statusBar.setFilePath(node.getFullPath());
@@ -170,7 +196,7 @@ final class ResourceTabOpener {
         viewer.loadImage(bytes);
         viewer.requestFocus();
         Tab tab = new Tab(node.getName(), viewer);
-        tab.setUserData(node.getFullPath());
+        bind(tab, workspace, node, kind);
         codeTabPane.getTabs().add(tab);
         codeTabPane.getSelectionModel().select(tab);
         statusBar.setFilePath(node.getFullPath());
@@ -178,7 +204,12 @@ final class ResourceTabOpener {
     }
 
     private void showTextTab(FileTreeNode node, TabPane codeTabPane, String text, Workspace workspace,
-                             AndroidXmlLinks links) {
+                             AndroidXmlLinks links, int line) {
+        if (selectOpenTab(codeTabPane, workspace, node.getFullPath(), ResourceKind.TEXT)) {
+            reveal((CodeArea) codeTabPane.getSelectionModel().getSelectedItem().getContent(), line);
+            statusBar.clearTask();
+            return;
+        }
         CodeArea codeArea = new CodeArea();
         codeArea.getStyleClass().add("code-editor");
         codeArea.setSyntaxDecorator(TextFileDecorator.instance());
@@ -189,7 +220,12 @@ final class ResourceTabOpener {
         codeArea.setFont(Font.font(config.theme().fontFamily(), config.theme().fontSize()));
 
         Tab tab = new Tab(node.getName(), codeArea);
-        tab.setUserData(node.getFullPath());
+        bind(tab, workspace, node, ResourceKind.TEXT);
+        if (AndroidResourceService.available(workspace)
+                && (node.getFullPath().endsWith(".xml") || AndroidXmlService.isResource(workspace, node))) {
+            ResourceHover.install(codeArea, workspace,
+                    (token, usages) -> navigation.show(codeTabPane, workspace, token, usages));
+        }
         if (!links.isEmpty()) {
             CodeLinkHandler.installOffsets(codeArea, text, offset -> {
                 var target = links.at(offset);
@@ -201,16 +237,40 @@ final class ResourceTabOpener {
         }
         codeTabPane.getTabs().add(tab);
         codeTabPane.getSelectionModel().select(tab);
+        if (line > 0) {
+            Platform.runLater(() -> {
+                if (!workspace.isClosed() && tab.isSelected()) {
+                    reveal(codeArea, line);
+                }
+            });
+        }
 
         statusBar.setFilePath(node.getFullPath());
         statusBar.setEncoding("UTF-8");
         statusBar.clearTask();
     }
 
-    /** 按完整路径查找已打开标签并切换选中 */
-    private static boolean selectOpenTab(TabPane codeTabPane, String fullPath) {
+    // XML 显示行从 1 开始, 超界时不跳转.
+    private static void reveal(CodeArea area, int line) {
+        if (line > 0 && line <= area.getParagraphCount()) {
+            area.select(TextPos.ofLeading(line - 1, area.getPlainText(line - 1).length()),
+                    TextPos.ofLeading(line - 1, 0));
+            area.requestFocus();
+        }
+    }
+
+    // 同一独立窗口可同时包含多个 APK, 路径和视图类型均不足以区分它们.
+    private static void bind(Tab tab, Workspace workspace, FileTreeNode node, ResourceKind kind) {
+        tab.setUserData(node.getFullPath());
+        tab.getProperties().put("workspace", workspace);
+        tab.getProperties().put(ResourceKind.class, kind);
+    }
+
+    // 只复用同一会话中的同类型视图.
+    private static boolean selectOpenTab(TabPane codeTabPane, Workspace workspace, String fullPath, ResourceKind kind) {
         for (Tab tab : codeTabPane.getTabs()) {
-            if (fullPath.equals(tab.getUserData())) {
+            if (fullPath.equals(tab.getUserData()) && tab.getProperties().get("workspace") == workspace
+                    && tab.getProperties().get(ResourceKind.class) == kind) {
                 codeTabPane.getSelectionModel().select(tab);
                 return true;
             }

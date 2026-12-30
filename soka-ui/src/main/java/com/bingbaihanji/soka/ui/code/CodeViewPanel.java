@@ -186,6 +186,16 @@ public class CodeViewPanel extends VBox {
         return contextMenuHandler;
     }
 
+    // Java 和延迟创建的 Smali 编辑器复用资源悬浮和快捷键.
+    void installResources(jfx.incubator.scene.control.richtext.CodeArea area) {
+        var context = contextMenuContext;
+        if (context != null && contextMenuHandler != null
+                && com.bingbaihanji.soka.service.android.AndroidResourceService.available(context.workspace())) {
+            ResourceHover.install(area, context.workspace(),
+                    (token, usages) -> contextMenuHandler.showResources(area, context, token, usages));
+        }
+    }
+
     private void installContextMenuOnCurrentSource() {
         SourceContentPanel sourcePanel = deck.getSourcePanel();
         var area = sourcePanel == null ? null : sourcePanel.getCodeArea();
@@ -202,6 +212,7 @@ public class CodeViewPanel extends VBox {
             return;
         }
 
+        installResources(area);
         sourcePanel.setPositionNavigator((line, token, column) ->
                 contextMenuHandler.navigateFrom(area, contextMenuContext, line, token, column, false));
         CodeAreaContextMenu menu = new CodeAreaContextMenu(area, contextMenuContext, contextMenuHandler);

@@ -53,6 +53,10 @@ public interface CodeActionHandler {
         }
     }
 
+    /** 可选资源浏览入口, 原有处理器无需依赖资源插件. */
+    default void showResources(javafx.scene.Node source, CodeViewContext context, String token, boolean usages) {
+    }
+
     /** 打开指定类的指定行 */
     void openClass(String fullPath, int line);
 

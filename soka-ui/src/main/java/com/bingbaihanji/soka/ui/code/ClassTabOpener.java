@@ -64,6 +64,8 @@ public final class ClassTabOpener {
 
     /** 资源文件(Hex/图片/文本)标签页打开器 */
     private final ResourceTabOpener resourceTabOpener;
+    // 类编辑器和 XML 共用同一套资源导航.
+    private final ResourceNavigation resourceNavigation = new ResourceNavigation(this);
 
     /** 代码标签页 UI 构建工厂 */
     private final ClassTabViewFactory viewFactory;
@@ -103,7 +105,7 @@ public final class ClassTabOpener {
         this.config = config;
         this.editorTheme = editorTheme;
         this.statusBar = statusBar;
-        this.resourceTabOpener = new ResourceTabOpener(config, statusBar, this::showAlert,
+        this.resourceTabOpener = new ResourceTabOpener(config, statusBar, this::showAlert, resourceNavigation,
                 (node, workspace, pane) -> openClassTab(node, workspace, pane, config.decompiler().defaultEngine(),
                         config.decompiler().lineNumbersEnabled()));
         this.viewFactory = new ClassTabViewFactory(this);
@@ -659,7 +661,27 @@ public final class ClassTabOpener {
 
     /** 打开文本文件标签页(XML/JSON/YML/properties/.java 等) */
     public void openTextFileTab(FileTreeNode node, Workspace workspace, TabPane codeTabPane) {
+        if ("resources.arsc".equals(node.getFullPath())
+                && com.bingbaihanji.soka.service.android.AndroidResourceService.available(workspace)) {
+            resourceNavigation.show(codeTabPane, workspace, "", false);
+            return;
+        }
         resourceTabOpener.openTextFileTab(node, workspace, codeTabPane);
+    }
+
+    // 资源引用按解码后的显示行定位.
+    void openResourceAt(FileTreeNode node, Workspace workspace, TabPane pane, int line) {
+        resourceTabOpener.openTextFileAt(node, workspace, pane, line);
+    }
+
+    /** 从事件来源而非当前主窗口确定目标分屏. */
+    public void showResources(javafx.scene.Node source, Workspace workspace, String token, boolean usages) {
+        for (var node = source; node != null; node = node.getParent()) {
+            if (node instanceof TabPane pane) {
+                resourceNavigation.show(pane, workspace, token, usages);
+                return;
+            }
+        }
     }
 
     private Consumer<CodeMetadata.Reference> createNavigationHandler(Workspace workspace, TabPane codeTabPane,

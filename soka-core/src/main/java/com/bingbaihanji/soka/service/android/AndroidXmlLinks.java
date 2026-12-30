@@ -38,6 +38,8 @@ public final class AndroidXmlLinks {
         var result = new AndroidXmlLinks();
         boolean manifest = "AndroidManifest.xml".equals(path);
         if (workspace.kind() != WorkspaceKind.APK || text == null || !manifest
+                && !AndroidResourceService.hasFileType(workspace, path, "layout")
+                && !AndroidResourceService.hasFileType(workspace, path, "navigation")
                 && !path.matches("res/(layout|navigation)(-[^/]+)?/[^/]+\\.xml")) {
             return result;
         }

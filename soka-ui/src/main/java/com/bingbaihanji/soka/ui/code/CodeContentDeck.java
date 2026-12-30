@@ -206,6 +206,13 @@ public class CodeContentDeck extends VBox {
         }
         AbstractCodeContentPanel panel = panels[index];
         contentArea.getChildren().setAll(panel);
+        // Smali 可能在离开场景树后才完成加载, 重新挂载时补装交互.
+        if (android != null && panel instanceof SmaliContentPanel smali && smali.isLoaded()) {
+            var editor = CodeViewPanel.forEditor(this);
+            if (editor != null && smali.getCodeArea() != null) {
+                editor.installResources(smali.getCodeArea());
+            }
+        }
 
         // Code 面板由外部 setSourcePanel 填充,不在此触发异步加载
         if (index != TAB_CODE && !panel.isLoaded() && !panel.isError()) {

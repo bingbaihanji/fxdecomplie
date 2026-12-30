@@ -39,6 +39,13 @@ public final class ApkInfoView extends ScrollPane {
         setFitToWidth(true);
     }
 
+    /** 仅在当前 APK 的资源表可用时显示浏览入口. */
+    public void addResourceBrowser(Runnable open) {
+        var button = new javafx.scene.control.Button(I18nUtil.getString("apk.browser.title"));
+        button.setOnAction(event -> open.run());
+        ((VBox) getContent()).getChildren().add(1, button);
+    }
+
     private static Node title() {
         Label label = new Label(I18nUtil.getString("tab.apkInfo"));
         label.getStyleClass().add("section-title");

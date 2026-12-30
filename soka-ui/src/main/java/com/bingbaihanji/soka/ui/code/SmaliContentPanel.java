@@ -96,6 +96,10 @@ public class SmaliContentPanel extends AbstractCodeContentPanel {
             methods = listing.methods();
             area.setText(listing.text());
             installDexMenu(area);
+            var panel = CodeViewPanel.forEditor(this);
+            if (panel != null) {
+                panel.installResources(area);
+            }
         } else if (contentData instanceof Listing listing) {
             lines = listing.lines();
             area.setText(listing.text());

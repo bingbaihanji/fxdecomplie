@@ -641,6 +641,12 @@ public class MainWindow implements MainMenuBar.Actions, CodeActionHandler {
         navigationController.navigate(context, line, token, column, true);
     }
 
+    /** 保留具体编辑器的窗口和工作区. */
+    @Override
+    public void showResources(javafx.scene.Node source, CodeViewContext context, String token, boolean usages) {
+        classTabOpener.showResources(source, context.workspace(), token, usages);
+    }
+
     @Override
     public void openClass(String fullPath, int line) {
         navigationController.openClass(fullPath, line);

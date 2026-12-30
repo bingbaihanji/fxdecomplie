@@ -20,6 +20,7 @@
         <module>plugin-cfr</module>
         <module>plugin-procyon</module>
         <module>plugin-jd</module>
+        <module>plugin-android-resources</module>
         <module>plugin-jadx</module>
         <module>plugin-mcp</module>
     </modules>

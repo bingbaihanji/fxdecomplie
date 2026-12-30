@@ -1,7 +1,5 @@
 package com.bingbaihanji.soka.service.android;
 
-import com.bingbaihanji.soka.api.decompiler.ApkManifestDecoder;
-import com.bingbaihanji.soka.plugin.SokaPlugins;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.FileTreeModel;
 import com.bingbaihanji.soka.model.workspace.Workspace;
@@ -67,28 +65,10 @@ public final class ApkWorkspaceLoader {
             if (truncated) {
                 warnings.add("DEX 数量超过限额, 已跳过部分文件");
             }
-            String manifestXml = null;
+            var resources = AndroidResourceService.open(archive, warnings);
             ApkArchive.EntryInfo manifestEntry = archive.entry("AndroidManifest.xml");
-            if (manifestEntry != null) {
-                try {
-                    manifestXml = SokaPlugins.firstExtension(ApkManifestDecoder.class)
-                            .map(decoder -> {
-                                try {
-                                    return decoder.decode(apk);
-                                } catch (IOException ex) {
-                                    throw new RuntimeException(ex);
-                                }
-                            })
-                            .orElse(null);
-                    if (manifestXml == null) {
-                        warnings.add("AndroidManifest.xml 解码需要 jadx 插件");
-                    }
-                } catch (Exception e) {
-                    warnings.add("AndroidManifest.xml 解码失败: "
-                            + (e.getMessage() == null
-                            ? e.getClass().getSimpleName() : e.getMessage()));
-                }
-            }
+            String manifestXml = manifestEntry == null ? null
+                    : AndroidResourceService.manifest(apk, archive, resources, warnings);
             if (manifestXml != null && !manifestXml.isBlank()) {
                 byte[] decoded = manifestXml.getBytes(StandardCharsets.UTF_8);
                 treeEntries.add(new ClassDiscoverer.ClassEntry(
@@ -141,6 +121,7 @@ public final class ApkWorkspaceLoader {
             workspace.bindDexInfo(provider.dexInfos(), provider::conversionWarnings, provider::readSmali,
                     provider::inputFor, !truncated && provider.warnings().isEmpty());
             workspace.registerCloseable(archive);
+            AndroidResourceService.attach(workspace, resources);
             // 访问 JVM 视图或 class 引擎时才按 DEX 转换, 避免原生浏览与索引触发全包转换.
             return workspace;
         } catch (RuntimeException e) {
