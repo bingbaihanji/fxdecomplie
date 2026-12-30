@@ -160,7 +160,7 @@ public class CodeViewPanel extends VBox {
             String path = ctx.classInternalName();
             var node = ctx.node();
             deck.bindAndroidReaders(() -> DexDisassembly.listing(workspace, path),
-                    node == null ? null : node::resolveBytes);
+                    node == null ? null : node::resolveBytes, ctx);
         }
         contextMenuHandler = handler;
         installContextMenuOnCurrentSource();

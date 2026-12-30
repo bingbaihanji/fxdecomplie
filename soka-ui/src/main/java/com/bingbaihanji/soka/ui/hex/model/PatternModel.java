@@ -3,8 +3,8 @@ package com.bingbaihanji.soka.ui.hex.model;
 import javafx.scene.paint.Color;
 
 import java.util.ArrayList;
-import java.util.List;
 import java.util.Comparator;
+import java.util.List;
 
 /**
  * 模式模型,用于存储和管理十六进制视图中结构化区域(Region)的层级信息 
@@ -22,16 +22,16 @@ import java.util.Comparator;
  */
 public class PatternModel {
 
-    /** 按起始地址索引的区域映射(支持快速范围查询) */
-    private long[] prefixEnds = new long[0];
+    /** 指向可能重叠的前序区域, -1 表示没有重叠 */
+    private int[] enclosing = new int[0];
 
-    // 按起点排序后用前缀最大终点排除不相交的区域
+    // 按起点排序后用上一个更远的终点排除不相交的区域
     private final List<Region> allRegions = new ArrayList<>();
 
     /**
      * 添加一个区域到模型中 
      * <p>
-     * 区域会被同时添加到全局列表和按地址索引的映射中 
+     * 查询时按起始位置批量索引
      * 多个区域可共享同一起始地址 
      * </p>
      *
@@ -48,7 +48,7 @@ public class PatternModel {
      */
     public void clear() {
         allRegions.clear();
-        prefixEnds = new long[0];
+        enclosing = new int[0];
     }
 
     /**
@@ -64,7 +64,7 @@ public class PatternModel {
     public List<Region> getRegionsAt(long address) {
         List<Region> result = new ArrayList<>();
         // 获取起始地址小于等于 address 的所有区域条目(按起始地址降序遍历)
-        for (int i = lastStart(address); i >= 0 && prefixEnds[i] > address; i--) {
+        for (int i = lastStart(address); i >= 0; i = enclosing[i]) {
             Region region = allRegions.get(i);
             if (region.contains(address)) {
                 result.add(region);
@@ -86,7 +86,7 @@ public class PatternModel {
      */
     public Color getColorAt(long address) {
         Region best = null;
-        for (int i = lastStart(address); i >= 0 && prefixEnds[i] > address; i--) {
+        for (int i = lastStart(address); i >= 0; i = enclosing[i]) {
             Region region = allRegions.get(i);
             if (region.contains(address) && (best == null || region.size < best.size)) {
                 best = region;
@@ -97,14 +97,16 @@ public class PatternModel {
 
     // 批量添加完成后只建一次索引, 绘制时不分配临时列表
     private int lastStart(long address) {
-        if (prefixEnds.length != allRegions.size()) {
+        if (enclosing.length != allRegions.size()) {
             allRegions.sort(Comparator.comparingLong(Region::address));
-            prefixEnds = new long[allRegions.size()];
-            long end = 0;
-            for (int i = 0; i < prefixEnds.length; i++) {
-                Region region = allRegions.get(i);
-                end = Math.max(end, region.address + region.size);
-                prefixEnds[i] = end;
+            enclosing = new int[allRegions.size()];
+            for (int i = 0; i < enclosing.length; i++) {
+                int previous = i - 1;
+                // 不相交的兄弟节点无需逐个扫描. 同地址或部分交叠仍需保留外层说明.
+                while (previous >= 0 && allRegions.get(previous).end() <= allRegions.get(i).address) {
+                    previous = enclosing[previous];
+                }
+                enclosing[i] = previous;
             }
         }
         int low = 0;
@@ -138,7 +140,7 @@ public class PatternModel {
     }
 
     /**
-     * 获取所有已添加的区域(按添加顺序) 
+     * 获取所有已添加的区域(只读快照)
      *
      * @return 包含所有区域的列表
      */
@@ -169,7 +171,12 @@ public class PatternModel {
          * @return 若 {@code address <= addr < address + size} 则返回 {@code true}
          */
         public boolean contains(long addr) {
-            return addr >= address && addr < address + size;
+            return addr >= address && addr < end();
+        }
+
+        // 返回不包含的区间右端点
+        private long end() {
+            return address + size;
         }
     }
 }

@@ -4,6 +4,7 @@ import com.bingbaihanji.soka.ui.hex.analyzer.DataAnalyzer;
 import com.bingbaihanji.soka.ui.hex.analyzer.DataAnalyzers;
 import com.bingbaihanji.soka.ui.hex.highlight.BuiltinHighlighter;
 import com.bingbaihanji.soka.ui.hex.highlight.JavaBytecodeHighlighter;
+import com.bingbaihanji.soka.ui.hex.highlight.DexHighlighter;
 import com.bingbaihanji.soka.ui.hex.model.PatternModel;
 import javafx.scene.paint.Color;
 
@@ -68,6 +69,7 @@ public final class HexViewController {
     private HexViewController() {
         DataAnalyzers.registerDefaults(this);
         registerHighlighter(new JavaBytecodeHighlighter());
+        registerHighlighter(new DexHighlighter());
     }
 
     /**

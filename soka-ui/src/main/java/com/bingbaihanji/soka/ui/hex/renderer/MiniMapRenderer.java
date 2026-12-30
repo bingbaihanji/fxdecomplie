@@ -83,18 +83,10 @@ public class MiniMapRenderer {
         byte[] rowBuf = new byte[bytesPerRow];
 
         double rowsPerPixel = (double) totalRows / height;
-        int rowsPerSample = Math.max(1, (int) Math.ceil(rowsPerPixel));
-
-        // --- 绘制视口指示框 ---
-        int visibleRows = metrics.visibleRows(height);
-        double viewportTop = (double) scrollRow / totalRows * height;
-        double viewportHeight = (double) visibleRows / totalRows * height;
-        gc.setFill(Color.rgb(255, 255, 255, 0.15));
-        gc.fillRect(x, y + viewportTop, width, Math.max(2, viewportHeight));
 
         // --- 逐像素行绘制颜色条 ---
         for (int pixelRow = 0; pixelRow < (int) height; pixelRow++) {
-            long fileRow = (long) pixelRow * rowsPerSample;
+            long fileRow = (long) (pixelRow * rowsPerPixel);
             if (fileRow >= totalRows) {
                 break;
             }
@@ -108,6 +100,12 @@ public class MiniMapRenderer {
                 gc.fillRect(x, y + pixelRow, width, 1);
             }
         }
+        // 采样完成后绘制视口, 防止被不透明的颜色条覆盖
+        double visible = Math.min(totalRows, metrics.visibleRows(height));
+        double bar = Math.min(height, Math.max(2, visible * height / totalRows));
+        double top = Math.min(height - bar, scrollRow * height / totalRows);
+        gc.setFill(Color.rgb(255, 255, 255, 0.25));
+        gc.fillRect(x, y + top, width, bar);
     }
 
     /**

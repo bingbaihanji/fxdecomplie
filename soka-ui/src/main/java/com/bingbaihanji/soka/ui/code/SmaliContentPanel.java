@@ -110,12 +110,23 @@ public class SmaliContentPanel extends AbstractCodeContentPanel {
     // 原始方法签名直接来自反汇编事件, 混淆或 Java 反编译失败时仍可构图.
     private void installDexMenu(CodeArea area) {
         var cfg = new MenuItem(I18nUtil.getString("context.cfg"));
-        var menu = new ContextMenu(cfg);
+        var hex = new MenuItem(I18nUtil.getString("hex.showDex"));
+        var menu = new ContextMenu(cfg, hex);
         area.setContextMenu(menu);
         area.setOnContextMenuRequested(event -> {
             TextPos pos = event.isKeyboardTrigger() ? area.getCaretPosition()
                     : area.getTextPosition(event.getScreenX(), event.getScreenY());
-            cfg.setDisable(pos == null || methodAt(pos.index()) == null);
+            var method = pos == null ? null : methodAt(pos.index());
+            cfg.setDisable(method == null);
+            String key = method == null ? "" : method.name() + method.descriptor();
+            int index = method == null ? -1 : instructionAt(key, pos.index());
+            hex.setDisable(index < 0);
+            hex.setOnAction(_ -> {
+                var panel = CodeViewPanel.forEditor(area);
+                if (panel != null && index >= 0) {
+                    panel.getDeck().showDexHex(key, index, index + 1);
+                }
+            });
             cfg.setOnAction(_ -> {
                 var panel = CodeViewPanel.forEditor(area);
                 if (panel != null && panel.getContextMenuHandler() != null) {

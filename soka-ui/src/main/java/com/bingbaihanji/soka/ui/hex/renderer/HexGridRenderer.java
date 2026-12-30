@@ -26,7 +26,7 @@ import javafx.scene.text.TextAlignment;
  */
 public class HexGridRenderer {
 
-    // ---------- 颜色常量 ----------
+    // 画布使用编辑器配色
     private final GraphicsContext gc;          // 图形上下文
 
     private HexViewMetrics metrics;            // 度量信息(字体,间距,列宽等)
@@ -228,7 +228,9 @@ public class HexGridRenderer {
         double textY = y + (metrics.getHeaderHeight() + metrics.getTextHeight()) / 2.0 - 2.0;
 
         // "Address" 标签
+        gc.setFont(Font.font(font.getSize()));
         gc.fillText(com.bingbaihanji.soka.util.i18n.I18nUtil.getString("hex.details.offset"), 0, textY);
+        gc.setFont(font);
 
         // 列编号(00, 01, ...)
         for (int col = 0; col < bytesPerRow; col++) {

@@ -90,7 +90,7 @@ public final class CfgSourceMap {
     }
 
     // 仅允许编辑器追加的注释和换行差异. 不按相同行数猜测不同版本的源码.
-    private static int[] align(String generated, String source) {
+    public static int[] align(String generated, String source) {
         var actual = source.lines().toList();
         var expected = generated.lines().toList();
         int[] result = new int[expected.size()];

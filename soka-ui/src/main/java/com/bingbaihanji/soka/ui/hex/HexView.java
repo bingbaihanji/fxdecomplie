@@ -60,7 +60,7 @@ public class HexView extends Region {
 
     private final SearchModel search;
 
-    private final PatternModel patternModel;
+    private PatternModel patternModel;
 
     private final Pane canvasPane = new Pane() {
 
@@ -195,6 +195,13 @@ public class HexView extends Region {
      * @param provider 新的数据提供者
      */
     public void setProvider(HexDataProvider provider) {
+        var patterns = new PatternModel();
+        HexViewController.getInstance().applyHighlights(provider, patterns);
+        setProvider(provider, patterns);
+    }
+
+    /** 安装后台已解析的同一份字节和结构索引 */
+    public void setProvider(HexDataProvider provider, PatternModel patterns) {
         clearHover();
         dragging = false;
         search.clear();
@@ -204,8 +211,7 @@ public class HexView extends Region {
         this.totalRows = computeTotalRows();
         this.scrollRow = 0;
         updateScrollbar();
-        // 自动应用内建高亮
-        HexViewController.getInstance().applyHighlights(provider, patternModel);
+        this.patternModel = patterns;
         markDirty();
     }
 
@@ -282,7 +288,7 @@ public class HexView extends Region {
         }
         byte[] data = new byte[size];
         int n = provider.read(addr, data, 0, size);
-        if (n <= 0) {
+        if (n != size) {
             return;
         }
         String text = formatter.format(data, addr);
@@ -597,7 +603,19 @@ public class HexView extends Region {
                 }
             }
         };
-        renderTimer.start();
+        // 关闭资源标签或暂时切到其他视图时不让全局脉冲持有整份字节
+        sceneProperty().addListener((_, _, scene) -> {
+            if (renderTimer == null) {
+                return;
+            }
+            if (scene == null) {
+                clearHover();
+                renderTimer.stop();
+            } else {
+                markDirty();
+                renderTimer.start();
+            }
+        });
     }
 
     // ===================== 度量 =====================
@@ -746,6 +764,15 @@ public class HexView extends Region {
         }
 
         updateScrollbar();
+    }
+
+    /** 仅对真实画布上的点击反查地址, 不接受工具栏或搜索框事件 */
+    public long addressAt(javafx.scene.Node target, double sceneX, double sceneY) {
+        if (target != canvas) {
+            return -1;
+        }
+        var point = canvas.sceneToLocal(sceneX, sceneY);
+        return hitAddress(point.getX(), point.getY());
     }
 
     // 悬停, 点击与拖选共用可见网格的坐标规则

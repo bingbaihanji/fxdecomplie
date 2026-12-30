@@ -26,6 +26,7 @@ public final class HexTooltipRenderer {
     private static final double GAP_X = 16;
     private static final double GAP_Y = 24;
     private static final Font FONT = HexFonts.firaCodeLight(12);
+    private static final Font LABEL = Font.font(12);
     private static final Color ACCENT = Color.web("#77cfff");
     private static final Color TEXT = Color.web("#e1e6eb");
     private static final Color REGION = Color.web("#ffcf80");
@@ -47,7 +48,8 @@ public final class HexTooltipRenderer {
         if (n <= 0) {
             return 0;
         }
-        List<Row> rows = rows(address, patterns, bytes, n);
+        Row header = new Row(I18nUtil.getString("hex.hover.order"), ACCENT);
+        List<Row> rows = rows(address, patterns, bytes, n, header);
         double gap = Math.max(GAP_Y, metrics.getRowHeight());
         double below = height - mouseY - gap - PAD;
         double above = mouseY - gap - PAD;
@@ -61,6 +63,7 @@ public final class HexTooltipRenderer {
         measure.setFont(FONT);
         double boxWidth = 0;
         for (int i = 0; i < count; i++) {
+            measure.setFont(rows.get(i).font());
             measure.setText(rows.get(i).text());
             boxWidth = Math.max(boxWidth, measure.getLayoutBounds().getWidth() + 2 * PAD);
         }
@@ -83,9 +86,24 @@ public final class HexTooltipRenderer {
         gc.setTextAlign(TextAlignment.LEFT);
         for (int i = 0; i < count; i++) {
             Row row = rows.get(i);
+            gc.setFont(row.font());
+            measure.setFont(row.font());
             Color ink = row.color() == REGION ? Color.web("#794507") : Color.web("#105889");
             gc.setFill(row.color() == TEXT ? config.foreground() : light ? ink : row.color());
-            gc.fillText(fit(measure, row.text(), boxWidth - 2 * PAD), x + PAD, y + PAD + i * LINE);
+            if (row == header) {
+                String[] columns = row.text().split(" +");
+                measure.setFont(FONT);
+                measure.setText("0");
+                double cell = measure.getLayoutBounds().getWidth();
+                for (int k = 0; k < columns.length && k < 3; k++) {
+                    double offset = k == 0 ? 0 : (k == 1 ? 12 : 26) * cell;
+                    if (offset + 32 <= boxWidth - PAD * 2) {
+                        gc.fillText(columns[k], x + PAD + offset, y + PAD + i * LINE);
+                    }
+                }
+            } else {
+                gc.fillText(fit(measure, row.text(), boxWidth - 2 * PAD), x + PAD, y + PAD + i * LINE);
+            }
         }
         gc.restore();
         return boxHeight;
@@ -112,7 +130,7 @@ public final class HexTooltipRenderer {
     }
 
     // 只解释已读到的完整整数, 不用零补齐文件尾部
-    private static List<Row> rows(long address, PatternModel patterns, byte[] bytes, int n) {
+    private static List<Row> rows(long address, PatternModel patterns, byte[] bytes, int n, Row header) {
         List<Row> rows = new ArrayList<>();
         int raw = Byte.toUnsignedInt(bytes[0]);
         String bits = Integer.toBinaryString(raw | 256).substring(1);
@@ -134,7 +152,7 @@ public final class HexTooltipRenderer {
             }
         }
         if (n >= 2) {
-            rows.add(new Row(I18nUtil.getString("hex.hover.order"), ACCENT));
+            rows.add(header);
             var le = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
             var be = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
             rows.add(pair("Int16", le.getShort(0), be.getShort(0)));
@@ -155,5 +173,9 @@ public final class HexTooltipRenderer {
 
     /** 单行提示及前景色 */
     private record Row(String text, Color color) {
+        // 内嵌 Fira Code 没有中文字形, 非 ASCII 行使用可回退的系统字体
+        private Font font() {
+            return text.chars().anyMatch(c -> c > 255) ? LABEL : FONT;
+        }
     }
 }

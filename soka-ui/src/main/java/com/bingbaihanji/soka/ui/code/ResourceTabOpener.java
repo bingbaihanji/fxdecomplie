@@ -157,6 +157,7 @@ final class ResourceTabOpener {
             hexView.setProvider(
                     new com.bingbaihanji.soka.ui.hex.ByteArrayProvider(bytes));
             Tab tab = new Tab(node.getName() + " [Hex]", hexView);
+            tab.setOnClosed(_ -> hexView.dispose());
             tab.setUserData(node.getFullPath());
             codeTabPane.getTabs().add(tab);
             codeTabPane.getSelectionModel().select(tab);

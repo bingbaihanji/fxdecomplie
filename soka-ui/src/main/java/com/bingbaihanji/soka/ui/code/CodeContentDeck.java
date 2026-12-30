@@ -65,6 +65,7 @@ public class CodeContentDeck extends VBox {
     private Callable<DexDisassembly.Listing> smaliReader;
     // 原生 DEX 打开时不等待转换, 仅访问 JVM 视图才读取 class.
     private Callable<byte[]> classReader;
+    private CodeViewContext android;
 
     /** 防止 setSelected→action→selectTab 死循环 */
     private boolean suppressAction;
@@ -137,10 +138,18 @@ public class CodeContentDeck extends VBox {
     }
 
     // Android 指令来自原始 DEX, 普通 class 则继续展示 JVM 助记符.
-    void bindAndroidReaders(Callable<DexDisassembly.Listing> reader, Callable<byte[]> bytecode) {
+    void bindAndroidReaders(Callable<DexDisassembly.Listing> reader, Callable<byte[]> bytecode, CodeViewContext context) {
+        if (android != context && panels[TAB_HEX] != null) {
+            panels[TAB_HEX].dispose();
+            panels[TAB_HEX] = null;
+        }
+        android = context;
         smaliReader = reader;
         classReader = bytecode;
         buttons[TAB_SMALI].setText(I18nUtil.getString("tab.smali"));
+        if (activeIndex.get() == TAB_HEX && panels[TAB_HEX] == null) {
+            selectTab(TAB_HEX);
+        }
     }
 
     /** 构建底部标签栏 */
@@ -216,7 +225,8 @@ public class CodeContentDeck extends VBox {
             case TAB_SMALI -> new SmaliContentPanel(classBytes, smaliReader);
             case TAB_BYTECODE -> new BytecodeContentPanel(classBytes, classReader);
             case TAB_SIMPLE -> new SimpleContentPanel(sourceCode);
-            case TAB_HEX -> new HexContentPanel(classBytes, theme, classReader);
+            case TAB_HEX -> android == null ? new HexContentPanel(classBytes, theme, classReader)
+                    : new DexHexPanel(android, theme, classReader, classBytes);
             default -> throw new IllegalArgumentException("未知面板索引: " + index);
         };
         panel.setFontSettings(fontFamily, fontSize, lineNumbersEnabled);
@@ -383,6 +393,38 @@ public class CodeContentDeck extends VBox {
         }
     }
 
+    /** 从 Smali 或 CFG 按完整签名和指令序号跳转到原始文件 */
+    public void showDexHex(String method, int start, int end) {
+        openDexHex(hex -> hex.select(method, start, end));
+    }
+
+    // 仅对当前版本的 Java 源码计算精确地址
+    void showJavaHex(int row, long revision) {
+        openDexHex(hex -> hex.fromJava(row, revision));
+    }
+
+    // 异步创建完成后只执行本次面板激活请求
+    private void openDexHex(java.util.function.Consumer<DexHexPanel> action) {
+        if (android == null) {
+            return;
+        }
+        selectTab(TAB_HEX);
+        if (!(panels[TAB_HEX] instanceof DexHexPanel hex)) {
+            return;
+        }
+        int request = cancelGeneration();
+        if (hex.isLoaded()) {
+            action.accept(hex);
+        } else {
+            hex.setOnContentCreated(() -> {
+                hex.setOnContentCreated(null);
+                if (request == cancelGeneration() && getActivePanel() == hex) {
+                    action.accept(hex);
+                }
+            });
+        }
+    }
+
     /** 程序化选中指定标签 */
     public void setSelected(int index) {
         selectTab(index);
@@ -393,6 +435,8 @@ public class CodeContentDeck extends VBox {
         this.theme = newTheme;
         if (panels[TAB_HEX] instanceof HexContentPanel hex) {
             hex.reapplyTheme(newTheme);
+        } else if (panels[TAB_HEX] instanceof DexHexPanel dex) {
+            dex.reapplyTheme(newTheme);
         }
     }
 
@@ -400,6 +444,7 @@ public class CodeContentDeck extends VBox {
     public void dispose() {
         smaliReader = null;
         classReader = null;
+        android = null;
         cancelGen.incrementAndGet();
         for (AbstractCodeContentPanel panel : panels) {
             if (panel != null) {

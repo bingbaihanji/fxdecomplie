@@ -4,6 +4,7 @@ import com.bingbaihanji.soka.decompiler.BdecDecompiler.MethodPreview;
 import com.bingbaihanji.soka.ui.code.CodeContentDeck;
 import com.bingbaihanji.soka.ui.code.CodeViewContext;
 import com.bingbaihanji.soka.ui.code.CodeViewPanel;
+import com.bingbaihanji.soka.ui.code.DexHexPanel;
 import com.bingbaihanji.soka.ui.code.SmaliContentPanel;
 import com.bingbaihanji.soka.ui.graph.CfgAnalyzer.Range;
 import com.bingbaihanji.soka.util.i18n.I18nUtil;
@@ -37,6 +38,7 @@ public final class DexCfgNavigation {
     private final BiConsumer<CodeViewPanel, Consumer<CodeViewPanel>> nested;
     private final RadioButton javaButton = new RadioButton("Java");
     private final RadioButton smaliButton = new RadioButton(I18nUtil.getString("tab.smali"));
+    private final RadioButton hexButton = new RadioButton("HEX");
     private final Label status = new Label();
     private final EventHandler<MouseEvent> editorClick = this::onEditorClick;
     private WeakReference<CodeViewPanel> nestedPanel = new WeakReference<>(null);
@@ -65,13 +67,16 @@ public final class DexCfgNavigation {
         var group = new ToggleGroup();
         javaButton.setId("cfg-java");
         smaliButton.setId("cfg-smali");
+        hexButton.setId("cfg-hex");
         status.setId("cfg-location");
         javaButton.setToggleGroup(group);
         smaliButton.setToggleGroup(group);
+        hexButton.setToggleGroup(group);
+        hexButton.setOnAction(_ -> jumpSelected());
         group.selectToggle(fromSmali ? smaliButton : javaButton);
         javaButton.setOnAction(_ -> jumpSelected());
         smaliButton.setOnAction(_ -> jumpSelected());
-        var controls = new HBox(10, new Label(I18nUtil.getString("cfg.jump")), javaButton, smaliButton, status);
+        var controls = new HBox(10, new Label(I18nUtil.getString("cfg.jump")), javaButton, smaliButton, hexButton, status);
         controls.setAlignment(Pos.CENTER_LEFT);
         dialog.installNavigation(controls);
         var panel = origin.get();
@@ -147,6 +152,14 @@ public final class DexCfgNavigation {
             return;
         }
         for (Node node = target; node != panel && node != null; node = node.getParent()) {
+            if (node instanceof DexHexPanel hex
+                    && (nested == null ? panel == origin.get() : panel == nestedPanel.get())) {
+                int index = hex.instructionAt(method, target, event.getSceneX(), event.getSceneY());
+                if (index >= 0) {
+                    reveal(links.atInstruction(index), -1);
+                }
+                return;
+            }
             if (node instanceof CodeArea area) {
                 var pos = area.getTextPosition(event.getScreenX(), event.getScreenY());
                 if (pos == null) {
@@ -241,7 +254,7 @@ public final class DexCfgNavigation {
             area.requestFocus();
         } else if (nested == null) {
             selectTab(panel);
-            panel.getDeck().showInstructions(method, range.start(), range.end());
+            showRaw(panel, range);
         } else {
             nested.accept(panel, target -> {
                 if (sequence != request || invalid(origin.get())) {
@@ -252,8 +265,17 @@ public final class DexCfgNavigation {
                     nestedPanel = new WeakReference<>(target);
                     target.addEventFilter(MouseEvent.MOUSE_CLICKED, editorClick);
                 }
-                target.getDeck().showInstructions(method, range.start(), range.end());
+                showRaw(target, range);
             });
+        }
+    }
+
+    // 使用原始指令序号, 不将块编号或调试行号当作字节偏移
+    private void showRaw(CodeViewPanel panel, Range range) {
+        if (hexButton.isSelected()) {
+            panel.getDeck().showDexHex(method, range.start(), range.end());
+        } else {
+            panel.getDeck().showInstructions(method, range.start(), range.end());
         }
     }
 }

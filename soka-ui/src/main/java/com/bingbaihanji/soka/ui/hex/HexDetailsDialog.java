@@ -101,7 +101,7 @@ public final class HexDetailsDialog {
 
         // 详细文本区域
         TextArea detailArea = new TextArea(data.text());
-        detailArea.setFont(com.bingbaihanji.soka.ui.hex.util.HexFonts.firaCodeLight(13));
+        detailArea.setFont(javafx.scene.text.Font.font("Monospaced", 13));
         detailArea.setEditable(false);
         detailArea.setWrapText(false);
         detailArea.setPrefColumnCount(82);

@@ -93,6 +93,17 @@ public class CodeAreaContextMenu extends ContextMenu {
                 deleteCommentItem
         );
 
+        if (context != null && context.workspace() != null && context.workspace().kind().isAndroid()) {
+            var hex = new MenuItem(I18nUtil.getString("hex.showDex"));
+            hex.setOnAction(_ -> {
+                var panel = CodeViewPanel.forEditor(codeArea);
+                TextPos pos = actionPosition != null ? actionPosition : codeArea.getCaretPosition();
+                if (panel != null && pos != null) {
+                    panel.getDeck().showJavaHex(pos.index(), panel.sourceRevision());
+                }
+            });
+            getItems().add(getItems().indexOf(controlFlowGraphItem) + 1, hex);
+        }
         setOnShowing(e -> refreshState());
     }
 
