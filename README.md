@@ -4,7 +4,7 @@
 
 **bdec 是唯一内置引擎，也是首次启动的默认引擎。** 打开 APK 或 DEX 后，bdec 优先直接从 DEX 还原整类 Java 源码。只有候选通过独立指令校验和内存复编才采用；未通过时，普通请求回退到 dex2jar 转换后的 JVM 字节码。打开 APK 不会自动切换到 JADX。
 
-[快速开始](#快速开始) · [APK 反编译流程](#apk-反编译流程) · [源码导航](#源码导航) · [MCP 服务插件](#mcp-服务插件) · [项目结构](#项目结构) · [配置与数据](#配置与数据)
+[快速开始](#快速开始) · [APK 反编译流程](#apk-反编译流程) · [Android 资源浏览器](#android-资源浏览器) · [源码导航](#源码导航) · [MCP 服务插件](#mcp-服务插件) · [项目结构](#项目结构) · [配置与数据](#配置与数据)
 
 ## 快速开始
 
@@ -30,6 +30,7 @@ bin/
     ├── soka-plugin-procyon.jar
     ├── soka-plugin-jd.jar
     ├── soka-plugin-jadx.jar    # 另提供二进制清单与资源 XML 解码
+    ├── soka-plugin-android-resources.jar  # 资源表、交叉引用与导出
     └── soka-plugin-mcp.jar     # MCP 服务与设置页
 ```
 
@@ -52,7 +53,7 @@ bin/
 
 1. [ApkWorkspaceLoader](soka-core/src/main/java/com/bingbaihanji/soka/service/android/ApkWorkspaceLoader.java) 枚举 APK 根目录中的 `classes.dex`、`classes2.dex` 等文件，按编号排序。独立 `.dex` 使用 [DexWorkspaceLoader](soka-core/src/main/java/com/bingbaihanji/soka/service/android/DexWorkspaceLoader.java)，不需要 APK 清单。
 2. [DexClassProvider](soka-core/src/main/java/com/bingbaihanji/soka/service/android/DexClassProvider.java) 读取各份 DEX 的类和成员声明，记录类所在的 DEX。同名类保留先遇到的定义，并记录重复项。树中的 `com/example/Foo.class` 是工作区路径，不代表 APK 中已有该 class 文件。
-3. Soka 建立类树、资源树和 APK 摘要，尝试解码清单。此时**不批量生成 Java 源码，也不把整个 APK 转成 class**。可单独浏览 `res/`、`assets/`、`lib/`、`META-INF/` 和原始 DEX 条目。
+3. Soka 建立类树、资源树和 APK 摘要。安装资源插件后，打开 APK 时解析一次 `resources.arsc`，用同一份表解码清单；引用索引等到首次查找用法时才建立。此时**不批量生成 Java 源码，也不把整个 APK 转成 class**。可单独浏览 `res/`、`assets/`、`lib/`、`META-INF/` 和原始 DEX 条目。
 
 若包树中缺少预期的类，先检查 APK 信息页中的 DEX 列表和警告。当前加载器最多收集 64 份 DEX，单份大小上限为 256 MiB；超出单份上限或解析失败的 DEX 会被跳过。
 
@@ -136,9 +137,18 @@ java "-Dbdec.android.sdk=D:\Android\Sdk" "-Dbdec.dex.libraries=D:\libs\api.jar;D
 
 ### 清单、资源与类信息
 
-- `ApkManifestDecoder` 由可选 JADX 插件提供。缺少解码器或解码失败时可查看原始二进制。支持解码清单和部分 `res/` XML，不等于完整解析 `resources.arsc` 或支持全部资源引用跳转。
+- 清单与资源 XML 优先使用 Android 资源插件解码。未安装或解码失败时，尝试可选 JADX 插件的 `ApkManifestDecoder`；仍无法解码时保留原始二进制视图。这不改变 Java 源码的引擎选择。
 - APK 信息页可打开 Application、主 Activity 和组件。解码后的清单、布局和导航图中，可用 `Ctrl+点击` 或 `Ctrl+B` 跳转到组件、Fragment 和自定义 View；`activity-alias` 跳到 `targetActivity`。
 - 源码导航可直接使用 DEX 的类、方法、字段签名解析声明。供 javac 分析的声明头不是可导出的 class。ASM 指令分析、桥接委托和 class Hex 等仍需要 JVM 字节码。
+
+## Android 资源浏览器
+
+将 `soka-plugin-android-resources.jar` 放入插件目录后重启，打开 APK。点击 APK 信息页的「Android 资源浏览器」或双击树中的 `resources.arsc`。该插件不依赖 JADX，也不要求先将 DEX 转成 class。独立 `.dex` 没有 APK 资源表。
+
+- **查找与预览**：按 `Ctrl+F` 搜索名称、ID、配置或内容。可粘贴 `R.string.app_name`、`@string/app_name`、`Lcom/example/R$string;->app_name:I`、十进制或十六进制 ID。遇到重名时使用 `包名:类型/名称` 或编号。右侧按配置对照多语言字符串，预览可解码的位图和颜色，查看样式的父子关系、继承属性和来源。
+- **编辑器跳转**：在 Java、Smali 或 XML 中悬停查看资源卡片，`Ctrl+单击` 打开资源；只有一个文件配置的布局直接打开 XML。`Alt+F7` 查询光标处资源的用法。双击用法可跳到资源定义、解码后的 XML 或唯一可验证的 Java 源码行；没有可靠源码映射时定位到 Smali，也可直接点击「Smali」。
+- **用法可信度**：Java 和 Smali 共用原始 DEX 指令记录。资源字段、部分已核实的平台调用参数和类型化 XML 引用与单纯数值匹配分开展示。常量、数组、分支中的同值整数可能不是资源，标为「候选」。运行时拼接名称、动态 ID、缺失的外部包和依赖主题环境的属性不保证能解析；不模拟 Android 的完整设备配置匹配或复杂 Drawable 渲染。
+- **导出 ZIP**：可导出选中资源、筛选结果、全部资源，或当前资源及已加载的用法。`ids.json` 列出配置与实际文件路径，`raw/` 保存原件，`decoded/` 保存 XML 文本，`strings/`、`strings.csv` 用于语言对照，`usages.json` 保存所选用法。忽略大小写会发生冲突的路径自动改名，以索引为准。导出结果不是可直接构建的 Android 工程。
 
 ## 技术栈
 
@@ -154,6 +164,7 @@ java "-Dbdec.android.sdk=D:\Android\Sdk" "-Dbdec.dex.libraries=D:\libs\api.jar;D
 | 类扫描（vendored） | ClassGraph 4.8.184（`com.bingbaihanji.classgraph`） |
 | 缓存 | 自定义 L2/L3 缓存 |
 | JSON | Jackson 2.22.4 |
+| Android 资源插件 | ARSCLib 1.4.0（Apache-2.0，随插件分发） |
 | MCP 插件 | MCP Java SDK 2.2.0 + Jetty 12.1.15 EE11（`soka-plugin-mcp`） |
 | 日志 | SLF4J 2.0.17 + Logback 1.5.18 |
 | 原生窗口 | JNA 5.17.0（Windows DWM 边框/圆角/标题栏，位于 `soka-ui`） |
@@ -168,7 +179,7 @@ java "-Dbdec.android.sdk=D:\Android\Sdk" "-Dbdec.dex.libraries=D:\libs\api.jar;D
 | [soka-api](soka-api/) | [反编译契约](soka-api/src/main/java/com/bingbaihanji/soka/api/decompiler/)及上下文、参数、引擎元数据和可选 Android 能力，不依赖 JavaFX |
 | [soka-core](soka-core/) | 宿主业务与内置 bdec、ClassGraph。`ApplicationServices` 装配服务；`service/` 负责工作区、Android、反编译、索引、搜索、导航、引用和导出 |
 | [soka-ui](soka-ui/) | JavaFX 启动器 `SokaLauncher`、`SokaApplication`、`MainWindow`、代码编辑器、图形与设置页扩展点 `SettingsExtension`，以及 Windows 窗口适配 |
-| [plugin-soka](plugin-soka/) | 聚合五个外部反编译引擎和 MCP 服务。每个子模块单独打包，第三方依赖随对应插件分发 |
+| [plugin-soka](plugin-soka/) | 聚合五个外部反编译引擎、Android 资源插件和 MCP 服务。每个子模块单独打包，第三方依赖随对应插件分发 |
 
 宿主的主要依赖方向是 `soka-ui → soka-core → soka-api → soka-plugin`。核心业务不依赖 JavaFX 或具体插件实现。插件按需以 `provided` 引用宿主模块，宿主 API 和 JavaFX 由父类加载器提供；插件私有依赖由 Shade 打入各自的 JAR，通过 `plugin.json` 的 `packagePrefixes` 声明隔离范围。
 
@@ -203,12 +214,15 @@ JavaFX 线程负责界面更新。文件发现、索引、搜索和缓存写入�
 
 **服务默认关闭，导出写文件需单独允许。** 启用后默认使用 Streamable HTTP（`http://127.0.0.1:8765/mcp`）。旧版 HTTP+SSE 需另外启用，端点为 `/sse` 和 `/message`。服务不使用 Token 鉴权，建议保持本机监听，不要直接暴露给不可信网络。
 
-当前插件注册 29 个工具。先用 `get_server_info` 确认可用引擎，再选择工作区；读取源码前可先查询声明，避免不必要的反编译。
+当前插件注册 42 个工具。先用 `get_server_info` 确认可用引擎，再选择工作区；读取源码前可先查询声明，避免不必要的反编译。
 
 | 场景 | 工具 |
 |---|---|
 | 服务与工作区 | `get_server_info`、`list_workspaces`、`open_workspace`、`select_workspace`、`get_workspace_summary`、`set_engine` |
 | 浏览与资源 | `list_packages`、`list_classes`、`list_resources`、`get_resource`、`get_android_info`、`open_class_view` |
+| Android 清单与组件 | `get_android_manifest`、`list_android_components` |
+| Android 资源表 | `resolve_android_resource`、`search_android_resources`、`get_android_strings`、`get_android_resource`、`find_android_resource_usages`、`get_android_style` |
+| 索引与局部源码 | `get_class_summary`、`list_members`、`get_code_slice`、`get_method_context`、`search_code_snippets` |
 | 类与源码 | `get_class_info`、`get_class_source`、`get_class_bytecode`、`get_rename_mapping` |
 | 符号与调用关系 | `search_symbols`、`resolve_symbol`、`find_usages`、`find_implementations`、`get_inheritance`、`get_method_calls` |
 | 启动长任务 | `start_full_text_search`、`start_engine_comparison`、`start_deobfuscation_scan`、`start_export` |
@@ -217,8 +231,19 @@ JavaFX 线程负责界面更新。文件发现、索引、搜索和缓存写入�
 **Android 请求参数**
 
 - `get_class_info` 默认使用 `format: "class"`。指定 `format: "dex"` 可直接查询原始类与成员的访问标志和描述符，不包含注解或依赖分析。
-- `get_class_bytecode` 指定 `format: "smali"` 可直接读取原始指令，无需转换成功。`method` 过滤仅支持 `format: "asm"`。
+- `get_class_bytecode` 指定 `format: "smali"` 可直接读取原始指令，无需转换成功。`format: "asm"` 和 `format: "smali"` 均可用 `method` 指定方法；重载时请传方法名和完整描述符。
 - `get_resource` 可传 `decodeXml: true` 请求解码资源 XML。`get_android_info` 返回组件名 `name`、声明名 `declaredName` 和可用时的 `classPath`。`conversionWarnings` 只反映已触发的转换，空列表不代表全部类都能转换。
+
+- `get_android_manifest` 可按 `section` 读取 `sdk`、`permissions`、`components`、`intent-filters` 等部分。`list_android_components` 支持按类型、名称、`enabled` 和 `exported` 筛选。清单工具依赖可用的清单信息，不强制安装资源插件。
+- 六个资源表工具与界面共享同一份 APK 索引。缺少资源表时返回 `ANDROID_RESOURCES_UNAVAILABLE`。`resource` 可用编号或资源表达式。如 `resolve_android_resource` 传 `{"resource":"R.string.app_name","locales":["default","zh-CN","en-US"]}`，可查看实际命中的语言与别名链。`get_android_style` 从子到父列出定义，包括被覆盖的属性。资源查询用 `offset` 和 `limit` 分页，默认 20 项，最多 50 项。
+- `find_android_resource_usages` 的 `instruction` 是方法内从 0 开始的指令序号，XML `line` 从 1 开始。`candidate: true` 只表示编号相同，不能直接当作已确认引用。
+
+**减少模型上下文占用**
+
+1. 先用 `get_class_summary` 和 `list_members` 读取索引，不反编译整类。可传 `kind: "method"`、`filter`、`namesOnly: true` 缩小候选范围。
+2. 已知方法时用 `get_method_context`，例如 `{"class":"com.example.Player","method":"play(I)V"}`。原生 DEX 默认不附加 JVM 出站调用，避免为此触发转换。只知道关键词时用 `search_code_snippets` 在单类中搜索并合并重叠窗口。
+3. 已知行号时用 `get_code_slice`，例如 `{"class":"com.example.Player","line":120,"before":3,"after":8}`。三个源码工具的 `maxChars` 默认 8000、最高 24000。切片限制返回内容，首次读取仍可能需要反编译目标类。
+4. `get_method_calls` 传 `compact: true` 只返回去重后的目标签名。`find_usages` 传 `contextLines: 1` 至 `5` 自动启用源码映射；相同窗口用 `contextRef` 引用当前页 `items` 的零基下标。
 
 **分页与定位**
 
@@ -256,7 +281,7 @@ JavaFX 线程负责界面更新。文件发现、索引、搜索和缓存写入�
 │   └── renames/          # 重命名映射
 ├── themes/               # 外部主题 JSON
 └── plugins/
-    ├── soka-plugin-*.jar # 反编译引擎 / MCP 插件
+    ├── soka-plugin-*.jar # 反编译引擎 / Android 资源 / MCP 插件
     └── com.bingbaihanji.soka.plugin.mcp/config.json   # MCP 插件独立配置
 ```
 

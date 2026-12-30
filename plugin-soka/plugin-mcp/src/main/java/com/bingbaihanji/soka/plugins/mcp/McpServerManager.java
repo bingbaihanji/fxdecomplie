@@ -5,7 +5,9 @@ import com.bingbaihanji.soka.plugins.mcp.config.McpPluginConfig;
 import com.bingbaihanji.soka.service.decompile.ClassSourceService;
 
 import com.bingbaihanji.soka.plugins.mcp.tool.AnalysisTools;
+import com.bingbaihanji.soka.plugins.mcp.tool.AndroidResourceTools;
 import com.bingbaihanji.soka.plugins.mcp.tool.AndroidTools;
+import com.bingbaihanji.soka.plugins.mcp.tool.CodeSliceTools;
 import com.bingbaihanji.soka.plugins.mcp.tool.ClassTools;
 import com.bingbaihanji.soka.plugins.mcp.tool.ComparisonTools;
 import com.bingbaihanji.soka.plugins.mcp.tool.DeobfuscationTools;
@@ -93,7 +95,10 @@ public final class McpServerManager {
         return "Soka exposes Java bytecode analysis tools. "
                 + "Start with list_workspaces or open_workspace. "
                 + "Use get_server_info for capabilities. "
-                + "Prefer metadata before full source; source tools are paginated. "
+                + "Prefer get_class_summary and list_members before get_method_context or get_code_slice. "
+                + "Use search_code_snippets within a class. Source tools are paginated. "
+                + "For APKs use get_android_manifest and resolve_android_resource; "
+                + "candidate resource usages are numeric matches only. "
                 + "Use open_class_view to show a source tab with a chosen engine or a hex tab. "
                 + "Long export/comparison/search tasks return a job id.";
     }
@@ -249,7 +254,8 @@ public final class McpServerManager {
     private List<McpServerFeatures.SyncToolSpecification> toolSpecifications() {
         McpToolRegistry registry = new McpToolRegistry(
                 concatenate(WorkspaceTools.definitions(), AndroidTools.definitions(),
-                        ClassTools.definitions(), AnalysisTools.definitions(),
+                        AndroidResourceTools.definitions(), ClassTools.definitions(),
+                        CodeSliceTools.definitions(), AnalysisTools.definitions(),
                         ComparisonTools.definitions(),
                         DeobfuscationTools.definitions(), ExportTools.definitions(),
                         FullTextSearchTools.definitions(), JobTools.definitions()));

@@ -13,6 +13,7 @@ import com.bingbaihanji.soka.rename.RenameService;
 import com.bingbaihanji.soka.service.search.UsageSearchService;
 import com.bingbaihanji.soka.bytecode.ClassFileParser;
 import com.bingbaihanji.soka.service.decompile.ClassSourceRequest;
+import com.bingbaihanji.soka.service.decompile.ClassSourceResult;
 import com.bingbaihanji.soka.service.navigation.ImplementationSearch;
 import com.bingbaihanji.soka.service.navigation.JavaSymbolResolver;
 import com.bingbaihanji.soka.service.navigation.JavaSymbolResolver.Symbol;
@@ -116,6 +117,7 @@ public final class AnalysisTools {
         var schema = Map.<String, Object>of("type", "object", "properties", Map.of(
                 "workspaceId", Map.of("type", "string"), "class", Map.of("type", "string"),
                 "method", Map.of("type", "string", "description", "Method name or name+descriptor"),
+                "compact", Map.of("type", "boolean", "description", "Page unique target signatures only"),
                 "offset", Map.of("type", "integer", "minimum", 0),
                 "limit", Map.of("type", "integer", "minimum", 1, "maximum", 500)),
                 "required", List.of("class", "method"), "additionalProperties", false);
@@ -131,6 +133,15 @@ public final class AnalysisTools {
                     int offset = McpArgs.intValue(args, "offset", 0, 0, Integer.MAX_VALUE);
                     int limit = McpArgs.intValue(args, "limit", 100, 1, 500);
                     var calls = UsageSearchService.calls(bytes, caller);
+                    if (McpArgs.booleanValue(args, "compact", false)) {
+                        // 按首次调用顺序去重后分页, 不改变原有逐调用点模式的总数和游标.
+                        var targets = callTargets(calls);
+                        var items = compactPage(targets, offset, limit, 16_000);
+                        if (items.isEmpty() && offset < targets.size()) {
+                            return McpToolResult.error("RESULT_TOO_LARGE", "Call exceeds page budget", Map.of());
+                        }
+                        return page(caller, items, offset, limit, targets.size(), offset + items.size());
+                    }
                     int total = calls.size();
                     int end = (int) Math.min(total, (long) offset + limit);
                     var items = calls.subList(Math.min(offset, total), end).stream()
@@ -138,6 +149,25 @@ public final class AnalysisTools {
                                     "lineNumber", site.line())).toList();
                     return page(caller, items, offset, limit, total, end);
                 });
+    }
+
+    // 先按符号去重, 避免对重复调用反复拼接完整描述符.
+    static List<Symbol> callTargets(List<UsageSearchService.CallSite> calls) {
+        return calls.stream().map(UsageSearchService.CallSite::callee).distinct().toList();
+    }
+
+    // 紧凑页只返回完整签名, 以实际条目数推进游标.
+    static List<String> compactPage(List<Symbol> targets, int offset, int limit, int remaining) {
+        List<String> items = new ArrayList<>();
+        for (int i = offset; i < targets.size() && items.size() < limit; i++) {
+            String query = targets.get(i).query();
+            if (query.length() > remaining) {
+                break;
+            }
+            items.add(query);
+            remaining -= query.length();
+        }
+        return items;
     }
 
     /** 传递子类型及指定方法的精确实现声明. */
@@ -229,6 +259,8 @@ public final class AnalysisTools {
                 "workspaceId", Map.of("type", "string"),
                 "target", Map.of("type", "string",
                         "description", "Class internal name, class#member, class#method(I)V or class#field:I"),
+                "contextLines", Map.of("type", "integer", "minimum", 0, "maximum", 5,
+                        "description", "Lines before/after each mapped site. Positive values imply mapSource=true"),
                 "mapSource", Map.of("type", "boolean", "description", "Resolve up to 5 sites to displayed source"),
                 "engine", Map.of("type", "string"),
                 "offset", Map.of("type", "integer", "minimum", 0),
@@ -238,7 +270,8 @@ public final class AnalysisTools {
         return new McpToolDefinition(
                 "find_usages",
                 "Find bytecode usages. bytecodeLine=0 means missing debug info. With mapSource=true (limit <= 5), "
-                        + "sourceLine (1-based) and sourceColumn (0-based) refer to mappedSourcePath.",
+                        + "sourceLine (1-based) and sourceColumn (0-based) refer to mappedSourcePath. "
+                        + "contextRef is the zero-based index in items of the first identical source window.",
                 schema,
                 (context, args) -> {
                     WorkspaceSession session = ClassResolver.session(context, args);
@@ -246,21 +279,27 @@ public final class AnalysisTools {
                     WorkspaceIndex index = awaitIndex(workspace, 15);
                     String target = McpArgs.requireString(args, "target").replace('\\', '/');
                     int hash = target.indexOf('#');
-                    if (hash < 0) {
-                        ClassResolver.ResolvedClass resolved = ClassResolver.resolve(workspace, target);
-                        target = resolved.internalName();
-                    } else {
-                        ClassResolver.ResolvedClass resolved = ClassResolver.resolve(
-                                workspace, target.substring(0, hash));
-                        target = resolved.internalName() + target.substring(hash);
-                    }
+                    // 类路径可能带有容器前缀, 字节码引用使用索引记录的真实 JVM 内部名.
+                    String className = hash < 0 ? target : target.substring(0, hash);
+                    var owner = ClassResolver.resolve(workspace, className);
+                    String internalName = CodeSliceMembers.entry(index, owner).internalName();
+                    target = hash < 0 ? internalName : internalName + target.substring(hash);
                     int offset = McpArgs.intValue(args, "offset", 0, 0, Integer.MAX_VALUE - 1);
-                    boolean mapSource = McpArgs.booleanValue(args, "mapSource", false);
+                    int radius = McpArgs.intValue(args, "contextLines", 0, 0, 5);
+                    boolean mapSource = McpArgs.booleanValue(args, "mapSource", radius > 0);
+                    if (radius > 0 && !mapSource) {
+                        throw new McpToolException("INVALID_ARGUMENT", "contextLines requires mapSource", Map.of());
+                    }
                     int limit = McpArgs.intValue(args, "limit", mapSource ? 5 : 100, 1, mapSource ? 5 : 500);
                     List<UsageResult> usages = UsageSearchService.findUsages(index, target);
                     int total = usages.size();
                     int end = (int) Math.min(total, (long) offset + limit);
                     List<Map<String, Object>> items = new ArrayList<>();
+                    // 多个内部类或调用点可能落在同一显示文件, 请求结束即释放源码和行表.
+                    Map<String, String> sourcePaths = new LinkedHashMap<>();
+                    Map<String, ClassSourceResult> sources = new LinkedHashMap<>();
+                    Map<String, CodeSliceText> windows = new LinkedHashMap<>();
+                    Map<List<?>, Integer> contextIndices = new LinkedHashMap<>();
                     for (UsageResult usage : usages.subList(Math.min(offset, total), end)) {
                         Map<String, Object> item = new LinkedHashMap<>();
                         item.put("sourcePath", usage.sourcePath());
@@ -270,12 +309,15 @@ public final class AnalysisTools {
                         item.put("occurrence", usage.site().occurrence());
                         if (mapSource) {
                             var engine = ClassTools.parseEngine(args, context.config().decompiler().defaultEngine());
-                            String path = JavaSymbolResolver.sourcePath(index, usage.sourcePath());
+                            String path = sourcePaths.computeIfAbsent(usage.sourcePath(),
+                                    key -> CodeSliceMembers.sourcePath(index, key));
                             item.put("mappedSourcePath", path);
-                            var resolved = ClassResolver.resolve(workspace, path);
-                            var source = context.classSource().load(new ClassSourceRequest(workspace, path,
-                                    ClassTools.sourceBytes(resolved, engine), engine, Map.of(), true, true, 30,
-                                    () -> !workspace.isClosed()));
+                            var source = sources.computeIfAbsent(path, key -> {
+                                var resolved = CodeSliceMembers.resolveSource(workspace, key);
+                                return context.classSource().load(new ClassSourceRequest(workspace, key,
+                                        ClassTools.sourceBytes(resolved, engine), engine, Map.of(), true, true, 30,
+                                        () -> !workspace.isClosed()));
+                            });
                             item.put("engine", source.engine().name());
                             var match = source.failure() ? null : JavaSymbolResolver.usage(source.sourceCode(), index,
                                     usage, source.workspaceHash());
@@ -283,6 +325,21 @@ public final class AnalysisTools {
                                 item.put("sourceLine", match.local().line());
                                 item.put("sourceColumn", match.local().column());
                                 item.put("mapping", match.atDeclaration() ? "declaration" : "reference");
+                                if (radius > 0) {
+                                    var text = windows.computeIfAbsent(path,
+                                            key -> new CodeSliceText(source.sourceCode()));
+                                    var slice = text.around(match.local().line(), match.local().column(),
+                                            radius, radius, 2_000);
+                                    // 只复用同一文件同一范围的正文, 每个调用点仍保留独立的行列和序号.
+                                    var key = List.of(path, slice.get("startLine"), slice.get("endLine"),
+                                            slice.get("startColumn"), slice.get("content"));
+                                    Integer first = contextIndices.putIfAbsent(key, items.size());
+                                    if (first == null) {
+                                        item.put("context", slice);
+                                    } else {
+                                        item.put("contextRef", first);
+                                    }
+                                }
                             } else {
                                 item.put("mapping", "unavailable");
                             }

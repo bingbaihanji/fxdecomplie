@@ -9,6 +9,7 @@ import com.bingbaihanji.soka.model.comment.CommentScope;
 import com.bingbaihanji.soka.model.workspace.FileTreeNode;
 import com.bingbaihanji.soka.model.workspace.Workspace;
 import com.bingbaihanji.soka.service.android.AndroidXmlService;
+import com.bingbaihanji.soka.service.android.DexDisassembly;
 import com.bingbaihanji.soka.model.workspace.WorkspaceIndex;
 import com.bingbaihanji.soka.rename.RenameService;
 import com.bingbaihanji.soka.service.comment.CommentManager;
@@ -418,7 +419,8 @@ public final class ClassTools {
         schema.put("additionalProperties", false);
         return new McpToolDefinition(
                 "get_class_bytecode",
-                "Read JVM ASM/hex, or original DEX smali for APK/DEX classes. Method selection requires asm.",
+                "Read JVM ASM/hex or original DEX smali. For asm or smali, select a method by name+descriptor. "
+                        + "Smali line numbers remain absolute within the class.",
                 schema,
                 (context, args) -> {
                     ClassResolver.ResolvedClass resolved = ClassResolver.resolve(context, args);
@@ -429,8 +431,8 @@ public final class ClassTools {
                                 "format must be asm, hex or smali", Map.of("format", format));
                     }
                     String method = McpArgs.optionalString(args, "method", "");
-                    if (!method.isBlank() && !format.equals("asm")) {
-                        throw new McpToolException("INVALID_ARGUMENT", "method is only supported for format=asm",
+                    if (!method.isBlank() && format.equals("hex")) {
+                        throw new McpToolException("INVALID_ARGUMENT", "method requires format=asm or smali",
                                 Map.of("format", format));
                     }
                     if ("hex".equals(format)) {
@@ -462,8 +464,14 @@ public final class ClassTools {
                         }
                         // 不先读 class, 即使 dex2jar 转换失败仍可查看原始指令.
                         try {
-                            String smali = resolved.workspace().readSmali(resolved.internalName());
-                            var data = sourceSlice(smali, 1, startLine, startColumn, lineCount, maxChars);
+                            Map<String, Object> data;
+                            if (method.isBlank()) {
+                                String smali = resolved.workspace().readSmali(resolved.internalName());
+                                data = sourceSlice(smali, 1, startLine, startColumn, lineCount, maxChars);
+                            } else {
+                                var listing = DexDisassembly.listing(resolved.workspace(), resolved.fullPath());
+                                data = smaliMethod(listing, method, startLine, startColumn, lineCount, maxChars);
+                            }
                             data.put("fullPath", resolved.fullPath());
                             data.put("format", format);
                             return McpToolResult.ok(data);
@@ -632,17 +640,48 @@ public final class ClassTools {
         return result;
     }
 
+    // 只在反汇编器记录的真实方法区间内分页, 不按文本猜测重载或结束位置.
+    private static Map<String, Object> smaliMethod(DexDisassembly.Listing listing, String method, int startLine,
+                                                    int startColumn, int lineCount, int maxChars) {
+        int paren = method.indexOf('(');
+        String name = paren < 0 ? method : method.substring(0, paren).strip();
+        String descriptor = paren < 0 ? "" : method.substring(paren);
+        // 歧义提示不回传整类所有重载, 也不为行表虚构访问标志.
+        var candidates = listing.methods().stream()
+                .filter(item -> name.isEmpty() || item.name().equals(name))
+                .filter(item -> descriptor.isEmpty() || item.descriptor().equals(descriptor))
+                .limit(10).toList();
+        if (candidates.isEmpty()) {
+            throw new McpToolException("METHOD_NOT_FOUND", "No matching DEX method", Map.of());
+        }
+        if (candidates.size() > 1) {
+            var preview = candidates.stream().filter(item -> item.name().length() + item.descriptor().length() <= 1000)
+                    .map(item -> Map.of("name", item.name(), "descriptor", item.descriptor())).toList();
+            throw new McpToolException("AMBIGUOUS_METHOD", "Specify DEX method name+descriptor",
+                    Map.of("candidates", preview));
+        }
+        var range = candidates.getFirst();
+        // 行表为零基半开区间, MCP 使用从 1 开始的绝对行号.
+        String text = String.join("\n", listing.text().lines().skip(range.start())
+                .limit(range.end() - range.start()).toList());
+        var data = sourceSlice(text, range.start() + 1, startLine, startColumn, lineCount, maxChars);
+        data.put("totalLines", lineCount(listing.text()));
+        data.put("method", range.name());
+        data.put("methodDescriptor", range.descriptor());
+        return data;
+    }
+
     // 统计源码行数
-    private static int lineCount(String source) {
+    static int lineCount(String source) {
         if (source == null || source.isEmpty()) {
             return 0;
         }
-        return source.replace("\r\n", "\n").replace("\r", "\n").split("\n", -1).length;
+        return (int) source.lines().count() + (source.endsWith("\n") || source.endsWith("\r") ? 1 : 0);
     }
 
     // 优先按整行分页. 超长单行以 UTF-16 列续读, 不跳过被 maxChars 截断的内容.
-    private static Map<String, Object> sourceSlice(String source, int firstLine, int startLine, int startColumn,
-                                                   int lineCount, int maxChars) {
+    static Map<String, Object> sourceSlice(String source, int firstLine, int startLine, int startColumn,
+                                           int lineCount, int maxChars) {
         String[] lines = source.replace("\r\n", "\n").replace('\r', '\n').split("\n", -1);
         int start = Math.clamp(startLine - firstLine, 0, lines.length);
         int limit = (int) Math.min(lines.length, (long) start + lineCount);
