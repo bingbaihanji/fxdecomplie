@@ -71,7 +71,7 @@ public final class DataAnalyzers {
         // Hex (raw byte)
         ctrl.registerAnalyzer(new SimpleAnalyzer("Hex (raw)", C_HEX,
                 (addr, data, off, len) -> {
-                    if (off >= len) {
+                    if (len == 0) {
                         return List.of();
                     }
                     return List.of(r("Raw Byte",
@@ -81,7 +81,7 @@ public final class DataAnalyzers {
         // Decimal unsigned
         ctrl.registerAnalyzer(new SimpleAnalyzer("Decimal", C_DEC,
                 (addr, data, off, len) -> {
-                    if (off >= len) {
+                    if (len == 0) {
                         return List.of();
                     }
                     return List.of(r("UInt8", Integer.toString(data[off] & 0xFF), C_DEC));
@@ -90,7 +90,7 @@ public final class DataAnalyzers {
         // Binary
         ctrl.registerAnalyzer(new SimpleAnalyzer("Binary", C_BIN,
                 (addr, data, off, len) -> {
-                    if (off >= len) {
+                    if (len == 0) {
                         return List.of();
                     }
                     String bin = String.format("%8s",
@@ -101,7 +101,7 @@ public final class DataAnalyzers {
         // ASCII
         ctrl.registerAnalyzer(new SimpleAnalyzer("ASCII", C_STR,
                 (addr, data, off, len) -> {
-                    if (off >= len) {
+                    if (len == 0) {
                         return List.of();
                     }
                     int c = data[off] & 0xFF;
@@ -282,7 +282,7 @@ public final class DataAnalyzers {
 
         @Override
         public List<Result> analyze(long addr, byte[] data, int off, int len) {
-            if (off + byteCount > len) {
+            if (byteCount > len) {
                 return List.of(new Result(getName() + " (need " + byteCount + " bytes)",
                         "(insufficient data for multi-byte read)", Color.GRAY));
             }

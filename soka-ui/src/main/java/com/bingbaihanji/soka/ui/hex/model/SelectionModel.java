@@ -101,7 +101,7 @@ public class SelectionModel {
      * @param end   选区结束地址
      */
     public void select(long start, long end) {
-        if (start < 0 || end > maxAddress || start > maxAddress) {
+        if (start < 0 || end < 0 || end > maxAddress || start > maxAddress) {
             return;
         }
         selectionStart.set(Math.min(start, end));

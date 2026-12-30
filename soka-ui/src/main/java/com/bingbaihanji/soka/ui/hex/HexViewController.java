@@ -3,11 +3,13 @@ package com.bingbaihanji.soka.ui.hex;
 import com.bingbaihanji.soka.ui.hex.analyzer.DataAnalyzer;
 import com.bingbaihanji.soka.ui.hex.analyzer.DataAnalyzers;
 import com.bingbaihanji.soka.ui.hex.highlight.BuiltinHighlighter;
+import com.bingbaihanji.soka.ui.hex.highlight.JavaBytecodeHighlighter;
 import com.bingbaihanji.soka.ui.hex.model.PatternModel;
 import javafx.scene.paint.Color;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -65,6 +67,7 @@ public final class HexViewController {
      */
     private HexViewController() {
         DataAnalyzers.registerDefaults(this);
+        registerHighlighter(new JavaBytecodeHighlighter());
     }
 
     /**
@@ -130,6 +133,7 @@ public final class HexViewController {
      * @return 所有分析器产生的 {@link DataAnalyzer.Result} 列表
      */
     public List<DataAnalyzer.Result> analyze(long address, byte[] fullData, int offset, int length) {
+        Objects.checkFromIndexSize(offset, length, fullData.length);
         List<DataAnalyzer.Result> results = new ArrayList<>();
         for (DataAnalyzer a : analyzers) {
             results.addAll(a.analyze(address, fullData, offset, length));

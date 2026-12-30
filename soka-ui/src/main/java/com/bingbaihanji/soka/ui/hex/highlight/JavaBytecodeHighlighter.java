@@ -241,12 +241,17 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
                                       long maxSize, String namePrefix, Color color, String parent) {
         for (int i = 0; i < count; i++) {
             if (pos + 6 > maxSize) {
-                break;
+                invalid(model, pos, maxSize);
+                return maxSize;
             }
             long start = pos;
             int nameIndex = readU2(p, pos);
             long len = readU4(p, pos + 2);
-            long end = Math.min(maxSize, pos + 6 + len);
+            if (len > maxSize - pos - 6) {
+                invalid(model, pos, maxSize);
+                return maxSize;
+            }
+            long end = pos + 6 + len;
             String name = namePrefix + "[" + i + "]";
             model.addRegion(new PatternModel.Region(start, end - start, name,
                     "Attribute #" + i + " name_index=" + nameIndex + " length=" + len,
@@ -471,13 +476,18 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
         pos += 2;
 
         // --- 常量池条目 ---
+        if (cpCount == 0) {
+            invalid(model, pos - 2, size);
+            return;
+        }
         for (int i = 1; i < cpCount && pos < size; i++) {
             int tag = readU1(provider, pos);
             int entrySize = constantPoolEntrySize(tag, provider, pos);
             String tagName = constantPoolTagName(tag);
 
-            if (entrySize <= 0 || pos + entrySize > size) {
-                break;
+            if (entrySize <= 0 || pos + entrySize > size || ((tag == 5 || tag == 6) && i + 1 >= cpCount)) {
+                invalid(model, pos, size);
+                return;
             }
 
             model.addRegion(new PatternModel.Region(pos, entrySize, "cp[" + i + "]",
@@ -543,7 +553,11 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
         pos += 2;
 
         // --- 字段列表 ---
-        for (int i = 0; i < fieldsCount && pos + 8 <= size; i++) {
+        for (int i = 0; i < fieldsCount; i++) {
+            if (pos + 8 > size) {
+                invalid(model, pos, size);
+                return;
+            }
             long next = addMemberInfo(model, provider, pos, i, "field", ctrl.getFieldColor(), size);
             if (next <= pos) {
                 break;
@@ -561,7 +575,11 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
         pos += 2;
 
         // --- 方法列表 ---
-        for (int i = 0; i < methodsCount && pos + 8 <= size; i++) {
+        for (int i = 0; i < methodsCount; i++) {
+            if (pos + 8 > size) {
+                invalid(model, pos, size);
+                return;
+            }
             long next = addMemberInfo(model, provider, pos, i, "method", ctrl.getMethodColor(), size);
             if (next <= pos) {
                 break;
@@ -584,5 +602,12 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
                         "trailing_bytes", "Trailing bytes", ctrl.getUnknownColor(), null));
             }
         }
+    }
+
+    // 失去结构边界后不再尝试解释剩余数据
+    private static void invalid(PatternModel model, long pos, long size) {
+        model.addRegion(new PatternModel.Region(pos, size - pos, "invalid",
+                com.bingbaihanji.soka.util.i18n.I18nUtil.getString("hex.invalid"),
+                HexViewController.getInstance().getUnknownColor(), null));
     }
 }

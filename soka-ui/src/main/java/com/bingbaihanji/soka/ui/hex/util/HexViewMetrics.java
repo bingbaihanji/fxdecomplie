@@ -106,7 +106,7 @@ public class HexViewMetrics {
     public double getHexCellX(int col) {
         double x = addressColWidth;
         x += col * hexColWidth;
-        x += ((double) col / 8) * groupGapWidth;
+        x += (col / 8) * groupGapWidth;
         return x;
     }
 

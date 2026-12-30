@@ -4,8 +4,7 @@ import javafx.scene.paint.Color;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.NavigableMap;
-import java.util.TreeMap;
+import java.util.Comparator;
 
 /**
  * 模式模型,用于存储和管理十六进制视图中结构化区域(Region)的层级信息 
@@ -24,9 +23,9 @@ import java.util.TreeMap;
 public class PatternModel {
 
     /** 按起始地址索引的区域映射(支持快速范围查询) */
-    private final NavigableMap<Long, List<Region>> regionsByAddress = new TreeMap<>();
+    private long[] prefixEnds = new long[0];
 
-    /** 所有区域的列表(保持添加顺序) */
+    // 按起点排序后用前缀最大终点排除不相交的区域
     private final List<Region> allRegions = new ArrayList<>();
 
     /**
@@ -39,8 +38,9 @@ public class PatternModel {
      * @param region 要添加的区域对象
      */
     public void addRegion(Region region) {
-        allRegions.add(region);
-        regionsByAddress.computeIfAbsent(region.address, k -> new ArrayList<>()).add(region);
+        if (region.address >= 0 && region.size > 0 && region.size <= Long.MAX_VALUE - region.address) {
+            allRegions.add(region);
+        }
     }
 
     /**
@@ -48,7 +48,7 @@ public class PatternModel {
      */
     public void clear() {
         allRegions.clear();
-        regionsByAddress.clear();
+        prefixEnds = new long[0];
     }
 
     /**
@@ -64,16 +64,13 @@ public class PatternModel {
     public List<Region> getRegionsAt(long address) {
         List<Region> result = new ArrayList<>();
         // 获取起始地址小于等于 address 的所有区域条目(按起始地址降序遍历)
-        var headMap = regionsByAddress.headMap(address + 1, true);
-        for (var entry : headMap.descendingMap().entrySet()) {
-            for (Region r : entry.getValue()) {
-                if (r.contains(address)) {
-                    result.add(r);
-                }
+        for (int i = lastStart(address); i >= 0 && prefixEnds[i] > address; i--) {
+            Region region = allRegions.get(i);
+            if (region.contains(address)) {
+                result.add(region);
             }
         }
-        // 按区域大小升序排序(最小的区域即最内层)
-        result.sort((a, b) -> Long.compare(a.size, b.size));
+        result.sort(Comparator.comparingLong(Region::size));
         return result;
     }
 
@@ -88,24 +85,42 @@ public class PatternModel {
      * @return 最内层区域的颜色,若无则返回 {@code null}
      */
     public Color getColorAt(long address) {
-        List<Region> regions = getRegionsAt(address);
-        return regions.isEmpty() ? null : regions.get(0).color;
+        Region best = null;
+        for (int i = lastStart(address); i >= 0 && prefixEnds[i] > address; i--) {
+            Region region = allRegions.get(i);
+            if (region.contains(address) && (best == null || region.size < best.size)) {
+                best = region;
+            }
+        }
+        return best == null ? null : best.color;
     }
 
-    /**
-     * 获取指定地址的层级路径字符串 
-     * <p>
-     * 路径由所有包含该地址的区域名称按从外层到内层的顺序拼接而成,
-     * 用 " > " 分隔 若该地址无任何区域,则返回 {@code null}
-     * </p>
-     * <p>
-     * 例如:对于 Java 类文件中的字段区域,路径可能为
-     * {@code "constant_pool > cp[5] > field[0] > attribute[2]"}
-     * </p>
-     *
-     * @param address 要查询的地址
-     * @return 层级路径字符串,若无则返回 {@code null}
-     */
+    // 批量添加完成后只建一次索引, 绘制时不分配临时列表
+    private int lastStart(long address) {
+        if (prefixEnds.length != allRegions.size()) {
+            allRegions.sort(Comparator.comparingLong(Region::address));
+            prefixEnds = new long[allRegions.size()];
+            long end = 0;
+            for (int i = 0; i < prefixEnds.length; i++) {
+                Region region = allRegions.get(i);
+                end = Math.max(end, region.address + region.size);
+                prefixEnds[i] = end;
+            }
+        }
+        int low = 0;
+        int high = allRegions.size();
+        while (low < high) {
+            int mid = (low + high) >>> 1;
+            if (allRegions.get(mid).address <= address) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return low - 1;
+    }
+
+    /** 返回从外层到内层的结构路径 */
     public String getPathAt(long address) {
         List<Region> regions = getRegionsAt(address);
         if (regions.isEmpty()) {
@@ -128,7 +143,7 @@ public class PatternModel {
      * @return 包含所有区域的列表
      */
     public List<Region> getAllRegions() {
-        return allRegions;
+        return List.copyOf(allRegions);
     }
 
     /**

@@ -122,6 +122,9 @@ public class HexView extends Region {
         this.highlights = new HighlightModel();
         this.search = new SearchModel();
         this.patternModel = new PatternModel();
+        HexViewController.getInstance().attach(this);
+        var matchColor = java.util.Optional.of(javafx.scene.paint.Color.rgb(255, 200, 0, 0.35));
+        highlights.addBackgroundCallback((addr, data) -> search.contains(addr) ? matchColor : java.util.Optional.empty());
 
         // 同步 grayOutZero 配置
         this.config.grayOutZeroProperty().addListener((o, old, val) ->
@@ -130,8 +133,14 @@ public class HexView extends Region {
 
         // 配置变更监听
         this.config.upperCaseHexProperty().addListener((o, old, val) -> markDirty());
-        this.config.showAsciiProperty().addListener((o, old, val) -> markDirty());
-        this.config.showMiniMapProperty().addListener((o, old, val) -> markDirty());
+        this.config.showAsciiProperty().addListener((o, old, val) -> {
+            clearHover();
+            markDirty();
+        });
+        this.config.showMiniMapProperty().addListener((o, old, val) -> {
+            clearHover();
+            markDirty();
+        });
         this.config.bytesPerRowProperty().addListener((o, old, val) -> rebuildMetrics());
         this.config.fontProperty().addListener((o, old, val) -> rebuildMetrics());
 
@@ -154,10 +163,6 @@ public class HexView extends Region {
      * @return 如果看起来像十六进制则返回 {@code true}
      */
     private static boolean looksLikeHexQuery(String query) {
-        String stripped = query.replaceAll("[^0-9a-fA-F]", "");
-        if (stripped.length() < 2 || stripped.length() % 2 != 0) {
-            return false;
-        }
         return query.matches("(?i)^(0x)?[0-9a-f]{2}([\\s:_-]*(0x)?[0-9a-f]{2})*$");
     }
 
@@ -191,6 +196,9 @@ public class HexView extends Region {
      * @param provider 新的数据提供者
      */
     public void setProvider(HexDataProvider provider) {
+        clearHover();
+        dragging = false;
+        search.clear();
         this.provider = provider;
         this.selection.setMaxAddress(provider.getSize() - 1);
         this.selection.clear();
@@ -324,6 +332,7 @@ public class HexView extends Region {
         if (bytesPerRow == 0) {
             bytesPerRow = 16;
         }
+        clearHover();
         scrollRow = address / bytesPerRow;
         updateScrollbar();
         markDirty();
@@ -623,6 +632,7 @@ public class HexView extends Region {
      * 重新构建度量对象,并更新滚动条 
      */
     private void rebuildMetrics() {
+        clearHover();
         this.metrics = new HexViewMetrics(config.getFont(), config.getBytesPerRow(),
                 config.getAddressWidth());
         this.selection.setMaxAddress(provider.getSize() - 1);
@@ -657,7 +667,7 @@ public class HexView extends Region {
         scrollBar.setMin(0);
         double headerH = metrics != null ? metrics.getHeaderHeight() : 0;
         double gridH = Math.max(0, canvas.getHeight() - headerH);
-        double visRows = gridH > 0 && metrics != null ? metrics.visibleRows(gridH) : 10;
+        double visRows = gridH > 0 && metrics != null ? gridH / metrics.getRowHeight() : 1;
         long maxScroll = Math.max(0, totalRows - Math.max(1, (long) Math.floor(visRows)));
         scrollRow = Math.max(0, Math.min(scrollRow, maxScroll));
         scrollBar.setMax(maxScroll);
@@ -764,6 +774,34 @@ public class HexView extends Region {
         updateScrollbar();
     }
 
+    // 悬停, 点击与拖选共用可见网格的坐标规则
+    private long hitAddress(double x, double y) {
+        if (metrics == null || y < metrics.getHeaderHeight() || y >= canvas.getHeight() || x >= canvas.getWidth()) {
+            return -1;
+        }
+        if (config.isShowMiniMap() && x >= canvas.getWidth() - config.getMiniMapWidth() * 8 - 10) {
+            return -1;
+        }
+        int col = metrics.pixelToHexColumn(x);
+        if (col < 0 && config.isShowAscii()) {
+            col = metrics.pixelToAsciiColumn(x);
+        }
+        int row = metrics.pixelToRow(y - metrics.getHeaderHeight());
+        long address = (scrollRow + row) * config.getBytesPerRow() + col;
+        return col >= 0 && address < provider.getSize() ? address : -1;
+    }
+
+    // 视口或数据改变后旧地址已不再可信
+    private void clearHover() {
+        if (hoveredAddress >= 0) {
+            hoveredAddress = -1;
+            if (onHoverCallback != null) {
+                onHoverCallback.accept(-1L, 0);
+            }
+            markDirty();
+        }
+    }
+
     // ===================== 事件处理 =====================
 
     /**
@@ -771,12 +809,14 @@ public class HexView extends Region {
      */
     private void setupEventHandlers() {
         scrollBar.valueProperty().addListener((obs, old, val) -> {
+            clearHover();
             scrollRow = val.longValue();
             markDirty();
         });
 
         // 鼠标滚轮在 canvasPane 上滚动
         canvasPane.setOnScroll(e -> {
+            clearHover();
             double multiplier = e.isControlDown() ? 10 : 1;
             long delta = (long) (-e.getDeltaY() * multiplier / 40);
             scrollRow = Math.max(0, Math.min(Math.max(0, totalRows - 1), scrollRow + delta));
@@ -784,37 +824,21 @@ public class HexView extends Region {
             markDirty();
         });
 
-        // 鼠标按压
         canvas.setOnMousePressed(e -> {
             canvas.requestFocus();
+            clearHover();
+            long addr = hitAddress(e.getX(), e.getY());
             if (e.isSecondaryButtonDown()) {
+                if (addr >= 0 && !selection.contains(addr)) {
+                    selection.startSelection(addr);
+                    markDirty();
+                }
                 buildContextMenu().show(canvas, e.getScreenX(), e.getScreenY());
                 return;
             }
-            if (metrics == null) {
+            if (addr < 0 || !e.isPrimaryButtonDown()) {
                 return;
             }
-            double headerH = metrics.getHeaderHeight();
-            if (e.getY() < headerH) {
-                return;
-            }
-            double gridY = e.getY() - headerH;
-            int row = metrics.pixelToRow(gridY);
-            long addr = (scrollRow + row) * config.getBytesPerRow();
-
-            int hexCol = metrics.pixelToHexColumn(e.getX());
-            int asciiCol = metrics.pixelToAsciiColumn(e.getX());
-
-            if (hexCol >= 0) {
-                addr += hexCol;
-            } else if (asciiCol >= 0) {
-                addr += asciiCol;
-            }
-
-            if (addr < 0 || addr >= provider.getSize()) {
-                return;
-            }
-
             if (e.isShiftDown()) {
                 selection.extendSelection(addr);
             } else {
@@ -823,86 +847,28 @@ public class HexView extends Region {
             dragging = true;
             markDirty();
         });
-
-        // 鼠标拖拽
         canvas.setOnMouseDragged(e -> {
-            if (!dragging || metrics == null) {
-                return;
-            }
-            double headerH = metrics.getHeaderHeight();
-            if (e.getY() < headerH) {
-                return;
-            }
-            double gridY = e.getY() - headerH;
-            int row = metrics.pixelToRow(gridY);
-            long addr = (scrollRow + row) * config.getBytesPerRow();
-            int hexCol = metrics.pixelToHexColumn(e.getX());
-            int asciiCol = metrics.pixelToAsciiColumn(e.getX());
-            if (hexCol >= 0) {
-                addr += hexCol;
-            } else if (asciiCol >= 0) {
-                addr += asciiCol;
-            }
-            if (addr < 0 || addr >= provider.getSize()) {
-                return;
-            }
-            selection.extendSelection(addr);
-            markDirty();
-        });
-
-        // 鼠标释放
-        canvas.setOnMouseReleased(e -> {
-            dragging = false;
-        });
-
-        // 鼠标移动 — 跟踪悬停地址以显示工具提示
-        canvas.setOnMouseMoved(e -> {
-            if (metrics == null || provider.getSize() == 0) {
-                return;
-            }
-            double headerH = metrics.getHeaderHeight();
-            if (e.getY() < headerH) {
-                if (hoveredAddress >= 0) {
-                    hoveredAddress = -1;
-                    if (onHoverCallback != null) {
-                        onHoverCallback.accept(-1L, 0);
-                    }
-                    markDirty();
-                }
-                return;
-            }
-            double gridY = e.getY() - headerH;
-            int row = metrics.pixelToRow(gridY);
-            long rowAddr = (scrollRow + row) * config.getBytesPerRow();
-            int hexCol = metrics.pixelToHexColumn(e.getX());
-            int asciiCol = metrics.pixelToAsciiColumn(e.getX());
-            long newHover;
-            if (hexCol >= 0) {
-                newHover = rowAddr + hexCol;
-            } else if (asciiCol >= 0) {
-                newHover = rowAddr + asciiCol;
-            } else {
-                if (hoveredAddress >= 0) {
-                    hoveredAddress = -1;
-                    if (onHoverCallback != null) {
-                        onHoverCallback.accept(-1L, 0);
-                    }
-                    markDirty();
-                }
-                return;
-            }
-            if (newHover >= provider.getSize()) {
-                return;
-            }
-            if (newHover != hoveredAddress) {
-                hoveredAddress = newHover;
-                hoverMouseX = e.getX();
-                hoverMouseY = e.getY();
-                if (onHoverCallback != null) {
-                    onHoverCallback.accept(hoveredAddress, 1);
-                }
+            long addr = hitAddress(e.getX(), e.getY());
+            if (dragging && addr >= 0) {
+                selection.extendSelection(addr);
                 markDirty();
             }
+        });
+        canvas.setOnMouseReleased(e -> dragging = false);
+        canvas.setOnMouseExited(e -> clearHover());
+        canvas.setOnMouseMoved(e -> {
+            long addr = hitAddress(e.getX(), e.getY());
+            if (addr < 0) {
+                clearHover();
+                return;
+            }
+            hoverMouseX = e.getX();
+            hoverMouseY = e.getY();
+            if (addr != hoveredAddress && onHoverCallback != null) {
+                onHoverCallback.accept(addr, 1);
+            }
+            hoveredAddress = addr;
+            markDirty();
         });
 
         canvas.setFocusTraversable(true);
@@ -943,28 +909,25 @@ public class HexView extends Region {
         // --- 搜索字段 ---
         searchField.setOnAction(e -> {
             String q = searchField.getText().trim();
-            if (q.isEmpty()) {
-                return;
-            }
-            boolean isHex = looksLikeHexQuery(q);
-            int count = search.search(provider, q, isHex);
-            if (count > 0) {
-                long addr = search.getMatchAddresses().get(0);
+            clearHover();
+            selection.clear();
+            if (search.search(provider, q, looksLikeHexQuery(q)) > 0) {
+                long addr = search.firstMatch();
                 jumpTo(addr);
-                int needleLen = isHex
-                        ? search.getLastQuery().replaceAll("[^0-9a-fA-F]", "").length() / 2
-                        : search.getLastQuery().length();
-                selection.select(addr, addr + needleLen - 1);
-                // 高亮所有匹配项
-                highlights.clearAll();
-                HexViewController.getInstance().applyHighlights(provider, patternModel);
-                for (long matchAddr : search.getMatchAddresses()) {
-                    highlights.addBackgroundRegion(matchAddr, needleLen,
-                            javafx.scene.paint.Color.rgb(255, 200, 0, 0.35));
-                }
-                markDirty();
+                selection.select(addr, addr + search.matchLength() - 1);
             }
+            markDirty();
         });
+
+        for (var field : java.util.List.of(searchField, gotoField)) {
+            field.managedProperty().bind(field.visibleProperty());
+            field.setOnKeyPressed(event -> {
+                if (event.getCode() == KeyCode.ESCAPE) {
+                    field.setVisible(false);
+                    canvas.requestFocus();
+                }
+            });
+        }
 
         // --- 跳转字段 ---
         gotoField.setOnAction(e -> {
@@ -974,10 +937,14 @@ public class HexView extends Region {
                     text = text.substring(2);
                 }
                 long addr = Long.parseLong(text, 16);
+                if (addr < 0 || addr >= provider.getSize()) {
+                    return;
+                }
                 jumpTo(addr);
                 selection.startSelection(addr);
                 markDirty();
             } catch (NumberFormatException ignored) {
+                gotoField.selectAll();
             }
         });
     }

@@ -62,6 +62,9 @@ public final class HexDetailsDialog {
         }
         DetailData data = buildDetailData(provider, patternModel, address, selectionStart, selectionEnd);
 
+        if (data == null) {
+            return;
+        }
         Dialog<Void> dialog = new Dialog<>();
         dialog.setTitle(tr("hex.details.title", "Byte Details"));
         dialog.setHeaderText(tr("hex.details.header", "Offset 0x{0}", hex(address, 8)));
@@ -125,15 +128,21 @@ public final class HexDetailsDialog {
         long size = provider.getSize();
         int previewLen = (int) Math.min(32, size - address);
         byte[] preview = new byte[previewLen];
-        provider.read(address, preview, 0, previewLen);
-        int raw = previewLen == 0 ? 0 : preview[0] & 0xFF;
+        int read = provider.read(address, preview, 0, previewLen);
+        if (read <= 0) {
+            return null;
+        }
+        if (read < previewLen) {
+            preview = java.util.Arrays.copyOf(preview, read);
+        }
+        int raw = preview[0] & 0xFF;
         char ascii = raw >= 32 && raw < 127 ? (char) raw : '.';
 
         HexViewController ctrl = HexViewController.getInstance();
         PatternModel patterns = patternModel == null ? new PatternModel() : patternModel;
         String path = patterns.getPathAt(address);
         List<PatternModel.Region> regions = patterns.getRegionsAt(address);
-        List<DataAnalyzer.Result> analyzerResults = ctrl.analyze(address, preview, 0, previewLen);
+        List<DataAnalyzer.Result> analyzerResults = ctrl.analyze(address, preview, 0, read);
 
         String selectionLine = selectionStart >= 0 && selectionEnd >= selectionStart
                 ? "0x" + hex(selectionStart, 8) + " - 0x" + hex(selectionEnd, 8)

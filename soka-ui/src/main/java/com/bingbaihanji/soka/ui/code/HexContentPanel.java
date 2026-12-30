@@ -2,8 +2,6 @@ package com.bingbaihanji.soka.ui.code;
 
 import com.bingbaihanji.soka.ui.hex.ByteArrayProvider;
 import com.bingbaihanji.soka.ui.hex.HexView;
-import com.bingbaihanji.soka.ui.hex.HexViewController;
-import com.bingbaihanji.soka.ui.hex.highlight.JavaBytecodeHighlighter;
 import com.bingbaihanji.soka.ui.theme.VsCodeThemeLoader.ThemeData;
 import javafx.scene.Node;
 
@@ -17,11 +15,6 @@ import java.util.concurrent.Callable;
  * @date 2026-06-30
  */
 public class HexContentPanel extends AbstractCodeContentPanel {
-
-    static {
-        // 注册 Java 字节码结构高亮器
-        HexViewController.getInstance().registerHighlighter(new JavaBytecodeHighlighter());
-    }
 
     private final byte[] classBytes;
     private final Callable<byte[]> classReader;
@@ -73,7 +66,6 @@ public class HexContentPanel extends AbstractCodeContentPanel {
         applyTheme(hex);
         if (contentData instanceof byte[] bytes) {
             hex.setProvider(new ByteArrayProvider(bytes));
-            HexViewController.getInstance().attach(hex);
         }
         this.hexView = hex;
         return hex;

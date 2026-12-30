@@ -1,198 +1,150 @@
 package com.bingbaihanji.soka.ui.hex.tooltip;
 
 import com.bingbaihanji.soka.ui.hex.HexDataProvider;
-import com.bingbaihanji.soka.ui.hex.HexViewController;
-import com.bingbaihanji.soka.ui.hex.analyzer.DataAnalyzer;
 import com.bingbaihanji.soka.ui.hex.model.PatternModel;
 import com.bingbaihanji.soka.ui.hex.util.HexFonts;
 import com.bingbaihanji.soka.ui.hex.util.HexViewMetrics;
+import com.bingbaihanji.soka.util.i18n.I18nUtil;
 import javafx.geometry.VPos;
 import javafx.scene.canvas.GraphicsContext;
 import javafx.scene.paint.Color;
 import javafx.scene.text.Font;
 import javafx.scene.text.Text;
+import javafx.scene.text.TextAlignment;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
-/**
- * 在 {@link javafx.scene.canvas.Canvas} 上渲染悬停工具提示,用于展示指定地址处的详细字节分析信息 
- * <p>
- * 该渲染器为静态工具类,通过 {@link #draw} 方法直接在给定的图形上下文中绘制一个信息框,
- * 内容包括地址,原始字节值,所在区域路径以及各数据分析器生成的标签-值对 
- * </p>
- * <p>
- * 工具提示样式为深色半透明背景,青色边框,内部使用等宽字体,并自动调整位置以避免超出画布边界 
- * </p>
- *
- * @author BingBaiHanJi
- * @see HexViewController
- * @see DataAnalyzer
- * @see PatternModel
- */
+/** 渲染精简的悬停信息, 完整分析仅在详情窗口执行 */
 public final class HexTooltipRenderer {
+    private static final double PAD = 7;
+    private static final double LINE = 18;
+    private static final double GAP_X = 16;
+    private static final double GAP_Y = 24;
+    private static final Font FONT = HexFonts.firaCodeLight(12);
+    private static final Color ACCENT = Color.web("#77cfff");
+    private static final Color TEXT = Color.web("#e1e6eb");
+    private static final Color REGION = Color.web("#ffcf80");
 
-    /** 内边距(像素) */
-    private static final double PAD = 6;
-
-    /** 每行文字的高度(像素) */
-    private static final double LINE_H = 16;
-
-    /** 工具提示背景色(半透明深色) */
-    private static final Color BG = Color.rgb(0x1E, 0x1E, 0x22, 0xF2 / 255.0);
-
-    /** 边框颜色(青色,带透明度) */
-    private static final Color BORDER = Color.rgb(0x00, 0x88, 0x88, 0.9);
-
-    /** 标签文本颜色(灰色) */
-    private static final Color LABEL_COLOR = Color.rgb(0xA0, 0xA0, 0xA0);
-
-    /** 工具提示中使用的等宽字体(Fira Code Light,12pt) */
-    private static final Font MONO = HexFonts.firaCodeLight(12);
-
-    /** 用于测量文本宽度的共享 {@link Text} 节点,避免重复创建对象 */
-    private static final Text MEASURE = new Text();
-
-    /**
-     * 私有构造方法,防止实例化 
-     */
+    // 禁止实例化
     private HexTooltipRenderer() {
+        throw new AssertionError();
     }
 
-    /**
-     * 在给定的 {@link GraphicsContext} 上绘制悬停工具提示 
-     * <p>
-     * 方法会从 {@code provider} 中读取从 {@code address} 开始的至多 16 个字节,
-     * 结合 {@code patternModel} 的区域信息和 {@link HexViewController} 中的分析器结果,
-     * 构建多行文本,测量尺寸后自动调整绘制位置,确保提示框完全可见 
-     * </p>
-     *
-     * @param gc            图形上下文,用于绘制
-     * @param mouseX        鼠标在画布上的 X 坐标(用于定位提示框)
-     * @param mouseY        鼠标在画布上的 Y 坐标
-     * @param address       当前悬停的起始地址
-     * @param provider      数据提供者,用于读取原始字节
-     * @param patternModel  模式模型,提供区域路径和描述信息
-     * @param metrics       度量信息(本方法未使用,保留以供扩展)
-     * @param canvasWidth   画布宽度(用于边界检查)
-     * @param canvasHeight  画布高度(用于边界检查)
-     * @return 绘制的提示框总高度(像素),便于调用方调整布局
-     */
-    public static double draw(GraphicsContext gc, double mouseX, double mouseY,
-                              long address, HexDataProvider provider, PatternModel patternModel,
-                              HexViewMetrics metrics,
-                              double canvasWidth, double canvasHeight) {
-
-        long size = provider.getSize();
-        if (address >= size) {
+    /** 优先右下, 空间不足时翻转或减少行数, 不覆盖鼠标所在行 */
+    public static double draw(GraphicsContext gc, double mouseX, double mouseY, long address,
+                              HexDataProvider provider, PatternModel patterns, HexViewMetrics metrics,
+                              double width, double height) {
+        if (address < 0 || address >= provider.getSize()) {
             return 0;
         }
-
-        // 读取从 address 开始的至多 16 个字节(或直到数据末尾)
-        int bufLen = (int) Math.min(16, size - address);
-        byte[] buf = new byte[bufLen];
-        provider.read(address, buf, 0, bufLen);
-
-        HexViewController ctrl = HexViewController.getInstance();
-
-        // 构建工具提示的每一行
-        var lines = new ArrayList<TooltipLine>();
-
-        // 第一行:地址信息
-        lines.add(new TooltipLine(
-                String.format("Addr: 0x%08X  (+0x%X)", address, address),
-                Color.rgb(0x88, 0xC0, 0xFF)));
-
-        // 第二行:原始字节值(十进制,二进制,ASCII 字符)
-        int rawByte = buf[0] & 0xFF;
-        char ascii = (rawByte >= 32 && rawByte < 127) ? (char) rawByte : '·';
-        lines.add(new TooltipLine(
-                String.format("Raw:  %02X  dec=%d  bin=%s  '%c'", rawByte, rawByte,
-                        String.format("%8s", Integer.toBinaryString(rawByte)).replace(' ', '0'), ascii),
-                Color.rgb(0xCC, 0xCC, 0xCC)));
-
-        // 如果当前地址在模式模型中有区域信息,则添加区域路径和描述
-        String path = patternModel.getPathAt(address);
-        if (path != null) {
-            lines.add(new TooltipLine("---", LABEL_COLOR));
-            lines.add(new TooltipLine("Region: " + path, Color.rgb(0xFF, 0xD0, 0x70)));
-            for (PatternModel.Region r : patternModel.getRegionsAt(address)) {
-                if (r.description() != null && !r.description().isEmpty()) {
-                    lines.add(new TooltipLine("  " + r.description(), LABEL_COLOR));
-                }
-            }
+        byte[] bytes = new byte[4];
+        int n = provider.read(address, bytes, 0, (int) Math.min(4, provider.getSize() - address));
+        if (n <= 0) {
+            return 0;
         }
-
-        // 添加数据分析器的结果
-        lines.add(new TooltipLine("---", LABEL_COLOR));
-        List<DataAnalyzer.Result> results = ctrl.analyze(address, buf, 0, bufLen);
-        if (results.isEmpty()) {
-            lines.add(new TooltipLine("(no analyzers)", LABEL_COLOR));
-        } else {
-            for (var r : results) {
-                lines.add(new TooltipLine(
-                        String.format("%-14s %s", r.label() + ":", r.value()), r.color()));
-            }
+        List<Row> rows = rows(address, patterns, bytes, n);
+        double gap = Math.max(GAP_Y, metrics.getRowHeight());
+        double below = height - mouseY - gap - PAD;
+        double above = mouseY - gap - PAD;
+        double full = rows.size() * LINE + 2 * PAD;
+        boolean down = below >= full || below >= above;
+        int count = Math.min(rows.size(), (int) ((Math.max(above, below) - 2 * PAD) / LINE));
+        if (count < 1 || width < 100) {
+            return 0;
         }
-
-        // 测量所有行的最大宽度(使用共享的 MEASURE 节点)
-        MEASURE.setFont(MONO);
-        double maxW = 0;
-        for (TooltipLine line : lines) {
-            MEASURE.setText(line.text);
-            double w = MEASURE.getLayoutBounds().getWidth();
-            if (w > maxW) {
-                maxW = w;
-            }
+        Text measure = new Text();
+        measure.setFont(FONT);
+        double boxWidth = 0;
+        for (int i = 0; i < count; i++) {
+            measure.setText(rows.get(i).text());
+            boxWidth = Math.max(boxWidth, measure.getLayoutBounds().getWidth() + 2 * PAD);
         }
-        double boxW = maxW + PAD * 2;
-        double boxH = lines.size() * LINE_H + PAD * 2;
-
-        // 计算提示框位置,优先显示在鼠标右下方,若超出边界则调整
-        double bx = mouseX + 16;
-        double by = mouseY;
-        if (bx + boxW > canvasWidth) {
-            bx = mouseX - boxW - 16;
+        boxWidth = Math.min(width - 2 * PAD, boxWidth);
+        double boxHeight = count * LINE + 2 * PAD;
+        double x = mouseX + GAP_X;
+        if (x + boxWidth > width - PAD) {
+            x = Math.max(PAD, mouseX - GAP_X - boxWidth);
         }
-        if (by + boxH > canvasHeight) {
-            by = canvasHeight - boxH - 4;
-        }
-        if (bx < 0) {
-            bx = 4;
-        }
-        if (by < 0) {
-            by = 4;
-        }
-
-        // 绘制提示框(背景圆角矩形 + 边框)
+        double y = down ? mouseY + gap : mouseY - gap - boxHeight;
         gc.save();
-        gc.setFill(BG);
-        gc.fillRoundRect(bx, by, boxW, boxH, 6, 6);
-        gc.setStroke(BORDER);
+        gc.setFill(Color.web("#1b2027", 0.98));
+        gc.fillRoundRect(x, y, boxWidth, boxHeight, 8, 8);
+        gc.setStroke(Color.web("#42818d"));
         gc.setLineWidth(1);
-        gc.strokeRoundRect(bx, by, boxW, boxH, 6, 6);
-
-        // 逐行绘制文本
-        gc.setFont(MONO);
+        gc.strokeRoundRect(x, y, boxWidth, boxHeight, 8, 8);
+        gc.setFont(FONT);
         gc.setTextBaseline(VPos.TOP);
-        gc.setTextAlign(javafx.scene.text.TextAlignment.LEFT);
-        double ty = by + PAD;
-        for (TooltipLine line : lines) {
-            gc.setFill(line.color);
-            gc.fillText(line.text, bx + PAD, ty);
-            ty += LINE_H;
+        gc.setTextAlign(TextAlignment.LEFT);
+        for (int i = 0; i < count; i++) {
+            Row row = rows.get(i);
+            gc.setFill(row.color());
+            gc.fillText(fit(measure, row.text(), boxWidth - 2 * PAD), x + PAD, y + PAD + i * LINE);
         }
         gc.restore();
-
-        return boxH;
+        return boxHeight;
     }
 
-    /**
-     * 工具提示中的一行文本及其颜色 
-     *
-     * @param text  要显示的文本内容
-     * @param color 该行文本的颜色
-     */
-    private record TooltipLine(String text, Color color) {
+    // 长结构说明按实际字体宽度截断, 不压缩字体
+    private static String fit(Text measure, String value, double width) {
+        measure.setText(value);
+        if (measure.getLayoutBounds().getWidth() <= width) {
+            return value;
+        }
+        int low = 0;
+        int high = value.length();
+        while (low + 1 < high) {
+            int mid = (low + high) >>> 1;
+            measure.setText(value.substring(0, mid) + "…");
+            if (measure.getLayoutBounds().getWidth() <= width) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        return value.substring(0, low) + "…";
+    }
+
+    // 只解释已读到的完整整数, 不用零补齐文件尾部
+    private static List<Row> rows(long address, PatternModel patterns, byte[] bytes, int n) {
+        List<Row> rows = new ArrayList<>();
+        int raw = Byte.toUnsignedInt(bytes[0]);
+        String bits = Integer.toBinaryString(raw | 256).substring(1);
+        char ascii = raw >= 32 && raw < 127 ? (char) raw : '·';
+        rows.add(new Row(String.format(Locale.ROOT, "0x%08X  %02X  %s  '%c'", address, raw, bits, ascii), ACCENT));
+        rows.add(new Row("Int8: " + bytes[0] + "     UInt8: " + raw, TEXT));
+        var regions = patterns.getRegionsAt(address);
+        if (!regions.isEmpty()) {
+            var r = regions.getFirst();
+            rows.add(new Row(String.format("%s [0x%X - 0x%X]", r.name(), r.address(), r.address() + r.size() - 1), REGION));
+            if (r.description() != null) {
+                rows.add(new Row(r.description(), REGION));
+            }
+        }
+        if (n >= 2) {
+            rows.add(new Row(I18nUtil.getString("hex.hover.order"), ACCENT));
+            var le = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+            var be = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+            rows.add(pair("Int16", le.getShort(0), be.getShort(0)));
+            rows.add(pair("UInt16", le.getShort(0) & 0xffff, be.getShort(0) & 0xffff));
+            if (n >= 4) {
+                rows.add(pair("Int32", le.getInt(0), be.getInt(0)));
+                rows.add(pair("UInt32", Integer.toUnsignedLong(le.getInt(0)), Integer.toUnsignedLong(be.getInt(0))));
+            }
+        }
+        rows.add(new Row(I18nUtil.getString("hex.hover.more"), ACCENT));
+        return rows;
+    }
+
+    // 对齐大小端两列
+    private static Row pair(String type, long le, long be) {
+        return new Row(String.format(Locale.ROOT, "%-12s%-14d%d", type, le, be), TEXT);
+    }
+
+    /** 单行提示及前景色 */
+    private record Row(String text, Color color) {
     }
 }
