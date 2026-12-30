@@ -150,7 +150,6 @@ public class HexView extends Region {
         setupEventHandlers();
         setupRenderLoop();
 
-        this.setStyle("-fx-background-color: #19191c;");
         rebuildMetrics();
     }
 
@@ -367,10 +366,8 @@ public class HexView extends Region {
         var menuBar = buildMenuBar();
         var toolBar = buildToolBar();
         var topBar = new VBox(menuBar, toolBar);
-        topBar.setStyle("-fx-background-color: #1a1a1e;");
 
         // 画布面板:可调整大小
-        this.canvasPane.setStyle("-fx-background-color: #19191c;");
 
         this.canvas = new Canvas();
         this.canvas.widthProperty().bind(this.canvasPane.widthProperty());
@@ -388,13 +385,11 @@ public class HexView extends Region {
         this.searchField.setPromptText(tr("hex.search.prompt", "Search (hex or text)..."));
         this.searchField.setVisible(false);
         this.searchField.setMaxWidth(300);
-        this.searchField.setStyle("-fx-background-color: #2a2a2e; -fx-text-fill: #ddd; -fx-prompt-text-fill: #888;");
 
         this.gotoField = new TextField();
         this.gotoField.setPromptText(tr("hex.goto.prompt", "Goto offset (hex)..."));
         this.gotoField.setVisible(false);
         this.gotoField.setMaxWidth(250);
-        this.gotoField.setStyle("-fx-background-color: #2a2a2e; -fx-text-fill: #ddd; -fx-prompt-text-fill: #888;");
 
         var overlay = new VBox(4, searchField, gotoField);
         overlay.setPadding(new Insets(4));
@@ -424,7 +419,6 @@ public class HexView extends Region {
      */
     private MenuBar buildMenuBar() {
         var menuBar = new MenuBar();
-        menuBar.setStyle("-fx-background-color: #1a1a1e;");
 
         var copyMenu = new Menu(tr("hex.menu.copyAs", "Copy As"));
         addCopyMenuItem(copyMenu, tr("hex.copy.hexSpaced", "Hex String") + "  (Ctrl+C)",
@@ -480,7 +474,6 @@ public class HexView extends Region {
      */
     private ToolBar buildToolBar() {
         var toolbar = new ToolBar();
-        toolbar.setStyle("-fx-background-color: #1a1a1e; -fx-padding: 2 4;");
 
         // 复制按钮
         var copyHexBtn = new Button(tr("hex.copy.hex", "Hex"));
@@ -537,25 +530,6 @@ public class HexView extends Region {
                 colsSpinner.getValueFactory().setValue(n.intValue());
             }
         });
-
-        // 暗色主题样式
-        String ctrlStyle = "-fx-text-fill: #ddd;";
-        for (var ctrl : new Control[]{copyHexBtn, copyCBtn, copyJavaBtn, detailsBtn,
-                upperCaseChk, grayZeroChk, asciiChk, miniMapChk, colsSpinner}) {
-            if (ctrl instanceof CheckBox cb) {
-                cb.setStyle(ctrlStyle);
-            } else if (ctrl instanceof Button b) {
-                b.setStyle("-fx-text-fill: #ddd; -fx-background-color: #2a2a2e;");
-            } else if (ctrl instanceof Spinner<?> s) {
-                s.setStyle(ctrlStyle);
-                s.getEditor().setStyle("-fx-text-fill: #ddd; -fx-background-color: #2a2a2e;");
-            }
-        }
-        colsLabel.setStyle("-fx-text-fill: #aaa;");
-        upperCaseChk.setStyle("-fx-text-fill: #ddd;");
-        grayZeroChk.setStyle("-fx-text-fill: #ddd;");
-        asciiChk.setStyle("-fx-text-fill: #ddd;");
-        miniMapChk.setStyle("-fx-text-fill: #ddd;");
 
         toolbar.getItems().addAll(
                 copyHexBtn, copyCBtn, copyJavaBtn, detailsBtn, new Separator(),
@@ -727,7 +701,7 @@ public class HexView extends Region {
         GraphicsContext gc = canvas.getGraphicsContext2D();
 
         // 填充背景(避免工具提示残影)
-        gc.setFill(javafx.scene.paint.Color.rgb(25, 25, 28));
+        gc.setFill(config.background());
         gc.fillRect(0, 0, canvasW, canvasH);
 
         // 懒加载渲染器
@@ -768,7 +742,7 @@ public class HexView extends Region {
         // --- 绘制悬停工具提示 ---
         if (hoveredAddress >= 0 && hoveredAddress < provider.getSize()) {
             HexTooltipRenderer.draw(gc, hoverMouseX, hoverMouseY,
-                    hoveredAddress, provider, patternModel, metrics, canvasW - 2, canvasH);
+                    hoveredAddress, provider, patternModel, metrics, canvasW - 2, canvasH, config);
         }
 
         updateScrollbar();

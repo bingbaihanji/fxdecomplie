@@ -27,23 +27,6 @@ import javafx.scene.text.TextAlignment;
 public class HexGridRenderer {
 
     // ---------- 颜色常量 ----------
-    private static final Color ADDRESS_COLOR = Color.rgb(120, 120, 120);
-
-    private static final Color HEADER_BG = Color.rgb(35, 35, 40);
-
-    private static final Color HEADER_TEXT_COLOR = Color.rgb(180, 180, 180);
-
-    private static final Color HEADER_RULE_COLOR = Color.rgb(55, 55, 62);
-
-    private static final Color ASCII_SEPARATOR_COLOR = Color.rgb(80, 80, 80);
-
-    private static final Color SELECTION_FRAME_COLOR = Color.rgb(200, 200, 200);
-
-    private static final Color DEFAULT_TEXT_COLOR = Color.rgb(220, 220, 220);
-
-    private static final Color GRID_BG = Color.rgb(25, 25, 28);
-
-    // ---------- 成员变量 ----------
     private final GraphicsContext gc;          // 图形上下文
 
     private HexViewMetrics metrics;            // 度量信息(字体,间距,列宽等)
@@ -109,7 +92,7 @@ public class HexGridRenderer {
         gc.setTextAlign(TextAlignment.LEFT);
 
         // 清空背景
-        gc.setFill(GRID_BG);
+        gc.setFill(config.background());
         gc.fillRect(0, 0, canvasWidth, canvasHeight);
 
         int bytesPerRow = config.getBytesPerRow();
@@ -135,7 +118,7 @@ public class HexGridRenderer {
             String addrFmt = config.isUpperCaseHex()
                     ? "%0" + config.getAddressWidth() + "X"
                     : "%0" + config.getAddressWidth() + "x";
-            gc.setFill(ADDRESS_COLOR);
+            gc.setFill(config.background().interpolate(config.foreground(), 0.65));
             gc.fillText(String.format(addrFmt + ": ", baseAddr),
                     0, y + metrics.getRowHeight() - 2);
 
@@ -171,11 +154,11 @@ public class HexGridRenderer {
 
                 // 获取前景色
                 var fgOpt = highlights.getForegroundColor(addr, data);
-                Color fg = fgOpt.orElse(DEFAULT_TEXT_COLOR);
+                Color fg = fgOpt.orElse(config.foreground());
 
                 // 选区边框
                 if (selection.contains(addr)) {
-                    gc.setStroke(SELECTION_FRAME_COLOR);
+                    gc.setStroke(config.foreground());
                     gc.setLineWidth(1.0);
                     gc.strokeRect(cellX, y, metrics.getHexColWidth(), metrics.getRowHeight());
                 }
@@ -192,7 +175,7 @@ public class HexGridRenderer {
             if (config.isShowAscii()) {
                 double asciiStartX = metrics.getAsciiCellX(0) - 7;
                 // 绘制分隔线
-                gc.setStroke(ASCII_SEPARATOR_COLOR);
+                gc.setStroke(Color.GRAY);
                 gc.setLineWidth(0.5);
                 gc.strokeLine(asciiStartX, y, asciiStartX, y + metrics.getRowHeight());
 
@@ -203,10 +186,10 @@ public class HexGridRenderer {
                     int c = data & 0xFF;
 
                     var fgOpt = highlights.getForegroundColor(addr, data);
-                    Color fg = fgOpt.orElse(DEFAULT_TEXT_COLOR);
+                    Color fg = fgOpt.orElse(config.foreground());
 
                     if (selection.contains(addr)) {
-                        gc.setStroke(SELECTION_FRAME_COLOR);
+                        gc.setStroke(config.foreground());
                         gc.setLineWidth(0.5);
                         gc.strokeRect(ax, y, metrics.getCharWidth(), metrics.getRowHeight());
                     }
@@ -233,19 +216,19 @@ public class HexGridRenderer {
         gc.setTextAlign(TextAlignment.LEFT);
 
         // 表头背景
-        gc.setFill(HEADER_BG);
+        gc.setFill(config.background().interpolate(config.foreground(), 0.08));
         gc.fillRect(0, y, metrics.getTotalWidth(), metrics.getHeaderHeight());
         // 底部边框线
-        gc.setStroke(HEADER_RULE_COLOR);
+        gc.setStroke(Color.GRAY);
         gc.setLineWidth(1.0);
         gc.strokeLine(0, y + metrics.getHeaderHeight() - 0.5,
                 metrics.getTotalWidth(), y + metrics.getHeaderHeight() - 0.5);
 
-        gc.setFill(HEADER_TEXT_COLOR);
+        gc.setFill(config.foreground());
         double textY = y + (metrics.getHeaderHeight() + metrics.getTextHeight()) / 2.0 - 2.0;
 
         // "Address" 标签
-        gc.fillText("Address", 0, textY);
+        gc.fillText(com.bingbaihanji.soka.util.i18n.I18nUtil.getString("hex.details.offset"), 0, textY);
 
         // 列编号(00, 01, ...)
         for (int col = 0; col < bytesPerRow; col++) {

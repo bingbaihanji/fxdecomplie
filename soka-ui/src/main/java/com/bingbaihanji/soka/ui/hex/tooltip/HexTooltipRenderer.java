@@ -1,6 +1,7 @@
 package com.bingbaihanji.soka.ui.hex.tooltip;
 
 import com.bingbaihanji.soka.ui.hex.HexDataProvider;
+import com.bingbaihanji.soka.ui.hex.HexViewConfig;
 import com.bingbaihanji.soka.ui.hex.model.PatternModel;
 import com.bingbaihanji.soka.ui.hex.util.HexFonts;
 import com.bingbaihanji.soka.ui.hex.util.HexViewMetrics;
@@ -37,7 +38,7 @@ public final class HexTooltipRenderer {
     /** 优先右下, 空间不足时翻转或减少行数, 不覆盖鼠标所在行 */
     public static double draw(GraphicsContext gc, double mouseX, double mouseY, long address,
                               HexDataProvider provider, PatternModel patterns, HexViewMetrics metrics,
-                              double width, double height) {
+                              double width, double height, HexViewConfig config) {
         if (address < 0 || address >= provider.getSize()) {
             return 0;
         }
@@ -63,7 +64,7 @@ public final class HexTooltipRenderer {
             measure.setText(rows.get(i).text());
             boxWidth = Math.max(boxWidth, measure.getLayoutBounds().getWidth() + 2 * PAD);
         }
-        boxWidth = Math.min(width - 2 * PAD, boxWidth);
+        boxWidth = Math.min(Math.min(width - 2 * PAD, 505), boxWidth);
         double boxHeight = count * LINE + 2 * PAD;
         double x = mouseX + GAP_X;
         if (x + boxWidth > width - PAD) {
@@ -71,7 +72,8 @@ public final class HexTooltipRenderer {
         }
         double y = down ? mouseY + gap : mouseY - gap - boxHeight;
         gc.save();
-        gc.setFill(Color.web("#1b2027", 0.98));
+        boolean light = config.background().getBrightness() > 0.65;
+        gc.setFill(config.background().interpolate(config.foreground(), 0.05));
         gc.fillRoundRect(x, y, boxWidth, boxHeight, 8, 8);
         gc.setStroke(Color.web("#42818d"));
         gc.setLineWidth(1);
@@ -81,7 +83,8 @@ public final class HexTooltipRenderer {
         gc.setTextAlign(TextAlignment.LEFT);
         for (int i = 0; i < count; i++) {
             Row row = rows.get(i);
-            gc.setFill(row.color());
+            Color ink = row.color() == REGION ? Color.web("#794507") : Color.web("#105889");
+            gc.setFill(row.color() == TEXT ? config.foreground() : light ? ink : row.color());
             gc.fillText(fit(measure, row.text(), boxWidth - 2 * PAD), x + PAD, y + PAD + i * LINE);
         }
         gc.restore();
@@ -122,6 +125,12 @@ public final class HexTooltipRenderer {
             rows.add(new Row(String.format("%s [0x%X - 0x%X]", r.name(), r.address(), r.address() + r.size() - 1), REGION));
             if (r.description() != null) {
                 rows.add(new Row(r.description(), REGION));
+            }
+        }
+        if (regions.size() > 1) {
+            var outer = regions.getLast();
+            if (outer.description() != null) {
+                rows.add(new Row(outer.description(), REGION));
             }
         }
         if (n >= 2) {

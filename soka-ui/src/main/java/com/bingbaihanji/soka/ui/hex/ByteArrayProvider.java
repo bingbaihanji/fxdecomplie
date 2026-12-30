@@ -8,6 +8,11 @@ public class ByteArrayProvider implements HexDataProvider {
         this.data = data.clone();
     }
 
+    /** 共享不可变快照, 每个解析器持有独立游标 */
+    public java.nio.ByteBuffer buffer() {
+        return java.nio.ByteBuffer.wrap(data).asReadOnlyBuffer();
+    }
+
     @Override
     public int read(long address, byte[] dst, int offset, int length) {
         if (address < 0 || address >= data.length) {

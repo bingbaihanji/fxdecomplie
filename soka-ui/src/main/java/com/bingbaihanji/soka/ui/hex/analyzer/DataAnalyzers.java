@@ -5,7 +5,10 @@ import javafx.scene.paint.Color;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -143,7 +146,9 @@ public final class DataAnalyzers {
             long be = buf.duplicate().order(ByteOrder.BIG_ENDIAN).getLong();
             return List.of(
                     r("Int64 LE", String.format("%d (0x%016X)", le, le), C_DEC),
-                    r("Int64 BE", String.format("%d (0x%016X)", be, be), C_DEC));
+                    r("Int64 BE", String.format("%d (0x%016X)", be, be), C_DEC),
+                    r("UInt64 LE", Long.toUnsignedString(le), C_DEC),
+                    r("UInt64 BE", Long.toUnsignedString(be), C_DEC));
         }));
 
         // Float32 LE/BE
@@ -151,8 +156,8 @@ public final class DataAnalyzers {
             float le = buf.duplicate().order(ByteOrder.LITTLE_ENDIAN).getFloat();
             float be = buf.duplicate().order(ByteOrder.BIG_ENDIAN).getFloat();
             return List.of(
-                    r("Float LE", String.format("%.6g", le), C_FLOAT),
-                    r("Float BE", String.format("%.6g", be), C_FLOAT));
+                    r("Float LE", Float.toString(le), C_FLOAT),
+                    r("Float BE", Float.toString(be), C_FLOAT));
         }));
 
         // Float64
@@ -160,20 +165,26 @@ public final class DataAnalyzers {
             double le = buf.duplicate().order(ByteOrder.LITTLE_ENDIAN).getDouble();
             double be = buf.duplicate().order(ByteOrder.BIG_ENDIAN).getDouble();
             return List.of(
-                    r("Double LE", String.format("%.12g", le), C_FLOAT),
-                    r("Double BE", String.format("%.12g", be), C_FLOAT));
+                    r("Double LE", Double.toString(le), C_FLOAT),
+                    r("Double BE", Double.toString(be), C_FLOAT));
         }));
 
-        // Unix timestamp (32-bit LE)
-        ctrl.registerAnalyzer(new MultiAnalyzer("Timestamp", 4, (addr, buf) -> {
-            long ts = buf.duplicate().order(ByteOrder.LITTLE_ENDIAN).getInt() & 0xFFFF_FFFFL;
-            String timeStr;
-            try {
-                timeStr = Instant.ofEpochSecond(ts).toString();
-            } catch (Exception e) {
-                timeStr = "out of range";
+        // Unix 秒按无符号 32 位读取, 毫秒按有符号 64 位读取
+        ctrl.registerAnalyzer(new MultiAnalyzer("Unix s", 4, (addr, buf) -> List.of(
+                r("Unix s LE", seconds(buf.order(ByteOrder.LITTLE_ENDIAN).getInt(buf.position())), C_TIME),
+                r("Unix s BE", seconds(buf.order(ByteOrder.BIG_ENDIAN).getInt(buf.position())), C_TIME))));
+        ctrl.registerAnalyzer(new MultiAnalyzer("Unix ms", 8, (addr, buf) -> List.of(
+                r("Unix ms LE", Instant.ofEpochMilli(buf.order(ByteOrder.LITTLE_ENDIAN).getLong(buf.position())).toString(), C_TIME),
+                r("Unix ms BE", Instant.ofEpochMilli(buf.order(ByteOrder.BIG_ENDIAN).getLong(buf.position())).toString(), C_TIME))));
+        ctrl.registerAnalyzer(new SimpleAnalyzer("Text", C_STR, DataAnalyzers::text));
+        ctrl.registerAnalyzer(new SimpleAnalyzer("LEB128", C_DEC, (addr, data, off, len) -> {
+            List<DataAnalyzer.Result> result = new ArrayList<>();
+            for (boolean signed : new boolean[]{false, true}) {
+                ByteBuffer input = ByteBuffer.wrap(data, off, len);
+                Leb128.read(input, signed).ifPresent(value -> result.add(r(signed ? "SLEB128" : "ULEB128",
+                        value + " (" + (input.position() - off) + " B)", C_DEC)));
             }
-            return List.of(r("Unix time LE", timeStr, C_TIME));
+            return result;
         }));
 
         // RGBA
@@ -184,18 +195,45 @@ public final class DataAnalyzers {
             return List.of(new DataAnalyzer.Result("RGBA",
                     String.format("#%02X%02X%02X%02X  r=%d g=%d b=%d a=%d",
                             ri, gi, bi, ai, ri, gi, bi, ai),
-                    Color.rgb(ri, gi, bi)));
+                    Color.rgb(ri, gi, bi, ai / 255.0)),
+                    r("ARGB", String.format("#%02X%02X%02X%02X  a=%d r=%d g=%d b=%d",
+                            ri, gi, bi, ai, ri, gi, bi, ai), Color.rgb(gi, bi, ai, ri / 255.0)));
         }));
 
         // GUID (16 bytes)
         ctrl.registerAnalyzer(new MultiAnalyzer("GUID", 16, (addr, buf) -> {
             var b = buf.duplicate().order(ByteOrder.BIG_ENDIAN);
             UUID uuid = new UUID(b.getLong(), b.getLong());
-            return List.of(r("GUID", uuid.toString(), C_GUID));
+            // Windows GUID 前三个字段为小端, 最后 8 字节保持原序
+            var fields = buf.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+            long first = (long) fields.getInt() << 32 | (long) Short.toUnsignedInt(fields.getShort()) << 16
+                    | Short.toUnsignedLong(fields.getShort());
+            UUID guid = new UUID(first, uuid.getLeastSignificantBits());
+            return List.of(r("UUID", uuid.toString(), C_GUID), r("Windows GUID", guid.toString(), C_GUID));
         }));
     }
 
-    // ---------- 辅助方法 ----------
+    // 显示从当前地址开始的有效文本前缀, 不用替换字符伪造解码结果
+    private static List<DataAnalyzer.Result> text(long address, byte[] data, int offset, int length) {
+        List<DataAnalyzer.Result> result = new ArrayList<>();
+        for (Charset charset : List.of(StandardCharsets.UTF_8, StandardCharsets.UTF_16LE, StandardCharsets.UTF_16BE)) {
+            var input = ByteBuffer.wrap(data, offset, length);
+            var out = java.nio.CharBuffer.allocate(32);
+            charset.newDecoder().decode(input, out, true);
+            StringBuilder value = new StringBuilder();
+            out.flip().codePoints().takeWhile(c -> !Character.isISOControl(c)).forEach(value::appendCodePoint);
+            if (!value.isEmpty()) {
+                result.add(r(charset.name(), value.toString(), C_STR));
+            }
+        }
+        return result;
+    }
+
+    // 转换无符号秒数
+    private static String seconds(int value) {
+        return Instant.ofEpochSecond(Integer.toUnsignedLong(value)).toString();
+    }
+
 
     /**
      * 快速创建 {@link DataAnalyzer.Result} 实例的便捷方法 
@@ -283,8 +321,7 @@ public final class DataAnalyzers {
         @Override
         public List<Result> analyze(long addr, byte[] data, int off, int len) {
             if (byteCount > len) {
-                return List.of(new Result(getName() + " (need " + byteCount + " bytes)",
-                        "(insufficient data for multi-byte read)", Color.GRAY));
+                return List.of();
             }
             ByteBuffer buf = ByteBuffer.wrap(data, off, byteCount);
             return fn.apply(addr, buf);

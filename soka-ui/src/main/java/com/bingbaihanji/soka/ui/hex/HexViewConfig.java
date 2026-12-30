@@ -7,9 +7,31 @@ import javafx.beans.property.ObjectProperty;
 import javafx.beans.property.SimpleBooleanProperty;
 import javafx.beans.property.SimpleIntegerProperty;
 import javafx.beans.property.SimpleObjectProperty;
+import javafx.scene.paint.Color;
 import javafx.scene.text.Font;
 
+/** 十六进制网格的显示参数和画布配色 */
 public class HexViewConfig {
+    private Color background = Color.web("#19191c");
+    private Color foreground = Color.web("#dcdcdc");
+
+    /** 画布不继承 CSS 颜色, 直接同步编辑器主题 */
+    public void setColors(Color background, Color foreground) {
+        this.background = background;
+        this.foreground = foreground;
+        fire();
+    }
+
+    /** 获取编辑器背景 */
+    public Color background() {
+        return background;
+    }
+
+    /** 获取编辑器前景 */
+    public Color foreground() {
+        return foreground;
+    }
+
 
     private final IntegerProperty bytesPerRow = new SimpleIntegerProperty(16);
 

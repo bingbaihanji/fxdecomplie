@@ -197,7 +197,7 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
      * @return 解析后的下一个位置(属性之后)
      */
     private static long addMemberInfo(PatternModel model, HexDataProvider p, long pos, int index,
-                                      String kind, Color color, long maxSize) {
+                                      String kind, Color color, long maxSize, ClassPool pool) {
         long start = pos;
         if (pos + 8 > maxSize) {
             return pos;
@@ -206,14 +206,15 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
         String parent = kind + "[" + index + "]";
         int attrCount = readU2(p, pos + 6);
         long afterAttributes = addAttributes(model, p, pos + 8, attrCount, maxSize,
-                parent + ".attribute", color, parent + ".attributes");
+                parent + ".attribute", color, parent + ".attributes", pool, kind.equals("method"));
         long length = afterAttributes - start;
         if (length <= 0) {
             return pos;
         }
 
         model.addRegion(new PatternModel.Region(start, length, parent,
-                capitalize(kind) + " #" + index + " (" + attrCount + " attributes)",
+                capitalize(kind) + " #" + index + " " + pool.utf(readU2(p, pos + 2)) + " "
+                        + pool.utf(readU2(p, pos + 4)),
                 color, kind + "s"));
         model.addRegion(new PatternModel.Region(pos, 2, parent + ".access_flags",
                 "Access flags: 0x" + String.format("%04X", readU2(p, pos)), color, parent));
@@ -238,7 +239,8 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
      * @return 解析后的下一个位置
      */
     private static long addAttributes(PatternModel model, HexDataProvider p, long pos, int count,
-                                      long maxSize, String namePrefix, Color color, String parent) {
+                                      long maxSize, String namePrefix, Color color, String parent,
+                                      ClassPool pool, boolean method) {
         for (int i = 0; i < count; i++) {
             if (pos + 6 > maxSize) {
                 invalid(model, pos, maxSize);
@@ -254,13 +256,15 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
             long end = pos + 6 + len;
             String name = namePrefix + "[" + i + "]";
             model.addRegion(new PatternModel.Region(start, end - start, name,
-                    "Attribute #" + i + " name_index=" + nameIndex + " length=" + len,
+                    pool.utf(nameIndex) + " #" + nameIndex + " length=" + len,
                     color, parent));
             model.addRegion(new PatternModel.Region(pos, 2, name + ".attribute_name_index",
                     "Attribute name index: " + nameIndex, color, name));
             model.addRegion(new PatternModel.Region(pos + 2, 4, name + ".attribute_length",
                     "Attribute length: " + len, color, name));
-            if (len > 0 && pos + 6 < maxSize) {
+            if (method && "Code".equals(pool.utf(nameIndex))) {
+                addCode(model, p, pos + 6, end, name + ".Code", color, pool);
+            } else if (len > 0 && pos + 6 < maxSize) {
                 model.addRegion(new PatternModel.Region(pos + 6, end - (pos + 6),
                         name + ".info", "Attribute info bytes", color, name));
             }
@@ -270,6 +274,50 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
     }
 
     // ---------- 辅助字符串工具 ----------
+
+    // Code 的内部长度均受属性边界限制, 不允许越过下一个属性
+    private static void addCode(PatternModel model, HexDataProvider p, long pos, long end,
+                                String name, Color color, ClassPool pool) {
+        if (end - pos < 13) {
+            invalid(model, pos, end);
+            return;
+        }
+        long length = readU4(p, pos + 4);
+        if (length < 1 || length > 65535 || length > end - pos - 12) {
+            invalid(model, pos, end);
+            return;
+        }
+        addIndexRegion(model, pos, name + ".max_stack", "max_stack", color, name, p);
+        addIndexRegion(model, pos + 2, name + ".max_locals", "max_locals", color, name, p);
+        model.addRegion(new PatternModel.Region(pos + 4, 4, name + ".code_length",
+                "code_length: " + length, color, name));
+        model.addRegion(new PatternModel.Region(pos + 8, length, name + ".code", "JVM bytecode", color, name));
+        pos += 8 + length;
+        int handlers = readU2(p, pos);
+        if (handlers * 8L > end - pos - 4) {
+            invalid(model, pos, end);
+            return;
+        }
+        addIndexRegion(model, pos, name + ".exception_table_length", "exception_table_length", color, name, p);
+        pos += 2;
+        for (int i = 0; i < handlers; i++, pos += 8) {
+            int from = readU2(p, pos);
+            int to = readU2(p, pos + 2);
+            int target = readU2(p, pos + 4);
+            int type = readU2(p, pos + 6);
+            if (from >= to || to > length || target >= length) {
+                invalid(model, pos, end);
+                return;
+            }
+            String info = "[" + from + ", " + to + ") -> " + target + " catch " + (type == 0 ? "*" : pool.className(type));
+            model.addRegion(new PatternModel.Region(pos, 8, name + ".exception[" + i + "]", info, color, name));
+        }
+        addIndexRegion(model, pos, name + ".attributes_count", "attributes_count", color, name, p);
+        long next = addAttributes(model, p, pos + 2, readU2(p, pos), end, name + ".attribute", color, name, pool, false);
+        if (next < end) {
+            invalid(model, next, end);
+        }
+    }
 
     /**
      * 将字符串首字母大写 
@@ -315,6 +363,8 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
             case 65 -> "JDK 21";
             case 66 -> "JDK 22";
             case 67 -> "JDK 23";
+            case 68 -> "JDK 24";
+            case 69 -> "JDK 25";
             default -> null;
         };
     }
@@ -480,16 +530,33 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
             invalid(model, pos - 2, size);
             return;
         }
-        for (int i = 1; i < cpCount && pos < size; i++) {
+        ClassPool pool = new ClassPool(provider, cpCount);
+        long poolStart = pos;
+        for (int i = 1; i < cpCount; i++) {
+            if (pos >= size) {
+                return;
+            }
             int tag = readU1(provider, pos);
             int entrySize = constantPoolEntrySize(tag, provider, pos);
-            String tagName = constantPoolTagName(tag);
+
 
             if (entrySize <= 0 || pos + entrySize > size || ((tag == 5 || tag == 6) && i + 1 >= cpCount)) {
                 invalid(model, pos, size);
                 return;
             }
 
+            pool.add(i, pos, tag, entrySize);
+            pos += entrySize;
+            if (tag == 5 || tag == 6) {
+                i++;
+            }
+        }
+        // 全部位置已确认, 再解析常量中的向前引用
+        pos = poolStart;
+        for (int i = 1; i < cpCount; i++) {
+            int tag = readU1(provider, pos);
+            int entrySize = constantPoolEntrySize(tag, provider, pos);
+            String tagName = constantPoolTagName(tag) + " " + pool.describe(i);
             model.addRegion(new PatternModel.Region(pos, entrySize, "cp[" + i + "]",
                     "Constant pool #" + i + ": " + tagName, ctrl.getPoolColor(), "constant_pool"));
             addConstantPoolEntryDetails(model, provider, pos, i, tag, ctrl);
@@ -515,7 +582,7 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
             return;
         }
         model.addRegion(new PatternModel.Region(pos, 2, "this_class",
-                "This class (cp index): " + readU2(provider, pos), ctrl.getAccessColor(), null));
+                "this_class: " + pool.className(readU2(provider, pos)), ctrl.getAccessColor(), null));
         pos += 2;
 
         // --- 父类索引 ---
@@ -523,7 +590,7 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
             return;
         }
         model.addRegion(new PatternModel.Region(pos, 2, "super_class",
-                "Super class (cp index): " + readU2(provider, pos), ctrl.getAccessColor(), null));
+                "super_class: " + (readU2(provider, pos) == 0 ? "-" : pool.className(readU2(provider, pos))), ctrl.getAccessColor(), null));
         pos += 2;
 
         // --- 接口计数 ---
@@ -538,7 +605,7 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
         // --- 接口列表 ---
         for (int i = 0; i < ifaceCount && pos + 2 <= size; i++) {
             model.addRegion(new PatternModel.Region(pos, 2, "interface[" + i + "]",
-                    "Interface #" + i + " class index: " + readU2(provider, pos),
+                    "interface #" + i + ": " + pool.className(readU2(provider, pos)),
                     ctrl.getInterfaceColor(), "interfaces"));
             pos += 2;
         }
@@ -558,7 +625,7 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
                 invalid(model, pos, size);
                 return;
             }
-            long next = addMemberInfo(model, provider, pos, i, "field", ctrl.getFieldColor(), size);
+            long next = addMemberInfo(model, provider, pos, i, "field", ctrl.getFieldColor(), size, pool);
             if (next <= pos) {
                 break;
             }
@@ -580,7 +647,7 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
                 invalid(model, pos, size);
                 return;
             }
-            long next = addMemberInfo(model, provider, pos, i, "method", ctrl.getMethodColor(), size);
+            long next = addMemberInfo(model, provider, pos, i, "method", ctrl.getMethodColor(), size, pool);
             if (next <= pos) {
                 break;
             }
@@ -596,7 +663,7 @@ public class JavaBytecodeHighlighter implements BuiltinHighlighter {
                         ctrl.getAttributeColor(), null));
                 pos += 2;
                 addAttributes(model, provider, pos, classAttrCount, size,
-                        "attribute", ctrl.getAttributeColor(), "attributes");
+                        "attribute", ctrl.getAttributeColor(), "attributes", pool, false);
             } else {
                 model.addRegion(new PatternModel.Region(pos, size - pos,
                         "trailing_bytes", "Trailing bytes", ctrl.getUnknownColor(), null));

@@ -40,13 +40,6 @@ public class HexContentPanel extends AbstractCodeContentPanel {
         this.theme = theme;
     }
 
-    private static String hexColor(javafx.scene.paint.Color c) {
-        return String.format("#%02X%02X%02X",
-                (int) (c.getRed() * 255),
-                (int) (c.getGreen() * 255),
-                (int) (c.getBlue() * 255));
-    }
-
     /** @return 内容类型标识 "hex" */
     @Override
     public String getContentType() {
@@ -83,10 +76,7 @@ public class HexContentPanel extends AbstractCodeContentPanel {
         if (theme == null) {
             return;
         }
-        String bg = hexColor(theme.editorBackground());
-        String fg = hexColor(theme.editorForeground());
-        hex.setStyle(String.format(
-                "-fx-background-color: %s; -fx-text-fill: %s;", bg, fg));
+        hex.getConfig().setColors(theme.editorBackground(), theme.editorForeground());
     }
 
     /** @return HEX 视图组件 */

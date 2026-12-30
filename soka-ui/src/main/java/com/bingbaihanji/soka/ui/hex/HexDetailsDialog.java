@@ -89,8 +89,19 @@ public final class HexDetailsDialog {
         addRow(summary, 3, tr("hex.details.selection", "Selection"), data.selectionLine());
         addRow(summary, 4, tr("hex.details.region", "Region"), data.regionLine());
 
+        // 颜色块与文本使用同一解析结果, 避免把透明度当作红色分量
+        var samples = new javafx.scene.layout.HBox(8);
+        for (var result : data.colors()) {
+            samples.getChildren().add(new Label(result.label(),
+                    new javafx.scene.shape.Rectangle(44, 16, result.color())));
+        }
+        if (!samples.getChildren().isEmpty()) {
+            summary.add(samples, 1, 5);
+        }
+
         // 详细文本区域
         TextArea detailArea = new TextArea(data.text());
+        detailArea.setFont(com.bingbaihanji.soka.ui.hex.util.HexFonts.firaCodeLight(13));
         detailArea.setEditable(false);
         detailArea.setWrapText(false);
         detailArea.setPrefColumnCount(82);
@@ -190,7 +201,8 @@ public final class HexDetailsDialog {
             }
         }
 
-        return new DetailData(byteLine, selectionLine, regionLine, text.toString());
+        return new DetailData(byteLine, selectionLine, regionLine, text.toString(),
+                analyzerResults.stream().filter(r -> "RGBA".equals(r.label()) || "ARGB".equals(r.label())).toList());
     }
 
     /**
@@ -267,6 +279,6 @@ public final class HexDetailsDialog {
      * @param text         完整的详情文本(用于复制和显示)
      */
     private record DetailData(String byteLine, String selectionLine,
-                              String regionLine, String text) {
+                              String regionLine, String text, List<DataAnalyzer.Result> colors) {
     }
 }
